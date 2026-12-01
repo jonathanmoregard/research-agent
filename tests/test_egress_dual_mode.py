@@ -58,10 +58,14 @@ class StubBroker(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
     daemon_threads = True
 
-    def __init__(self, path, *, status=200, delay=0.0, bind_and_activate=True):
+    def __init__(self, path, *, status=200, delay=0.0, bind_and_activate=True,
+                 respond=None):
         self.requests = []
         self.status = status
         self.delay = delay
+        # respond(method) -> (status, reply dict) to override the default, or
+        # "drop" to close the connection without a reply; None = default.
+        self.respond = respond
         outer = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -70,11 +74,18 @@ class StubBroker(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
                 body = json.loads(h.rfile.read(n)) if n else None
                 outer.requests.append((h.command, h.path, body))
                 time.sleep(outer.delay)
-                reply = {"status": "ok"}
+                status, reply = outer.status, {"status": "ok"}
                 if h.command == "POST":
                     reply["token"] = f"TOKEN-{len(outer.requests)}"
+                override = outer.respond(h.command) if outer.respond else None
+                if override == "drop":
+                    h.close_connection = True
+                    h.connection.shutdown(socket.SHUT_RDWR)
+                    return
+                if override is not None:
+                    status, reply = override
                 data = json.dumps(reply).encode()
-                h.send_response(outer.status)
+                h.send_response(status)
                 h.send_header("Content-Length", str(len(data)))
                 h.end_headers()
                 h.wfile.write(data)
@@ -606,3 +617,166 @@ def test_the_broker_guest_script_refuses_a_pre_broker_guest(tmp_path, marker):
     else:
         assert r.returncode == 14, (r.returncode, r.stderr)
         assert not ran.exists(), "run-agent.sh must not run on a pre-broker guest"
+
+
+# --- a broker that is not serving (terminal serve-out, code⁻¹) ----------------------
+#
+# On SIGTERM the broker keeps listening for up to DRAIN_RUNS_BUDGET_S to serve
+# its registered runs out, and refuses new registrations with
+# `503 {"error": "stopping"}`; then it exits and the socket goes away. To a
+# dial the socket is reachable, so the host side picks broker. In the
+# transition era that broker is simply not serving — the state `no-broker`
+# already covers — and the attempt must take legacy, not fail (vm-egress-
+# switchover T6b: 40-148 failed dials per run). In `broker-only` legacy stays
+# impossible: wait the restart grace for a successor, else closed.
+
+STOPPING = (503, {"status": "error", "error": "stopping"})
+
+
+def _post_stopping(method):
+    return STOPPING if method == "POST" else None
+
+
+def _legacy_fields_shipped(dial):
+    fields = dial.fields()
+    assert len(fields) == 11, fields
+    assert fields[0] == "CANARY-claude"
+    assert fields[2:10] == list(KEY_ENV.values())
+    assert shlex.quote(server._GUEST_SCRIPT_LEGACY) in dial.calls[-1][0][-1]
+
+
+@pytest.mark.parametrize("era", ["legacy-ok", None])
+def test_transition_era_takes_legacy_from_a_stopping_broker(dial, era):
+    if era:
+        dial.era.write_text(era + "\n")
+    b = dial.broker(respond=_post_stopping)
+    try:
+        rc, _ = dial.run()
+    finally:
+        b.shutdown()
+    assert rc == 0
+    assert len(dial.calls) == 1
+    _legacy_fields_shipped(dial)
+    assert [(m, p) for m, p, _ in b.requests] == [("POST", "/admin/runs")]
+    assert f"mode=legacy reason=broker-stopping era={era or 'absent'}" in dial.mode_line()
+
+
+def test_transition_era_stopping_broker_with_no_keys_fails_closed(dial, monkeypatch):
+    dial.era.write_text("legacy-ok\n")
+    for k in KEY_ENV:
+        monkeypatch.delenv(k)
+    b = dial.broker(respond=_post_stopping)
+    try:
+        with pytest.raises(server._BrokerUnavailable, match="^legacy-no-keys$"):
+            dial.run()
+    finally:
+        b.shutdown()
+    assert dial.calls == []
+    assert "mode=closed reason=legacy-no-keys era=legacy-ok" in dial.mode_line()
+
+
+def test_transition_era_takes_legacy_when_the_broker_drops_the_registration(dial):
+    """`io`: the stopping broker exits with our request queued, or cuts it."""
+    dial.era.write_text("legacy-ok\n")
+    b = dial.broker(respond=lambda m: "drop" if m == "POST" else None)
+    try:
+        rc, _ = dial.run()
+    finally:
+        b.shutdown()
+    assert rc == 0 and len(dial.calls) == 1
+    _legacy_fields_shipped(dial)
+    assert "mode=legacy reason=broker-stopping era=legacy-ok" in dial.mode_line()
+
+
+def test_transition_era_takes_legacy_when_the_broker_vanishes_before_registering(
+        dial, monkeypatch):
+    """`unreachable`: listening when the era was read, gone by registration."""
+    dial.era.write_text("legacy-ok\n")
+    monkeypatch.setattr(server, "_broker_reachable", lambda path: True)
+    rc, _ = dial.run()
+    assert rc == 0 and len(dial.calls) == 1
+    _legacy_fields_shipped(dial)
+    assert "mode=legacy reason=broker-stopping era=legacy-ok" in dial.mode_line()
+
+
+@pytest.mark.parametrize("reply", [
+    {"status": "error", "error": "busy"},
+    {"status": "error", "error": "stopping soon"},
+    {"status": "error", "error": ["stopping"]},
+    {"status": "error"},
+])
+def test_a_503_that_is_not_exactly_stopping_stays_a_failure(dial, reply):
+    """Closed vocabulary: the body is matched against one token, never
+    passed on; anything else is `status-503`, which fails closed."""
+    dial.era.write_text("legacy-ok\n")
+    b = dial.broker(respond=lambda m: (503, reply) if m == "POST" else None)
+    try:
+        with pytest.raises(server._BrokerUnavailable, match="^status-503$"):
+            dial.run()
+    finally:
+        b.shutdown()
+    assert dial.calls == []
+
+
+def test_a_stopping_broker_after_the_guest_ran_never_redials(dial):
+    """Fallback is decided before the ssh attempt only. A broker that stops
+    while the guest runs (DELETE answered 503 stopping) must not turn one
+    research call into a second, legacy run."""
+    dial.era.write_text("legacy-ok\n")
+    b = dial.broker(respond=lambda m: STOPPING if m == "DELETE" else None)
+    try:
+        rc, _ = dial.run()
+    finally:
+        b.shutdown()
+    assert rc == 0
+    assert len(dial.calls) == 1 and dial.fields()[0] == "broker-v1"
+    assert "mode=broker reason=broker-present era=legacy-ok" in dial.mode_line()
+
+
+def test_broker_only_stopping_broker_fails_closed_after_the_grace(dial):
+    dial.era.write_text("broker-only\n")
+    b = dial.broker(respond=_post_stopping)
+    t0 = time.monotonic()
+    try:
+        with pytest.raises(server._BrokerUnavailable, match="^broker-stopping$"):
+            dial.run()
+    finally:
+        b.shutdown()
+    took = time.monotonic() - t0
+    assert server._BROKER_CONNECT_RETRY_S <= took < 3, took
+    assert len(b.requests) > 1, "the grace retried the registration"
+    assert dial.calls == [] and dial.keyring_calls == []
+    assert "mode=closed reason=broker-stopping era=broker-only" in dial.mode_line()
+
+
+def test_broker_only_registers_with_a_successor_that_appears_within_the_grace(
+        dial, monkeypatch):
+    """The stopping broker exits and a successor takes the socket: the dial
+    rides it out in broker mode."""
+    monkeypatch.setattr(server, "_BROKER_CONNECT_RETRY_S", 3.0)
+    dial.era.write_text("broker-only\n")
+    old = dial.broker(respond=_post_stopping)
+    new = StubBroker(dial.admin, bind_and_activate=False)
+
+    def hand_over():
+        time.sleep(0.3)
+        old.shutdown()
+        old.server_close()
+        os.unlink(dial.admin)
+        time.sleep(0.2)
+        new.server_bind()
+        new.server_activate()
+        new.serve()
+
+    t = threading.Thread(target=hand_over, daemon=True)
+    t.start()
+    try:
+        rc, _ = dial.run()
+    finally:
+        t.join(5)
+        new.shutdown()
+    assert rc == 0
+    assert dial.fields()[0] == "broker-v1" and dial.fields()[3] == "TOKEN-1"
+    assert [(m, p) for m, p, _ in new.requests] == [
+        ("POST", "/admin/runs"), ("DELETE", f"/admin/runs/{REPORT_ID}")]
+    assert "mode=broker reason=broker-present era=broker-only" in dial.mode_line()

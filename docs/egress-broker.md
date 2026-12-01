@@ -1406,6 +1406,14 @@ now wait up to 150 s while runs are registered, and refuse new runs meanwhile. S
 signal needs to know whether a successor will follow, which was the question `_successor_possible()`
 got wrong.
 
+**What an MCP does with a refused registration** (fixed 2026-12-01; lane diagnostic runs 6 and 7
+counted 40–149 failed dials during T6b's serve-out before this). The socket is still listening, so
+the host side picks broker; the registration then answers `503 stopping`. In the transition era
+(`legacy-ok`, or no era file — code⁻¹ runs there) the attempt takes legacy, exactly as `no-broker`
+would, and logs `mode=legacy reason=broker-stopping`; the same holds when the broker exits under the
+registration (`unreachable`, `io`). In `broker-only` the dial retries for the restart grace and
+then closes (`mode=closed reason=broker-stopping`). Details and the closed-vocabulary rule: §12.4.
+
 **Removed in design (2026-12-01):**
 
 - ~~`systemd.paths.research-broker-code` and the `research-broker-code` oneshot~~ — nothing on disk
@@ -1803,6 +1811,21 @@ would have come back "verified" without having been tested. Run T1 before trusti
   | `broker-only` | broker | **closed**, `mode=closed reason=guest-pre-broker` |
 
   - A pre-broker guest is never registered with the broker.
+  - **A broker that is not serving at registration** (added 2026-12-01): the socket answered when
+    the era was read, but `POST /admin/runs` then gets `503 {"error":"stopping"}` (the terminal
+    serve-out, §12.2), or the connection is refused/absent past the connect retry
+    (`unreachable`) or cut (`io`). Registration happens before the attempt's mode line and before
+    its ssh, so nothing has run. In the transition era that broker is in the state `no-broker`
+    already covers, and the attempt takes legacy: `mode=legacy reason=broker-stopping` (then
+    `closed reason=legacy-no-keys` if the process has no keys in env), after a
+    `broker not serving id=… cause=stopping|unreachable|io` warning. After `io` the attempt
+    first sends a best-effort deregistration, in case the request landed and only the reply was
+    lost. In `broker-only` legacy stays impossible: registration is retried for the restart grace
+    (`_BROKER_CONNECT_RETRY_S`) in case a successor takes the socket, then
+    `mode=closed reason=broker-stopping`. The 503 body is matched against the exact token
+    `stopping` and never passed on; any other 503 stays `status-503`, and every other
+    registration failure still fails closed in both eras. A broker that stops after a token was
+    issued (the guest is running) changes nothing: the fallback is decided before ssh only.
   - A probe that gets ssh rc 255 (or times out) is a transport failure and follows the dial's own
     rc=255 policy: wait for sshd, re-ask on the next attempt.
   - A legacy dial (nothing listening on the admin socket) does not probe: both generations of
@@ -2060,7 +2083,11 @@ the same way, or it tests a delivery path nobody runs:
      asserts `mode=closed reason=guest-pre-broker era=broker-only`, not `no-protocol-marker`.
      T2c's stale-socket assertion moves here: the removed socket unit leaves
      `/run/research-broker/admin.sock` behind (`RemoveOnStop=no`), and a surviving new-code MCP
-     with keys dials `mode=legacy reason=no-broker`, not `broker-present`.
+     with keys dials `mode=legacy reason=no-broker`, not `broker-present`. **Added 2026-12-01:**
+     while the broker serves its runs out (between `terminal stop: serving n registered run(s)
+     out` and its exit), a keyed new-code MCP whose guest is still `broker-v1` dials
+     `mode=legacy reason=broker-stopping era=legacy-ok` and succeeds; no call in T6b may end
+     `research broker-unavailable` except the keyless G2⁻¹ MCP's `legacy-no-keys`.
    - **New, GC:** with the research VM's roll deferred (a slot held), run `nix-collect-garbage`
      after the switch and assert the guest still serves — the §12.7 GC row, which needs the
      nixos side's GC root to pass.
@@ -2408,7 +2435,7 @@ Forward fixes stay the default; rollback is for a gate that fails without a quic
 | Spot | Why | Closest achievable |
 |---|---|---|
 | **GC of an old src under a deferred roll** (advisor risk 4) | Each microVM mounts its src with the string context discarded (nixos main `research-agent-microvm.nix:81`, `scraper-microvm.nix:96`), so the runner holds no reference to it; only the generation that set `restartTriggers = [ researchAgentSrc ]` does. After a bump the running guest still mounts the *old* src until its roll, and the roll waits for an idle window with no bound (§12.3). Once the old generation is deleted (`nix.gc`, `--delete-older-than`), the old src is collectible while a guest is serving from it. Whether virtiofsd's open directory fds count as Nix runtime roots is **unverified**; relying on it is a guess. The same holds, more mildly, for a long-lived old MCP process: modules it has not imported yet live in an old venv path no root may hold. | **nixos side: a GC root for the booted src** — e.g. the roll unit (or `microvm-set-booted`'s caller) links `/nix/var/nix/gcroots/research-vm-<name>-booted-src` to the src of the generation it booted, replaced at each roll. Then a deferred roll can never lose its code. Until that exists, §12.6 item 5: no GC between a bump and both rolls. The lane's GC step (§12.5) is the test. Old MCP processes: accepted; a session reconnect fixes it, and the GC window is days. |
-| **A restart or shutdown now waits for registered runs** | SIGTERM is always a stop (§12.2): the broker serves its runs out for up to `DRAIN_RUNS_BUDGET_S` (150 s) and answers `503 stopping` to new registrations meanwhile. | Accepted: simplest correct. A planned code change is a reload and never pays it. An operator restarting the broker mid-run would otherwise drop runs; a call started during the wait fails loudly with `research-broker unavailable`, which is a deliberate operator action, not a switchover step. |
+| **A restart or shutdown now waits for registered runs** | SIGTERM is always a stop (§12.2): the broker serves its runs out for up to `DRAIN_RUNS_BUDGET_S` (150 s) and answers `503 stopping` to new registrations meanwhile. | Accepted: simplest correct. A planned code change is a reload and never pays it. An operator restarting the broker mid-run would otherwise drop runs. A call started during the wait takes legacy in the transition era (`mode=legacy reason=broker-stopping`, §12.4), so code⁻¹'s serve-out costs no call; in `broker-only` it waits the restart grace for a successor, then fails closed with `research-broker unavailable`, which there is a deliberate operator action, not a switchover step. |
 | **A unit change that does not move the pin reloads to a no-op** | With `reloadIfChanged`, any change to `research-broker.service` is a reload, and the broker hands over only when its code identity moved. An env or sandbox change alone keeps the old process (and its old settings) until the next restart or bump. | Accepted for this switchover — no such change is planned. If one is: land it together with a pin bump (the handover's successor is started from the new unit, settings included), or `systemctl restart` deliberately (terminal stop, row above). |
 | **The reload ordering is unverified** | §12.2 assumes `switch-to-configuration-ng` re-points `/etc` (activation) before it reloads units, and reloads rather than restarts a changed `reloadIfChanged` unit that has sockets. | Lane T2b asserts both (§12.5). If either fails, the broker would come up on the new code through a terminal stop or not at all; the fix then belongs in the nixos module, not here. |
 | **A lying guest can choose legacy in the transition era** | The guest probe trusts the guest's answer (§12.4). | Accepted: the transition era permits legacy anyway, and `broker-only` never admits it. A compromised guest gains nothing pre-nixos-A did not already give it. |

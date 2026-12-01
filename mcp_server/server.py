@@ -771,6 +771,8 @@ def _broker_admin(method: str, path: str, body: dict | None, *,
         raise _BrokerUnavailable("io") from None
     finally:
         conn.close()
+    if status == 503 and len(raw) <= _BROKER_REPLY_CAP and _says_stopping(raw):
+        raise _BrokerUnavailable("stopping")
     if status != 200 or len(raw) > _BROKER_REPLY_CAP:
         raise _BrokerUnavailable(f"status-{status}")
     try:
@@ -782,17 +784,59 @@ def _broker_admin(method: str, path: str, body: dict | None, *,
     return reply
 
 
+def _says_stopping(raw: bytes) -> bool:
+    """Is this 503 body the broker's terminal serve-out refusal, exactly?
+
+    The body is matched against one token and never passed on (closed
+    vocabulary): anything else, malformed included, stays `status-503`."""
+    try:
+        reply = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    return isinstance(reply, dict) and reply.get("error") == "stopping"
+
+
+# A broker that is not serving: refusing registrations while it serves its
+# registered runs out before exiting (`stopping`, broker/server.py
+# `_serve_runs_out`), or gone or cut before it answered (`unreachable`, `io`).
+# Every other registration failure is a broker that IS there and said no, and
+# fails closed in every era.
+_BROKER_NOT_SERVING = frozenset({"stopping", "unreachable", "io"})
+
+
 def _broker_register(report_id: str, depth: str, provider: str,
-                     prompt_urls: list[str]) -> str:
+                     prompt_urls: list[str], *,
+                     connect_retry_s: float | None = None) -> str:
     """POST /admin/runs for one ssh attempt; returns the run token (§2.4)."""
     reply = _broker_admin("POST", "/admin/runs", {
         "run_id": report_id, "depth": depth, "provider": provider,
         "prompt_urls": prompt_urls, "ttl_s": AGENT_TIMEOUT + 300,
-    }, connect_retry_s=_BROKER_CONNECT_RETRY_S, read_timeout_s=_BROKER_REGISTER_BUDGET_S)
+    }, connect_retry_s=_BROKER_CONNECT_RETRY_S if connect_retry_s is None else connect_retry_s,
+        read_timeout_s=_BROKER_REGISTER_BUDGET_S)
     token = reply.get("token")
     if not isinstance(token, str) or not token:
         raise _BrokerUnavailable("bad-reply")
     return token
+
+
+def _broker_register_within_grace(report_id: str, depth: str, provider: str,
+                                  prompt_urls: list[str]) -> str:
+    """`broker-only`: register, riding out a broker that is not serving for
+    the unit-restart grace (`_BROKER_CONNECT_RETRY_S`) in case a successor
+    takes the socket. Legacy is impossible in this era, so a broker still
+    not serving at the deadline raises its reason and the dial closes."""
+    deadline = time.monotonic() + _BROKER_CONNECT_RETRY_S
+    delay = 0.1
+    while True:
+        try:
+            return _broker_register(report_id, depth, provider, prompt_urls,
+                                    connect_retry_s=max(deadline - time.monotonic(), 0.0))
+        except _BrokerUnavailable as e:
+            left = deadline - time.monotonic()
+            if str(e) not in _BROKER_NOT_SERVING or left <= 0:
+                raise
+            time.sleep(min(delay, left))  # the last try lands at the deadline
+            delay = min(delay * 2, 2.0)
 
 
 def _broker_deregister(report_id: str) -> None:
@@ -1774,15 +1818,47 @@ def _dial_agent(
             _wait_for_sshd(ssh["host"], int(ssh["port"]), _SSH_WAIT_SECS)
             continue
         mode, reason, legacy_keys = attempt_mode(guest)
+        # Broker mode registers per ssh ATTEMPT (§2.4): each attempt is a new
+        # agent process with a fresh token and ledger, and is deregistered in
+        # its own finally. Registration comes before the attempt's mode line
+        # and before ssh, so a broker that turns out not to be serving can
+        # still change this attempt's protocol: nothing has run yet.
+        token = ""
+        if mode == "broker":
+            try:
+                token = (_broker_register_within_grace(report_id, depth, provider, prompt_urls)
+                         if era == "broker-only"
+                         else _broker_register(report_id, depth, provider, prompt_urls))
+            except _BrokerUnavailable as e:
+                cause = str(e)
+                if cause not in _BROKER_NOT_SERVING:
+                    # A broker that is there and said no: closed in every era.
+                    _LOG.info("egress dial id=%s mode=%s reason=%s era=%s",
+                              report_id, mode, reason, era)
+                    raise
+                # Listening when the era was read, not serving now: a terminal
+                # serve-out (code⁻¹, T6b) or an exit. In the transition era
+                # that is the state `no-broker` already covers, so this
+                # attempt takes legacy exactly as `no-broker` would; a
+                # stopping broker must cost no research call (§12.6).
+                # `broker-only` already rode out the restart grace: closed.
+                _LOG.warning("broker not serving id=%s cause=%s era=%s",
+                             report_id, cause, era)
+                if cause == "io":
+                    # The request may have landed with its reply lost; drop
+                    # the orphan so it cannot hold a serve-out open.
+                    _broker_deregister(report_id)
+                if era == "broker-only":
+                    mode, reason = "closed", "broker-stopping"
+                else:
+                    mode, reason = "legacy", "broker-stopping"
+                    legacy_keys = _legacy_keys()
+                    if not any(legacy_keys.values()):
+                        mode, reason = "closed", "legacy-no-keys"
         _LOG.info("egress dial id=%s mode=%s reason=%s era=%s", report_id, mode, reason, era)
         if mode == "closed":
             raise _BrokerUnavailable(reason)
         ssh_cmd = [*ssh_base, remote_cmd_for(mode)]
-        # Broker mode registers per ssh ATTEMPT (§2.4): each attempt is a new
-        # agent process with a fresh token and ledger, and is deregistered in
-        # its own finally. A failed registration raises _BrokerUnavailable.
-        token = (_broker_register(report_id, depth, provider, prompt_urls)
-                 if mode == "broker" else "")
         t0 = time.monotonic()
         try:
             # Heartbeat ONLY around the live ssh call: while the agent is

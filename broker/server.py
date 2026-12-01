@@ -226,9 +226,11 @@ class Broker:
         # A terminal stop is under way: serve the runs already registered,
         # refuse new ones. Without this the drain's wait for an empty
         # registry could be held open indefinitely by fresh arrivals, and a
-        # run admitted here would be orphaned seconds later anyway. The
-        # caller sees a closed reason code and fails loudly, which during
-        # code⁻¹ is correct — there is no broker to come back to.
+        # run admitted here would be orphaned seconds later anyway. The MCP
+        # matches exactly `stopping` (docs §12.4): in the transition era,
+        # where code⁻¹ runs, it takes legacy for that attempt; in
+        # `broker-only` it waits the restart grace for a successor, then
+        # fails closed.
         if self.stopping:
             return 503, {"status": "error", "error": "stopping"}
         if not isinstance(body, dict):
