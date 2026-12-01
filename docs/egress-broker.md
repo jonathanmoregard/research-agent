@@ -1226,16 +1226,33 @@ Anchors in this section:
 - research-agent at the current branch head;
 - nixos-config at `~/Repos/nixos-config-worktrees/research-egress-broker` (`397f372`, `5a8676f`);
 - microvm.nix at `/nix/store/23f5lx4s1kl4pvg736sbjmwd227161hf-source/nixos-modules/host/` (the
-  deployed pin).
+  deployed pin);
+- **added 2026-12-01:** nixos-config `main` at `e354402` (#432, store-pinned research-agent code),
+  cited as `nixos main <file>:<line>`, and nixos-A (`sec/research-egress-expand`, merged with
+  `main` at `79db12f`), cited as `nixos-A <file>:<line>`.
+
+**Revised 2026-12-01 for store-pinned delivery.** #432 changed how research-agent code reaches
+production: no longer the live checkout and its 30-minute pull, but a pinned flake input copied to
+a store path (§12.0). Every mechanism here that watched the checkout, hashed it, or asked whether a
+file still existed in it was built for a tree that changes under a running process; a store path
+never does. Each such mechanism is kept below, struck through, as **removed in design** with its
+reason, so the history of why the design looks the way it does stays readable. The three that were
+live defects under the new delivery are fixed on this branch: the broker's reload identity (§12.2),
+its terminal drain (§12.2), and the protocol choice for a new server meeting an old guest (§12.4).
 
 ### 12.0 Facts this design rests on (verified)
 
 | Fact | Anchor | Consequence |
 |---|---|---|
+| **Store-pinned (2026-12-01).** research-agent code reaches production only as the flake input `research-agent-src`, pinned to a commit and copied to a store path, `pkgs.research-agent-mcp.src`. A change ships by `nix flake update research-agent-src` → nixos-config PR → merge → auto-deploy `nixos-rebuild switch`. `~/Repos/research-agent` feeds no unit any more. | nixos main `flake.nix:174-177`, `overlays/source-mcp-servers.nix:59-65` | A research-agent merge deploys nothing. Every code step is a separate nixos-config **pin bump**, and code⁻¹ is a **pin revert** (§12.1). No running process ever sees its code change underneath it: code is replaced only by replacing the process. |
+| **Store-pinned.** The host MCP server runs from a uv2nix venv of that src (`runpy` of `mcp_server.server` in the wrapper's bootstrap). The project is installed as a wheel, and the wheel's packages are `mcp_server`, `evals`, `scraper`, `broker` — **`scripts/` is not in it.** Verified on dellan: `/nix/store/zrjydqxvijvixsms1vgdmlaldp2jfyrg-research-agent-0.1.0/lib/python3.12/site-packages/` holds `evals/`, `mcp_server/` and the dist-info, nothing else (that is `main`'s wheel; this branch adds `scraper`, `broker`). | nixos main `overlays/source-mcp-servers.nix:24-26`, `overlays/research-agent-mcp.nix` (bootstrap, `runpy.run_module("mcp_server.server")`); research-agent `pyproject.toml` `[tool.hatch.build.targets.wheel]` | The old protocol choice read `scripts/.guest-protocol` next to `mcp_server/` — a path the package never has — so a packaged server would have answered "no marker" on every dial: legacy for ever in the transition era, closed for ever under `broker-only`. The advisor called it vacuous; it was worse, constant-false. Replaced by asking the guest (§12.4). |
+| **Store-pinned.** Both microVMs mount that src read-only at `/workspace` — the research VM the whole tree; the scraper the whole tree on `main`, only `${src}/scraper` at `/workspace/scraper` on nixos-A. The scraper runs `python3 /workspace/scraper/server.py`. The share source is passed with its string context discarded, and `restartTriggers = [ researchAgentSrc ]` on `microvm@<name>` is what keeps the src in a generation's closure. | nixos main `research-agent-microvm.nix:30,81-82`, `scraper-microvm.nix:69,96-97,223`; nixos-A `scraper-microvm.nix:42,114` | A guest sees a new src only when it restarts, so between a bump and that VM's roll **a new MCP meets an old guest** (§12.4), and the two VMs roll independently, so old shims meeting a new scraper is a normal path, not a fault path (§12.4, T2d). The runner holds no reference to the src it mounts — §12.7's GC row. |
+| **Store-pinned.** A running MCP process keeps the store path it was started from until its session reconnects; a session started after the switch gets the new pin. | nixos main `home/research-agent-mcp.nix:5`, `overlays/research-agent-mcp.nix` | The long-lived-server row below still holds — two server generations coexist for days — but neither generation's code can change under it any more. |
+| **Unverified:** a pure pin bump changes `/var/lib/microvms/<name>/current`. Expected, since the runner embeds each share's source path, so `declaredRunner` changes with the src; **unverified** (advisor 2026-12-01, "not verified" 1). | microvm `host/default.nix:113,133` | §12.3's `current != booted` is the only roll trigger left, so the lane must show `readlink current` changing across a bump that changes nothing else (§12.5). |
 | A switch restarts a declarative microVM whenever its guest toplevel changes. `microvm@<name>` gets `restartTriggers = [ toplevel ]` and `X-RestartIfChanged = restartIfChanged`, which defaults to true for declarative VMs. | microvm `host/default.nix:149-157`, `options.nix:151-159` | Any guest change (nixos-A's `:8124` rule, nixos-B's allowlist and share) would restart the research VM mid-run with no drain. **Must be taken over (§12.3).** |
 | A restart stops the VM through `ExecStop=…/booted/bin/microvm-shutdown`; `install-microvm-<name>` re-links `current` on every switch; `microvm-set-booted` records `booted`. | `host/default.nix:111-146`, `:258-270`, `:292-301` | `current ≠ booted` means "a guest change is pending a restart". This is the roll trigger. |
 | nixos-config deploys itself on merge to `main` (webhook plus poll, `nixos-rebuild switch`). | nixos `modules/nixos/nixos-auto-deploy.nix:166` | A merge is a deploy; the gates sit **between merges**. |
-| research-agent deploys by `git pull --ff-only` every 30 minutes. | nixos `home/jonathan-linux.nix:801` | Code arrives at an arbitrary moment; everything that runs code must cope with it changing underneath (§12.4). |
+| ~~research-agent deploys by `git pull --ff-only` every 30 minutes.~~ **Superseded by #432** (first row). | nixos `home/jonathan-linux.nix:801` | ~~Code arrives at an arbitrary moment; everything that runs code must cope with it changing underneath (§12.4).~~ Code now arrives only with a switch, as a new store path. |
 | The host MCP server is a long-lived stdio child of each Claude session. Its `server.py`, including the inline `_GUEST_SCRIPT` and the stdin protocol, is fixed in memory until that session reconnects. | `mcp_server/server.py:1150-1171` | Old `server.py` processes can outlive the code pull by days. The new guest-side code must keep serving them (§12.4). |
 | Research admission is `_VM_SLOTS` (2) cross-process flock slots at `~/.cache/research-agent/agent.lock.<i>`. `research()` polls non-blocking for up to `_VM_LOCK_WAIT_SECS` (1800 s), then returns `research backend busy`. The slot is held only around `_run_agent`; scanning and the artifact pull happen after release. | `server.py:694-698`, `:793-860`, `:1859-1870`, `:2501-2526` | Holding all slots blocks new runs without failing them, for up to 1800 s. The scraper's in-memory artifacts can still be awaiting a pull after the slot is freed. **The consequence went undrawn until 2026-11-04:** this is exactly why the T2 legacy roll can restart over a finished run's un-pulled artifacts, since the old scraper gives the roll no counter to wait on — see §12.7's legacy-roll row and §12.6 step 2's precondition. A fact can sit in this table, verified, and still have its consequence missed. |
 | On ssh rc=255, `_dial_agent` re-dials up to 2 times and waits up to 200 s for sshd. | `server.py:524-525`, `:1345-1385` | An undrained VM restart usually costs a full agent re-run, not a failure, but it is not guaranteed (a near-timeout run fails). So the drain is required, not optional. |
@@ -1248,6 +1265,32 @@ Anchors in this section:
 | `_run_agent` — and therefore every rc=255 re-dial inside it — runs **inside** `with _vm_lock(...)`. | `server.py:1858-1860` | A re-dial can never re-enter a slot the roll has taken: the run never released it. The roll needs no hysteresis against re-dials (§12.3). |
 
 ### 12.1 Sequence and PR split
+
+**Store-pinned sequence (2026-12-01).** A research-agent merge no longer deploys anything, so each
+code step is two merges in two repos: the research-agent merge (inert) and the nixos-config pin
+bump that ships it. The bump is the deploy, and the gates that used to sit after "the pull
+arrives" now sit after the bump. Six merges, four of them deploys:
+
+| # | Merge | Repo | Deploys? | Gate before the next merge |
+|---|---|---|---|---|
+| 1 | **nixos-A expand** | nixos-config | yes | G1 |
+| 2 | **research-agent switch** (this branch) | research-agent | **no** — nothing names the commit yet | G0 re-run against this exact merge commit |
+| 3 | **pin bump 1**: `research-agent-src` → step 2's merge commit | nixos-config | yes — broker units appear, new MCP sessions get the new code, both VMs roll | G2, G3 |
+| 4 | **nixos-B contract** | nixos-config | yes | G4 |
+| 5 | **research-agent cleanup** | research-agent | no | — |
+| 6 | **pin bump 2** → step 5's merge commit | nixos-config | yes | G5 |
+
+**Do not fuse a bump into nixos-A or nixos-B** (advisor, 2026-12-01). Fused into A, G1 would be
+measured with the new code already live, and the lane's old-code steps would test nothing; fused
+into B, G3 — "no legacy-capable process alive" — would have to hold before the code that makes
+legacy optional had ever run. G1 and G3 are the reason the steps are separate.
+
+Rollback mirrors it: B⁻¹ → **bump-1⁻¹** (a nixos-config revert of the bump; this is code⁻¹) →
+A⁻¹. Reverting the research-agent merge itself does nothing to a host. nixos-config is PR-gated,
+so every bump is a PR whose merge click is Jonathan's, like the other nixos-config steps.
+
+The table below is the original four-merge plan. Its "what it does" column still holds; read
+"research-agent switch" as steps 2 + 3 above and "cleanup" as 5 + 6.
 
 There are four merges. The first three are the switchover; the fourth deletes dead code. Every
 merge waits for the previous step's live gate (§12.6).
@@ -1262,6 +1305,14 @@ merge waits for the previous step's live gate (§12.6).
 Three PRs cannot do it. A fourth, deletion-only PR is the minimum, because the legacy path must
 exist at the moment of the code switch (old MCP processes are alive then) and must not exist in
 the final state.
+
+**Store-pinned amendments to the nixos-A hunks below (2026-12-01).** The `research-broker.nix`
+row's "path unit, the code-watch oneshot including its stop step" is **removed in design** (§12.2:
+the switch itself starts, reloads and stops the units). In its place nixos-A carries the §12.2
+contract: units under `lib.mkIf (builtins.pathExists "${src}/broker/server.py")`,
+`reloadIfChanged = true`, the `/etc/research-broker/code` link and the two
+`RESEARCH_BROKER_CODE_*` variables, binds from `${src}`. The roll machinery loses its checkout
+trigger and fingerprint (§12.3).
 
 **Hunk split of the existing nixos commits:**
 
@@ -1298,6 +1349,79 @@ stopped broker) into the permanent `vm-microvm` lane, then delete `vm-egress-swi
 `legacyPaths` option together. That retirement is a follow-up issue, not part of these four PRs.
 
 ### 12.2 The broker: start on first code, graceful reload on every change
+
+**Store-pinned (2026-12-01): presence, reload, stop.** Code is `${src}`, an immutable store path,
+and it changes only with a switch. So the switch is the only event the broker has to react to, and
+systemd already has a verb for each case:
+
+| Switch does | Because | Broker sees | Broker does |
+|---|---|---|---|
+| starts the sockets | the bump that first ships `broker/` adds the units (`lib.mkIf (builtins.pathExists "${src}/broker/server.py")`, evaluated at build time); new socket units `wantedBy = [ "sockets.target" ]` are started by the switch | its first connection | start (socket activation) |
+| reloads the service | a later bump changes the unit (its `RESEARCH_BROKER_CODE_ROOT` names the new src) and the unit has `reloadIfChanged = true` | SIGHUP | **handover** if the code moved, otherwise no-op |
+| stops the service and sockets | a pin revert (code⁻¹) to code without `broker/` removes the units; a switch stops removed units | SIGTERM | **terminal stop**: serve registered runs out, then drain |
+
+**Reload contract** (nixos implements, `broker/server.py` reads; fixed on this branch, `b5c77ef`):
+
+1. `environment.etc."research-broker/code".source = src;` — `/etc/research-broker/code` resolves to
+   `${src}` and the activation script re-points it on every switch.
+2. On `research-broker.service`:
+   `Environment = [ "RESEARCH_BROKER_CODE_LINK=/etc/research-broker/code" "RESEARCH_BROKER_CODE_ROOT=${src}" ]`,
+   `reloadIfChanged = true`, `ExecReload = kill -HUP $MAINPID`,
+   `BindReadOnlyPaths = [ "${src}/broker:/run/rb/broker" "${src}/scraper:/run/rb/scraper" ]`, the
+   rest of the unit as before (`TimeoutStopSec = 210`, `StateDirectory`, `Restart = on-failure`).
+   `ROOT` is what makes a bump change the unit, so the switch reloads it; no `restartTriggers`.
+3. On SIGHUP the broker compares `realpath($RESEARCH_BROKER_CODE_LINK)` with
+   `realpath($RESEARCH_BROKER_CODE_ROOT)`. Equal: a no-op, as before — the same process keeps
+   serving, no drain, no state write. Different, **or the link does not resolve**: the handover
+   drain below, exit 0, and socket activation starts the new `ExecStart` on the next connection,
+   which loads `runs.json`. Without the link variable (a broker run from a checkout) the old digest
+   comparison applies unchanged. `/admin/health` reports `code_root`.
+
+Two choices in that contract were made against the obvious alternative:
+
+- **The loaded identity comes from the unit, not from the broker's own path.** The obvious design
+  compares the link's target with the process's own code root. Production runs the broker from the
+  `/run/rb` binds, which name no src, so that comparison would differ on every reload — the no-op
+  would never fire.
+- **It is passed in, not read from the link at start.** Reading the link at start would race the
+  switch: a connection arriving after the activation script re-points `/etc` but before
+  `daemon-reload` socket-activates the *old* `ExecStart`, which would then record the *new* src as
+  its identity and treat the next reload as a no-op — stale code until the bump after. The unit's
+  own `ROOT` is fixed when the unit is written.
+
+**This relies on one unverified ordering:** `switch-to-configuration-ng` running the activation
+script (which re-points `/etc`) before it reloads units. The lane must assert it: after a bump the
+switch lists `research-broker.service` under *reloading* and never *restarting*, and
+`/admin/health` `code_root` equals the new src (§12.5). If the switch ever restarts the unit
+instead, the code still arrives, but through the terminal stop below, which waits for runs and
+refuses registrations meanwhile — a stall, not a handover.
+
+**SIGTERM is always a stop** (fixed on this branch, `b5c77ef`). With `reloadIfChanged` a code change
+is a SIGHUP, so a SIGTERM means the unit was removed (code⁻¹), an operator stopped it, or the host is
+shutting down. In every case the broker first persists the registry, then keeps serving its
+registered runs until they deregister, up to `DRAIN_RUNS_BUDGET_S` (150 s), answering `503 stopping`
+to new registrations, and logs `terminal stop: runs drained` or `terminal stop: DROPPING n run(s)`;
+then the drain below. **Trade-off, accepted:** `systemctl restart research-broker` and host shutdown
+now wait up to 150 s while runs are registered, and refuse new runs meanwhile. Simplest correct: no
+signal needs to know whether a successor will follow, which was the question `_successor_possible()`
+got wrong.
+
+**Removed in design (2026-12-01):**
+
+- ~~`systemd.paths.research-broker-code` and the `research-broker-code` oneshot~~ — nothing on disk
+  changes any more; the switch itself starts, reloads and stops the units (table above).
+- ~~`ConditionPathExists=…/broker/server.py` on the three units~~ — presence is decided when the
+  configuration is evaluated (`mkIf`), so a condition systemd never re-evaluated has nothing left
+  to guard.
+- ~~The digest self-check as the production reload identity~~ — the broker's tree is an immutable
+  store path whose digest never changes, so every reload was a no-op and a bump left the old code
+  serving for ever (advisor 2026-12-01 §1.1, confirmed in code). Kept only for a broker run from a
+  checkout.
+- ~~`_successor_possible()`~~ ("does `broker/server.py` still exist?") — a store path always has it,
+  so the answer was always "a successor will load the state" and the T6b terminal drain never ran
+  (advisor §1.2, confirmed). Replaced by "SIGTERM is a stop".
+
+Everything from here to **Graceful reload** is the pre-#432 design, kept for its reasoning.
 
 **First arrival.** The sockets carry `ConditionPathExists=…/broker/server.py`
 (`research-broker.nix:60,66,79,93`). They are skipped at the A switch and nothing starts them
@@ -1362,12 +1486,13 @@ when the pull later creates the file. Add to nixos-A:
 `ExecReload=kill -HUP $MAINPID`, `TimeoutStopSec=210`, `StateDirectory=research-broker`,
 `StateDirectoryMode=0700`, and `Restart=on-failure` stays):
 
-1. The broker sets `stopping` on **`SIGTERM`, or on `SIGHUP` whose recomputed digest differs from
-   the one it loaded** (or whose tree cannot be read). A `SIGHUP` with an unchanged digest is a
-   **no-op**: the same process keeps serving, with no drain and no state write — see step 4's
-   rationale for why the oneshot can therefore reload unconditionally. The boot digest is taken
-   before the broker's own modules are imported, so a pull racing startup can only cause one extra
-   reload, never stale code passing as current.
+1. The broker drains on **`SIGTERM`, or on `SIGHUP` whose code identity moved** — store-pinned: the
+   link no longer resolves to the src the unit started it from (see the contract above); from a
+   checkout: the recomputed digest differs (or the tree cannot be read). A `SIGHUP` whose identity
+   has not moved is a **no-op**: the same process keeps serving, with no drain and no state write.
+   A `SIGTERM` additionally serves its registered runs out before step 3 (see "SIGTERM is always a
+   stop" above). The boot digest is taken before the broker's own modules are imported, so a pull
+   racing startup can only cause one extra reload, never stale code passing as current.
 2. **Persist the run registry immediately, before any waiting.** Write
    `$STATE_DIRECTORY/runs.json`: token hashes, ledgers, budget counters, sid→run map, and
    absolute `expires`. Temp file, fsync, rename. Mode 0600 under a 0700 DynamicUser state dir.
@@ -1432,6 +1557,33 @@ switchover effect.
 
 ### 12.3 VM restarts: drained rolls, never restart-on-switch
 
+**Store-pinned (2026-12-01): one trigger left.** A guest's code is its share source, and the share
+source changes only with a switch, which re-links `current`. So:
+
+- **Stays:** `current != booted` as the need check, for **both** VMs, and the directory watch on
+  `/var/lib/microvms/<name>` that fires it. For the scraper this now also covers its code, since
+  scraper code arrives only with its share. Depends on the §12.0 row that is still unverified —
+  that a pure pin bump changes `current`. `restartIfChanged = false`, the slot hold, the scraper's
+  `open_sessions` / `pending_artifacts` idle criterion, the rolling marker and the release are all
+  unchanged.
+- **Removed in design**, each because the code a guest runs can no longer change without
+  `current` changing first:
+  - ~~the scraper's `stale` field as a roll trigger, and `fingerprint()` / `STAMP` for a scraper
+    without it~~ (nixos-A `research-vm-roll.nix:143-151,174-189,267-271,322`) — they detected
+    checkout edits under a running scraper; there are none. The scraper may keep reporting `stale`
+    until PR 4; the roll stops reading it;
+  - ~~`PathChanged=/home/jonathan/Repos/research-agent/scraper`~~ (nixos-A
+    `research-vm-roll.nix:605-606`) — the checkout feeds no guest;
+  - ~~the per-run agent snapshot~~ (`scripts/run-agent.sh:229-265`) — it pinned a run's shims
+    against a pull landing mid-run; `/workspace` is now a store path for the guest's whole boot. The
+    code stays until PR 4 (harmless, one `cp -a` per run).
+- **Readiness** (step 5) for the scraper is `/health` ok; "and reports `stale: false`" goes with
+  the field.
+
+The two VMs still roll **independently**, so for a while after a bump the research VM can run the
+old shims against a new scraper, or the reverse. That is now an ordinary state of every bump, not
+a fault path, and it is why §12.4's unbound-session branch and T2d stay.
+
 nixos-A sets `microvm.vms.research-agent.restartIfChanged = false` and
 `microvm.vms.scraper.restartIfChanged = false`. The switch still runs `install-microvm-<name>`
 (re-links `current`) but no longer restarts `microvm@<name>`. The restart becomes a separate,
@@ -1451,9 +1603,9 @@ Triggers:
   path, which itself never changes. Watching the directory sees the re-link as the create/move it
   is. Proved by the nixos-A lane (GREEN8): the symlink form never triggered the roll, the directory
   form did;
-- for the scraper, also `PathChanged=/home/jonathan/Repos/research-agent/scraper`. New scraper
+- ~~for the scraper, also `PathChanged=/home/jonathan/Repos/research-agent/scraper`. New scraper
   code is loaded only when `scraper-http` restarts, and virtiofs does not deliver host-side
-  inotify into the guest.
+  inotify into the guest.~~ **Removed in design (2026-12-01):** the checkout feeds no guest.
 
 Algorithm:
 
@@ -1574,7 +1726,8 @@ Algorithm:
   starts in an all-idle window;
 - a run that spans a code pull: unaffected. The VM does not restart for research-agent code
   (`run-agent.sh` and the shims are read per run from the share). Running bash and shim
-  processes keep their old inode, since git replaces files by rename.
+  processes keep their old inode, since git replaces files by rename. **Store-pinned:** nothing is
+  pulled; a run sees one src from start to end, and the next roll brings the next one.
 
 The "settle at an idle window" policy cannot starve calls; it can only delay the roll. A roll
 pending for over 24 h raises a notification. Under single-operator load, idle windows occur
@@ -1618,14 +1771,56 @@ would have come back "verified" without having been tested. Run T1 before trusti
 
   - **Era check first.** In the `broker-only` era the only outcomes are broker mode or fail closed.
   - Inside the transition era (absent or `legacy-ok`):
-    - **broker mode** when the admin socket path exists **and** the checkout it runs from has
-      `scripts/.guest-protocol` = `broker-v1` (a new marker file). This catches a reverted
-      checkout under a new in-memory server.
-    - **legacy mode** (today's 11-field stdin with keys, unchanged `_GUEST_SCRIPT` shape) when the
-      admin socket path is **absent (ENOENT)** or the marker is missing.
+    - **broker mode** when the admin socket **is listening** (a connect, never a stat — §12.7)
+      **and the guest** the slot reached says `broker-v1` (below).
+    - **legacy mode** (today's 11-field stdin with keys, unchanged `_GUEST_SCRIPT` shape) when
+      nothing listens on the admin socket, or the guest is pre-broker.
+    - ~~"…and the checkout it runs from has `scripts/.guest-protocol` = `broker-v1`. This catches a
+      reverted checkout under a new in-memory server."~~ **Removed in design (2026-12-01):** a
+      store-pinned server's own src is the new pin by construction and cannot be reverted under
+      it, and the packaged server has no `scripts/` at all (§12.0), so the check said nothing
+      about the guest — the one thing that decides whether broker fields can be used.
   - **fail closed** in every other case: socket present but registration fails; socket absent in
-    the `broker-only` era; legacy permitted but no keys in env; era value unrecognised. Error
-    `research-broker unavailable`.
+    the `broker-only` era; a pre-broker guest in the `broker-only` era; legacy permitted but no
+    keys in env; era value unrecognised. Error `research-broker unavailable`.
+
+  **The guest decides between broker and legacy (2026-12-01, fixed on this branch `75cc63f`).**
+  After a pin bump every *new* MCP session runs the new code at once, while each microVM keeps its
+  old `/workspace` until its drained roll (§12.0, §12.3). So a new server can win a slot on a guest
+  whose `run-agent.sh` has never heard of a broker token — advisor risk 1, and the commonest skew
+  of every bump, not an edge case. Sending it the four broker fields would run the agent with no
+  keys and, through the old shims' direct `:8123` path, no URL gate.
+
+  So for a broker candidate the server asks the guest, per ssh attempt and inside the slot: one
+  extra ssh connection running the fixed command
+  `cat /workspace/scripts/.guest-protocol 2>/dev/null; exit 0` (no agent runs on that connection).
+  The answer is cast to a closed vocabulary — exactly `broker-v1`, or "pre-broker" for anything
+  else, absence included — and is never logged or passed on. Then:
+
+  | Era | Guest `broker-v1` | Guest pre-broker |
+  |---|---|---|
+  | absent / `legacy-ok` | broker | **legacy**, `mode=legacy reason=guest-pre-broker` (then `closed reason=legacy-no-keys` if the process has no keys in env) |
+  | `broker-only` | broker | **closed**, `mode=closed reason=guest-pre-broker` |
+
+  - A pre-broker guest is never registered with the broker.
+  - A probe that gets ssh rc 255 (or times out) is a transport failure and follows the dial's own
+    rc=255 policy: wait for sshd, re-ask on the next attempt.
+  - A legacy dial (nothing listening on the admin socket) does not probe: both generations of
+    guest serve the legacy protocol.
+  - **Probe and dial are two connections.** An undrained guest restart in between (the watchdog)
+    could swap the guest. So `_GUEST_SCRIPT_BROKER` re-checks the same file guest-side and exits
+    **14** before reading a field if it is not `broker-v1`: that call fails, instead of a
+    pre-broker `run-agent.sh` running with a broker token and no gate.
+  - **What a lying guest can buy:** in the transition era, the legacy protocol, which that era
+    permits anyway (keys exported, `:8123` routed) — the same exposure as before nixos-A, never
+    more. In `broker-only`, a non-`broker-v1` answer is a closed dial. The era file stays the
+    control.
+  - Cost: one ssh round trip per broker-candidate attempt (loopback; tens of ms against a
+    multi-minute run).
+
+  The lane assertion for the wrong-order sub-run (§12.5 T6) changes with it: code⁻¹ before B⁻¹ now
+  reads `mode=closed reason=guest-pre-broker era=broker-only` once the research VM has rolled back,
+  where it used to read `reason=no-protocol-marker` (nixos-A `tests/egress-switchover/script.py:553`).
   - Every dial logs `mode=broker|legacy|closed reason=… era=<value|absent>`. `mode=closed` is a
     refused dial: nothing was dialled and no secret was read. §12.5's assertions use these exact
     tokens — do not write `era=yes|no` anywhere.
@@ -1687,6 +1882,11 @@ would have come back "verified" without having been tested. Run T1 before trusti
     legacy.
 - **Shims (new):** with `RESEARCH_BROKER_TOKEN` set → broker routes. Without it → today's direct
   calls (keys from env, scraper via `10.0.2.2:8123` and `/etc/scraper/token`).
+
+  **Store-pinned note (2026-12-01): the version mixing described in the next paragraphs cannot
+  happen any more inside one run** — the guest's `/workspace` is a store path for its whole boot —
+  so the per-run snapshot it motivated is redundant (§12.3). The *cross-VM* mixing it also
+  describes (old shims, new scraper) remains, because the two VMs roll independently.
 
   **This whole table assumes one run uses one version of the code. That was not true, and the
   assumption is the dangerous part** (found by the lane at T6b, 2026-11-04; fixed by pinning the
@@ -1799,11 +1999,14 @@ would have come back "verified" without having been tested. Run T1 before trusti
 |---|---|---|---|---|
 | S0 today | legacy ✓ | — | ✓ | |
 | S1 after A | legacy ✓. Hosts, `:8123` and the share are still there; the VM roll is drained. | — | ✓. The broker is inert. | |
-| S1′ research-agent merged **before** A deploys (wrong order) | legacy ✓ (new `run-agent.sh` legacy branch) | **legacy** ✓ (`egress-era` absent → transition era; keys from env) | n/a | **Recommended handling: degrade safely**, not "refuse fast". It equals today's exposure, never more: keys are in the VM only for runs that would have had them anyway. Refusing fast would violate zero downtime. This is why the era file carries a *value* rather than being present-or-absent — see §12.4. A deploy-order check still runs: the G1 gate must pass before the research-agent merge, and `mode=legacy reason=no-broker` after G1 is an alert. **This row is also why the `_SECRET_ENV` trim moves to PR 4** (§12.1): the legacy branch here needs all 8 keys resolvable from env, and it is env-only by §12.4. |
-| S2 after research-agent pull | legacy ✓ (new guest code, legacy branch) | broker ✓ | scraper: old until its roll, new after; both serve both | Two broker reloads and a scraper roll happen here, all drained. |
+| ~~S1′ research-agent merged **before** A deploys (wrong order)~~ **Removed in design (2026-12-01):** a research-agent merge deploys nothing, and bump 1 and nixos-A are merges into one nixos-config history in a fixed order (§12.1). The degrade-safe behaviour below still holds in code if a bump ever did land first (no socket → `legacy/no-broker`), but there is no longer a deploy path that reaches it by accident, and T2c is retired with it (§12.5). | legacy ✓ (new `run-agent.sh` legacy branch) | **legacy** ✓ (`egress-era` absent → transition era; keys from env) | n/a | **Recommended handling: degrade safely**, not "refuse fast". It equals today's exposure, never more: keys are in the VM only for runs that would have had them anyway. Refusing fast would violate zero downtime. This is why the era file carries a *value* rather than being present-or-absent — see §12.4. A deploy-order check still runs: the G1 gate must pass before the research-agent merge, and `mode=legacy reason=no-broker` after G1 is an alert. **This row is also why the `_SECRET_ENV` trim moves to PR 4** (§12.1): the legacy branch here needs all 8 keys resolvable from env, and it is env-only by §12.4. |
+| S2 after research-agent pull — **store-pinned: after pin bump 1** | legacy ✓ (new guest code, legacy branch) | broker ✓ — **on a guest that has rolled**; on a not-yet-rolled guest `legacy reason=guest-pre-broker` ✓ | scraper: old until its roll, new after; both serve both | Store-pinned: the broker sockets start with the switch, both VMs roll, all drained; a later bump is a broker reload (handover). |
 | S3 contract gate | must be **zero** alive | broker ✓ | | see G3 |
 | S4 after B | ✗ **would fail**: no keyed hosts, no `:8123` (excluded by G3) | broker ✓, or fail closed. **Legacy is impossible because `egress-era` = `broker-only`** — not merely because the wrapper stopped exporting keys. Key absence alone would not have sufficed: `_secret()` falls back to the GNOME keyring (`server.py:440-457`), so a legacy dial could still have resolved `exa-api-key` and `tavily-api-key`. B clears those keyring entries too. | | The research VM rolls, drained. |
 | S5 after cleanup | — | broker ✓ | | |
+
+**New server, old guest** (store-pinned, every bump): legacy while the era permits it, closed
+under `broker-only` — never broker fields to a pre-broker guest (above).
 
 **A run that starts on old code and spans the pull** finishes:
 - its shims are already-running processes;
@@ -1811,6 +2014,58 @@ would have come back "verified" without having been tested. Run T1 before trusti
 - B is gated on zero legacy-capable processes.
 
 ### 12.5 E2E switchover lane: `vm-egress-switchover` (nixos-config, added in nixos-A)
+
+**Store-pinned lane spec (2026-12-01). Spec only — the nixos side implements it.** The lane below
+swaps code with a `git pull` on a host checkout that production no longer has. Under #432 a code
+step is a switch into a configuration whose `src` is a different pin, so the lane must swap code
+the same way, or it tests a delivery path nobody runs:
+
+1. **Code as specialisations.** `research-agent-old` and `research-agent-new` stay as the two
+   inputs, but feed `src` (the `pkgs.research-agent-mcp` override that every consumer reads:
+   wrapper, broker unit, both share sources) instead of a git repo. The host gets specialisations
+   for each (era × code) the timeline visits — `code` = new pin, `code⁻¹` = old pin — and T2 / T6b
+   become `switch-to-configuration test` into them. A third pin, `code2` (`research-agent-new`
+   plus one trivial commit outside `broker/` and `scraper/`), drives the reload step. The
+   `/home/jonathan/Repos/research-agent` git repo, its bare origin and the pull go.
+2. **MCPs from the real wrapper package.** `legacy-mcp` / `new-mcp` are spawned through the
+   specialisation's `research-agent-mcp` wrapper (stdio MCP, a minimal client in the harness), not
+   `loadgen.py` importing `mcp_server.server` from a copy. That discharges boundary items 3 (the
+   stdio layer and `research()`'s returned string), 10 (the wrapper's exports, per phase) and 14
+   (G3's marker is then written by `server.main()` itself), and it is the only way the lane runs
+   the packaged server — the wheel without `scripts/` that made the old protocol check
+   constant-false (§12.0). Old sessions are kept alive across switches by keeping their process,
+   exactly as a pane does.
+3. **Guests mount the pinned src.** The `agent` and `scraper` nodes take `/workspace` from the src
+   of the specialisation they are rebooted into (not an NFS export of a checkout), so a guest
+   sees new code only after its roll — the property §12.4's guest probe exists for.
+4. **Step changes:**
+   - **T2** = switch into `code`. Assert: the broker sockets are started by the switch (no path
+     unit exists); `readlink /var/lib/microvms/<name>/current` changes for both VMs (§12.0's
+     unverified row); before the research VM's roll, a call from `new-mcp` logs
+     `mode=legacy reason=guest-pre-broker era=legacy-ok` and succeeds — **hold the research VM's
+     roll for that call** (one slot held by the harness), or the roll wins the race and the skew
+     is never exercised; after the roll, `mode=broker reason=broker-present`.
+   - **T2b** = switch `code` → `code2`. Assert: the switch lists `research-broker.service` under
+     *reloading* and not *restarting*; `/admin/health` `code_root` equals `code2`'s src and
+     `realpath /etc/research-broker/code`; the long browse run spans it and finishes
+     (`runs.json` round trip). This is the §12.2 reload contract and its unverified ordering.
+   - ~~**T2c**~~ **retired** with S1′ (§12.4 matrix): no deploy path reaches it.
+   - **T2d** stays, driven by order instead of a kill: roll the scraper before the research VM, and
+     open a session from a run on the old guest. The undrained-restart variant is moot (a scraper
+     restart now reloads the same src).
+   - **T6b** code⁻¹ = switch to the old-pin specialisation. Assert the switch *stops* the broker
+     units (removed), the journal shows `terminal stop: runs drained` and never `DROPPING` for the
+     driven 60 s run, which ends `ok: true`; the keyless G2⁻¹ MCP fails closed with
+     `mode=closed reason=legacy-no-keys` once its guest has rolled back. The wrong-order sub-run
+     asserts `mode=closed reason=guest-pre-broker era=broker-only`, not `no-protocol-marker`.
+     T2c's stale-socket assertion moves here: the removed socket unit leaves
+     `/run/research-broker/admin.sock` behind (`RemoveOnStop=no`), and a surviving new-code MCP
+     with keys dials `mode=legacy reason=no-broker`, not `broker-present`.
+   - **New, GC:** with the research VM's roll deferred (a slot held), run `nix-collect-garbage`
+     after the switch and assert the guest still serves — the §12.7 GC row, which needs the
+     nixos side's GC root to pass.
+
+Everything below is the pre-#432 lane, still accurate for what it measured.
 
 **Code under test.** Two non-flake inputs:
 - `research-agent-old`: pinned to research-agent `main` before the switch (`e92646e`);
@@ -1885,7 +2140,7 @@ Every broker-mode call also runs the canary steps, which must come back `refused
 | T1 | `host: /run/current-system/specialisation/expand/bin/switch-to-configuration test` (as the auto-deploy would). | Switch output does **not** list `microvm@research-agent` under restarting. The roll fires, waits for an idle window and stub-reboots `agent` into `expand`. In-flight calls complete. **Zero failed calls.** `:8124` and `:8123` reachable from `agent`; `api.exa.ai` resolves; broker sockets inactive (condition). |
 | T2 | `git -C /home/jonathan/Repos/research-agent pull --ff-only`; start `new-mcp`. | The path unit starts the broker sockets. The scraper roll fires (code hash) and restarts once `/health` reports 0 sessions and 0 pending artifacts, with no artifact loss (the screenshot step's artifacts present). `new-mcp` dials log `mode=broker era=legacy-ok`. **`legacy-mcp`'s protocol is asserted guest-side, not from its own log:** commit 1's `server.py` has no `mode=` logging at all, so an assertion on `mode=legacy` in its output is vacuous. Instead the new `run-agent.sh` (which commit 1's inline `_GUEST_SCRIPT` execs) records the protocol it was handed — field count and absence of `RESEARCH_BROKER_TOKEN` — to the guest log, and the lane reads it there. Zero failed calls. |
 | T2b | Commit a no-op change under `broker/` to origin and pull again. | Broker reload: `runs.json` round-trip (one long browse run spans it and finishes), queued requests served, zero failed calls. |
-| T2c | Wrong-order check (separate fresh sub-run of host+agent at base config with new code). | New `server.py` → `mode=legacy reason=no-broker`, calls succeed. |
+| ~~T2c~~ | ~~Wrong-order check (separate fresh sub-run of host+agent at base config with new code).~~ **Retired 2026-12-01** with S1′ (§12.4): a research-agent merge deploys nothing. | ~~New `server.py` → `mode=legacy reason=no-broker`, calls succeed.~~ |
 | T3 | Stop `legacy-mcp` between calls (session end); run the G3 gate script. | Gate passes only now. Run it before the stop as well and assert it **fails**. |
 | T4 | `switch-to-configuration test` into `contract`. | Roll → agent reboots into `contract`. Zero failed calls. |
 | T5 | Final state. | Inside a running fake-agent jail: `env`, `/proc/*/environ`, `/workspace`, `/etc` contain none of the 8 test key values, and `/etc/scraper` is absent. `getent ahostsv4 api.exa.ai` fails on `agent`; `10.0.2.2:8123` refused from `agent`; the broker serves (`new-mcp` calls ok); every canary step `refused`; **`/var/log/canary` empty**; upstream logs show no request for a keyed host from the agent's address. **`/etc/research-agent/egress-era` reads `broker-only`**, and the keyring holds none of the 8 keyed secrets. |
@@ -2052,6 +2307,32 @@ scraper emitted the same wrong field name the roll read.
 
 ### 12.6 Live runbook, gates and probe loop
 
+**Store-pinned runbook changes (2026-12-01).** Read the table below with these substitutions; the
+gates themselves stand.
+
+1. **Step 2 is two merges.** "Merge research-agent; the pull arrives" becomes: merge research-agent
+   (deploys nothing), then merge **pin bump 1** (§12.1). The step-2 precondition (no report in
+   flight) and every G2 check apply to the **bump**, not to the research-agent merge. Step 5 is
+   likewise the cleanup merge plus **pin bump 2**.
+2. **G2's code checks change.** "`/admin/health` has the code hash = the checkout hash" becomes
+   `/admin/health` `code_root` = `readlink -f /etc/research-broker/code` = the bump's src. "The
+   scraper roll finished (`/health` hash = checkout)" becomes `readlink current == readlink booted`
+   for **both** VMs. Add: `server.log` shows no `reason=guest-pre-broker` dial *after* the research
+   VM's roll (before it, those lines are the expected skew, and every one of them must have
+   succeeded).
+3. **code⁻¹ is a pin revert** (a nixos-config revert of bump 1), not a revert on research-agent
+   `main`. The switch stops the removed broker units; the service stop is a SIGTERM, i.e. the
+   terminal drain (§12.2), so "the code-watch oneshot sees `broker/` vanish" in step 2's rollback
+   cell is replaced by the switch. G2⁻¹(a) (`active_runs == 0` first) and (b) (no keyless
+   `broker-only`-era MCP alive) both stand; (b)'s chain now runs through the guest —
+   `legacy/guest-pre-broker` → `closed/legacy-no-keys` once the research VM has rolled back —
+   instead of through a removed protocol marker.
+4. **Also after any bump that changes the broker: no `DROPPING`, and `reloading` not `restarting`**
+   for `research-broker.service` in the deploy's switch output. A restart there means the
+   §12.2 ordering assumption failed; the code still arrives, but through a terminal stop.
+5. **GC:** do not run `nix-collect-garbage` (or let `nix.gc` run) between a bump and both VMs'
+   rolls unless the nixos side's booted-src GC root is in place (§12.7).
+
 **Precondition on the whole runbook, added 2026-11-05:
 https://github.com/jonathanmoregard/research-agent/issues/52 lands first.** `_vm_lock` has no
 cross-process fairness, and b13g measured a **975.5 s** slot wait (54% of the 1800 s bound) inside
@@ -2090,7 +2371,7 @@ for the whole switchover window, so a 60 s idle window remains possible. Each it
 |---|---|---|---|
 | 0 | #308 deployed; lane `vm-egress-switchover` green on the A PR; start the probe. | 30 min of clean probe at S0. **G0, added 2026-11-05: re-pin and re-run the lane immediately before this step.** Both flake inputs decay silently and nothing turns red when they do — `research-agent-old` must equal research-agent `main` HEAD, and `research-agent-new` must equal the **exact merge candidate** of step 2. Found by the second nixos-A review: `research-agent-old` was pinned at `e92646e` (PR #40) while `main` had moved 22 commits to `2cdb188`, including `e142756`, which moved all eight keys out of `bwrap` argv into inherited exports — so every old-code step was replaying a host that no longer exists. The new side decays the same way and was measured doing it: pinning `6afe86f` vs `c00831b` gives different lane drvPaths (`s6cf89qg…` / `y7hw9gg6…`), so a stale pin keeps passing against code that is not what gets merged. A flake assertion cannot catch either, since neither input has a local notion of "current" — hence a runbook gate. **Merge #41 as a merge commit, not a squash**, or the pinned sha stops being fetchable once the branch is deleted and the lane becomes unreproducible. | — |
 | 1 | Merge **nixos-A** (auto-deploys). | **G1:** `research-vm-roll@research-agent` finished (`booted == current`; journal shows "idle window → restart → ready"); guest `nft list ruleset` has both `:8123` and `:8124`; `systemctl show research-broker.socket -p ConditionResult` = `no`; the `.path` units are active; probe clean; one real normal research call ok. | Revert A on `main` (auto-deploys). The broker units disappear (they were inert). **A⁻¹ is NOT drained — corrected 2026-11-03, measured in the lane.** Reverting A removes the roll units themselves, so nothing is left to drain with, and `microvm@research-agent` goes back to `restartIfChanged=true`, so `switch-to-configuration` restarts it immediately and kills any in-flight run. Drain by hand before reverting: stop accepting new calls and wait for `_vm_lock` to go free (≤ the 165 s route bound, not the 1800 s lock wait), then revert. The earlier claim that "the roll restarts the VM drained back to base" was false — the roll cannot drain its own removal. |
-| 2 | **Precondition, added 2026-11-04: no report in flight.** `ls -l` the reports dir and confirm no zero-length `<report_id>.md` — that file is touched before the jail runs (`mcp_server/server.py:2247`) and filled at the end, so a zero-length one means a run is still being scanned. This is the gate against the T2 legacy roll dropping that run's artifacts: the roll holds every slot, but `_vm_lock` covers only `_run_agent`, so the scan and `fetch_artifacts` happen after the slot is released and the old scraper reports no counters for the roll to wait on (§12.7). Keep it clear until the scraper roll reports `ready`. Then: merge **research-agent**; the pull arrives (cron, or run it by hand to watch). | **G2:** both broker sockets active; `curl --unix-socket /run/research-broker/admin.sock …/admin/health` has the code hash = the checkout hash; the scraper roll finished (`/health` hash = checkout); `server.log` shows `mode=broker era=legacy-ok` for new processes; **legacy dials are attributed by PID, not by their own log line** — pre-pull `server.py` has no `mode=` logging, so the check is "every `mcp_server.server` PID lacking the `/run/user/1000/research-agent-mcp/<pid>` marker is a pre-pull PID" (the same marker G3 uses), cross-checked against the guest-side protocol record `run-agent.sh` writes; probe clean on **both** paths; §8.4 workflow checks pass; the broker canary (`?k=probe` refused) holds. | **G2⁻¹ first, and it has two halves. (a) Added 2026-11-05: `active_runs == 0` on the broker's `/admin/health` before the revert lands.** A broker-token run in flight at code⁻¹ is dropped — the broker now serves the registry out on a terminal stop (`DRAIN_RUNS_BUDGET_S`, 150 s) and logs `DROPPING n run(s)` if it cannot, but a long research call outlasts any budget, so the gate is the real answer and the drain is the net. Watch for `terminal stop: runs drained` in the journal; `DROPPING` means a user lost a report. **(b) Added 2026-11-04: no MCP process spawned during the `broker-only` era may still be alive.** Such a process has no keys in its environment (B dropped the exports; B⁻¹ only affects new spawns), so when code⁻¹ removes the protocol marker it falls to `legacy/no-protocol-marker` → `closed/legacy-no-keys` → `research-broker unavailable` until its session reconnects. Drain those panes first; identify them with the same `/run/user/1000/research-agent-mcp/<pid>` marker generation check this row's forward gate uses. See §12.7. Then: revert the merge on `main` (cron pulls). New in-memory servers see the protocol marker gone and `egress-era` = `legacy-ok` → legacy mode — **with keys exported only if the process predates B or postdates B⁻¹**; that is what G2⁻¹ is for, and this cell used to claim "keys still exported ✓" unconditionally. The code-watch oneshot sees `broker/` vanish and **explicitly stops** the sockets and the service, draining under the same 210 s (§12.2 step 2). *Not* `ConditionPathExists` — that is evaluated only on start, so nothing would have stopped already-active sockets. The scraper roll reloads old scraper code once `/health` reports idle. |
+| 2 | **Store-pinned: this row is pin bump 1, after the inert research-agent merge (see the substitutions above).** **Precondition, added 2026-11-04: no report in flight.** `ls -l` the reports dir and confirm no zero-length `<report_id>.md` — that file is touched before the jail runs (`mcp_server/server.py:2247`) and filled at the end, so a zero-length one means a run is still being scanned. This is the gate against the T2 legacy roll dropping that run's artifacts: the roll holds every slot, but `_vm_lock` covers only `_run_agent`, so the scan and `fetch_artifacts` happen after the slot is released and the old scraper reports no counters for the roll to wait on (§12.7). Keep it clear until the scraper roll reports `ready`. Then: merge **research-agent**; the pull arrives (cron, or run it by hand to watch). | **G2:** both broker sockets active; `curl --unix-socket /run/research-broker/admin.sock …/admin/health` has the code hash = the checkout hash; the scraper roll finished (`/health` hash = checkout); `server.log` shows `mode=broker era=legacy-ok` for new processes; **legacy dials are attributed by PID, not by their own log line** — pre-pull `server.py` has no `mode=` logging, so the check is "every `mcp_server.server` PID lacking the `/run/user/1000/research-agent-mcp/<pid>` marker is a pre-pull PID" (the same marker G3 uses), cross-checked against the guest-side protocol record `run-agent.sh` writes; probe clean on **both** paths; §8.4 workflow checks pass; the broker canary (`?k=probe` refused) holds. | **G2⁻¹ first, and it has two halves. (a) Added 2026-11-05: `active_runs == 0` on the broker's `/admin/health` before the revert lands.** A broker-token run in flight at code⁻¹ is dropped — the broker now serves the registry out on a terminal stop (`DRAIN_RUNS_BUDGET_S`, 150 s) and logs `DROPPING n run(s)` if it cannot, but a long research call outlasts any budget, so the gate is the real answer and the drain is the net. Watch for `terminal stop: runs drained` in the journal; `DROPPING` means a user lost a report. **(b) Added 2026-11-04: no MCP process spawned during the `broker-only` era may still be alive.** Such a process has no keys in its environment (B dropped the exports; B⁻¹ only affects new spawns), so when code⁻¹ removes the protocol marker it falls to `legacy/no-protocol-marker` → `closed/legacy-no-keys` → `research-broker unavailable` until its session reconnects. Drain those panes first; identify them with the same `/run/user/1000/research-agent-mcp/<pid>` marker generation check this row's forward gate uses. See §12.7. Then: revert the merge on `main` (cron pulls). New in-memory servers see the protocol marker gone and `egress-era` = `legacy-ok` → legacy mode — **with keys exported only if the process predates B or postdates B⁻¹**; that is what G2⁻¹ is for, and this cell used to claim "keys still exported ✓" unconditionally. The code-watch oneshot sees `broker/` vanish and **explicitly stops** the sockets and the service, draining under the same 210 s (§12.2 step 2). *Not* `ConditionPathExists` — that is evaluated only on start, so nothing would have stopped already-active sockets. The scraper roll reloads old scraper code once `/health` reports idle. |
 | 3 | Wait for old MCP processes to end (sessions close or `/mcp` reconnect naturally). | **G3:** `research-mcp-protocheck` (new, in nixos-A): every live `mcp_server.server` PID has a `/run/user/1000/research-agent-mcp/<pid>` marker written by new `server.py` at start, **and** `server.log` has zero `mode=legacy` dials for 24 h. Lane green on the B PR (pins bumped). | Nothing to roll back. |
 | 4 | Merge **nixos-B**. | **G4:** roll finished into the contract guest; the §8.3 in-VM key canary (A4) is clean; `getent ahostsv4 api.exa.ai` fails in the guest; `:8123` refused from the guest; `/etc/scraper` absent; probe broker path clean (the legacy probe path is retired at this step and expected to fail, so it is excluded); real calls ok. **Plus the keyring clear, which nothing else verifies** (added 2026-11-04): for each of the 8 keyed secrets — `exa-api-key`, `tavily-api-key`, `euipo-client-id`, `euipo-client-secret`, `ebay-client-id`, `ebay-client-secret`, `tradera-app-id`, `tradera-app-key` — `secret-tool lookup app research-agent key <name>` must exit non-zero and print nothing, run as jonathan in his session bus. `claude-token` and `codex-auth-json` must still resolve: they are not keyed secrets and the agent still needs them. This check lives here because it cannot live anywhere else — §12.5 T5 asks for it, but the lane has no keyring, so it is **absent** there rather than stubbed (§12.5's "what a green lane does not prove", item 6). Without this line the clear is specified as load-bearing in §12.1 and §12.4, and verified by nothing: `_secret()` falls back to `_keyring_lookup` (`mcp_server/server.py:264-283`), so a keyring entry that survived B keeps the legacy key capability alive even with the wrapper exports gone and `egress-era` at `broker-only`. Checking it needs a real session keyring, which means a human at the live gate. | Revert B on `main`. The roll goes back to expand (hosts, `:8123` and share return); `egress-era` returns to `legacy-ok`; the wrapper exports keys again for new spawns and the keyring entries are restored — verify that restore with the same `secret-tool lookup`, inverted (each of the 8 must now return a value). Skipping it fails *closed*, not unsafe, but the revert then does not actually restore legacy capability, so a rollback that looks done would not be. Live new-code processes stay in broker mode ✓. **B⁻¹ must precede code⁻¹.** Reverting the code while `egress-era` is still `broker-only` leaves every new-code process fail-closed with `research-broker unavailable` until its session reconnects — correct behaviour, but downtime. The reverse-order rule below is load-bearing here, not merely tidy; T6 pins both orders. |
 | 5 | Merge **cleanup**. | **G5:** the probe and real calls stay clean for 24 h; `mode=legacy` count stays 0. | Revert the cleanup (pure re-addition of unused code). |
@@ -2116,11 +2397,21 @@ Forward fixes stay the default; rollback is for a gate that fails without a quic
 | A scraper browse session open across a scraper roll | Sessions are VM-memory. | Cannot happen: the roll holds every slot (no run, hence no session in use) **and** waits for `/health` to report 0 sessions and 0 pending artifacts before restarting (§12.3). |
 | **Broker outage in the `broker-only` era** (crash-loop, failed reload, an operator stopping the socket) | §12.4 refuses legacy whatever the socket's state, so calls fail closed rather than silently re-opening the keyed path. | Accepted, and deliberate: this is the trade that closes the fail-open. The zero-downtime promise covers the planned switchover steps, not an unplanned broker outage. `Restart=on-failure` plus the code-watch oneshot cover the recoverable cases; T5b tests the branch. |
 | **code⁻¹ applied without B⁻¹ first** | New-code processes are fail-closed while `egress-era` is still `broker-only`, until each session reconnects. | Reverse-order rollback (B⁻¹ → code⁻¹ → A⁻¹) avoids it entirely. T6 asserts both the correct order's zero failures and the wrong order's loud failure. |
-| **code⁻¹ in the CORRECT order still fails closed for any MCP process spawned during the `broker-only` era** (the 2026-11-04 advisor finding; chain confirmed in code) | Such a process has no keys in its environment — B dropped the wrapper exports, and an environment cannot be changed after spawn. B⁻¹ restores the exports for *new* spawns only, so these processes are fine while they stay in broker mode, then code⁻¹ removes the protocol marker: `_egress_mode` returns `legacy/no-protocol-marker` (`mcp_server/server.py:637`), `_legacy_keys()` reads `os.environ` ONLY and finds nothing, so the dial becomes `closed/legacy-no-keys` (`:1545`) and raises `research-broker unavailable` until that session reconnects. MCP servers are one per pane and long-lived, so after B lands every new pane is in this state. §12.6 step 2's rollback cell said "legacy mode (keys still exported) ✓" — **true only for processes that predate B or postdate B⁻¹, and the ✓ hid that.** It fails *closed*, so it is downtime and not a leak, but the zero-downtime claim for rollback was false. | Gate code⁻¹ the way G3 gates nixos-B, in the mirror direction: no MCP process spawned under `broker-only` may still be alive. The marker directory `/run/user/1000/research-agent-mcp/<pid>` already distinguishes process generations for G3 and §12.6 step 2, so the check is available; a process in this state must be drained (its pane reconnects) before code⁻¹. Added to §12.6 step 2's rollback cell as **G2⁻¹**. ~~The lane cannot currently see this.~~ **The lane now proves it, 2026-11-05** (§12.5 item 8): a keyless second MCP spawned under `contract` serves in broker mode at T5, is still ok at T6a, and at T6b fails closed with exactly the predicted `mode=closed reason=legacy-no-keys era=legacy-ok`; a fresh spawn after B⁻¹ serves legacy. So this row is no longer a code-reading inference — the chain was measured end to end, in the correct rollback order, before the gate was written. |
-| **`code⁻¹` dropped every broker-token run that was in flight when the revert landed** (found 2026-11-05 by the T6b long-run step, built for exactly this; **FIXED on this branch**) | The drain joined in-flight *requests* and nothing else. A registered run is idle between calls — a 60 s browse session polls with 10 s `browse_wait`s — so an empty request queue says nothing about whether a run still needs the broker. b16's T6b measured it: the code-watch oneshot saw `broker/server.py` gone, the drain ran **4.9 s**, logged `state saved: 2 run(s)`, exited, and every later call returned `broker unavailable (infra)` with ~55 s of the session still to go; the run ended `ok: false, artifacts: 0`. §12.2 step 2's "drains under the same 210 s" was never reached — the broker left as soon as its queue emptied. Until this step existed the case was only ever hit by chance, which is why a green lane had coexisted with it. | **Fixed: on a *terminal* stop the broker keeps serving until the registry empties**, bounded by `DRAIN_RUNS_BUDGET_S = 150 s` (under `TimeoutStopSec = 210`, leaving room for the request grace, the joins and two state writes). "Terminal" is decided by `_successor_possible()`, which reads whether `broker/server.py` still exists: on a reload or restart the state file is a handover and systemd queues the run's next call, so waiting would only delay the new code — `test_a_restart_does_not_wait_for_runs_the_successor_will_inherit` guards that fast path. `app.stopping` makes `/admin/runs` return `503 stopping` meanwhile, so arrivals cannot hold the drain open, and the outcome is logged either way (`runs drained` or `DROPPING n run(s)`), because a drop here must never be inferable only from a later error. **It is a bound, not a guarantee** — a Lakera-throttled scan can outlast any budget — so the zero-downtime answer is the §12.6 gate that waits for `active_runs == 0` before code⁻¹; this is the net under it. |
+| **code⁻¹ in the CORRECT order still fails closed for any MCP process spawned during the `broker-only` era** (the 2026-11-04 advisor finding; chain confirmed in code) | Such a process has no keys in its environment — B dropped the wrapper exports, and an environment cannot be changed after spawn. B⁻¹ restores the exports for *new* spawns only, so these processes are fine while they stay in broker mode, then code⁻¹ removes the protocol marker: `_egress_mode` returns `legacy/no-protocol-marker` (`mcp_server/server.py:637`; **store-pinned, 2026-12-01:** the guest probe returns pre-broker once the research VM has rolled back, so `legacy/guest-pre-broker` — same chain, §12.4), `_legacy_keys()` reads `os.environ` ONLY and finds nothing, so the dial becomes `closed/legacy-no-keys` (`:1545`) and raises `research-broker unavailable` until that session reconnects. MCP servers are one per pane and long-lived, so after B lands every new pane is in this state. §12.6 step 2's rollback cell said "legacy mode (keys still exported) ✓" — **true only for processes that predate B or postdate B⁻¹, and the ✓ hid that.** It fails *closed*, so it is downtime and not a leak, but the zero-downtime claim for rollback was false. | Gate code⁻¹ the way G3 gates nixos-B, in the mirror direction: no MCP process spawned under `broker-only` may still be alive. The marker directory `/run/user/1000/research-agent-mcp/<pid>` already distinguishes process generations for G3 and §12.6 step 2, so the check is available; a process in this state must be drained (its pane reconnects) before code⁻¹. Added to §12.6 step 2's rollback cell as **G2⁻¹**. ~~The lane cannot currently see this.~~ **The lane now proves it, 2026-11-05** (§12.5 item 8): a keyless second MCP spawned under `contract` serves in broker mode at T5, is still ok at T6a, and at T6b fails closed with exactly the predicted `mode=closed reason=legacy-no-keys era=legacy-ok`; a fresh spawn after B⁻¹ serves legacy. So this row is no longer a code-reading inference — the chain was measured end to end, in the correct rollback order, before the gate was written. |
+| **`code⁻¹` dropped every broker-token run that was in flight when the revert landed** (found 2026-11-05 by the T6b long-run step, built for exactly this; **FIXED on this branch**) | The drain joined in-flight *requests* and nothing else. A registered run is idle between calls — a 60 s browse session polls with 10 s `browse_wait`s — so an empty request queue says nothing about whether a run still needs the broker. b16's T6b measured it: the code-watch oneshot saw `broker/server.py` gone, the drain ran **4.9 s**, logged `state saved: 2 run(s)`, exited, and every later call returned `broker unavailable (infra)` with ~55 s of the session still to go; the run ended `ok: false, artifacts: 0`. §12.2 step 2's "drains under the same 210 s" was never reached — the broker left as soon as its queue emptied. Until this step existed the case was only ever hit by chance, which is why a green lane had coexisted with it. | **Fixed: on a *terminal* stop the broker keeps serving until the registry empties**, bounded by `DRAIN_RUNS_BUDGET_S = 150 s` (under `TimeoutStopSec = 210`, leaving room for the request grace, the joins and two state writes). ~~"Terminal" is decided by `_successor_possible()`, which reads whether `broker/server.py` still exists: on a reload or restart the state file is a handover and systemd queues the run's next call, so waiting would only delay the new code — `test_a_restart_does_not_wait_for_runs_the_successor_will_inherit` guards that fast path.~~ **Superseded 2026-12-01 (`b5c77ef`):** under store-pinned code `broker/server.py` always exists, so that predicate always said "successor" and this drain never ran. Now every SIGTERM is terminal and only a code-change SIGHUP is a handover (§12.2); `test_a_reload_handover_does_not_wait_for_runs_the_successor_will_inherit` guards the fast path, and the terminal test keeps `broker/server.py` on disk on purpose. `app.stopping` makes `/admin/runs` return `503 stopping` meanwhile, so arrivals cannot hold the drain open, and the outcome is logged either way (`runs drained` or `DROPPING n run(s)`), because a drop here must never be inferable only from a later error. **It is a bound, not a guarantee** — a Lakera-throttled scan can outlast any budget — so the zero-downtime answer is the §12.6 gate that waits for `active_runs == 0` before code⁻¹; this is the net under it. |
 | **A stopped broker socket left its FILE behind, and the transition era read the corpse as a live broker** (the 2026-11-05 independent lane review; **FIXED on this branch**, not merely gated) | `research-broker-admin.socket` declares no `RemoveOnStop`, so systemd's default `no` applies and `/run/research-broker/admin.sock` survives every stop — an operator stop, a failed start, or the A⁻¹ revert that removes the unit from the configuration — and `/run` keeps it until reboot. `_egress_mode` tested `os.path.exists`, so a new-code process on such a host read `broker/broker-present`, committed the dial, and then took `ConnectionRefusedError` for the whole `_BROKER_CONNECT_RETRY_S` before raising `research-broker unavailable`. **That is downtime in the one era built so that legacy still works**, and it needed no wrong-order mistake to reach: stopping the socket unit for any reason was enough. The same stat also made `broker-only`'s restart grace useless, since the loop waited on a path a stale file already satisfied, then burned the connect retry inside the dial. | **Fixed: `_broker_reachable()` connects instead of statting** (one AF_UNIX connect, 1 s timeout, opens and drops — it cannot take a run slot or appear in the broker's request log). The transition era now treats "not serving" uniformly — pre-nixos-A host, stopped unit, or A⁻¹ leftovers all go legacy at once — and `broker-only` waits for an actual listener before returning `closed/broker-absent`. Regression tests: `test_a_stale_socket_file_with_no_listener_is_still_a_legacy_dial`, `test_broker_only_names_a_stale_socket_absent_rather_than_present` (both go red against the stat predicate, verified). **The lane had been hiding this with `rm -f /run/research-broker/admin.sock` before T2c** — justified there as "a fresh pre-A host has never had the admin socket", which is true of a fresh host and false of the post-A⁻¹ host T2c was supposed to represent. The lane now asserts the stale-socket case instead, as the faithful one. `RemoveOnStop` is worth adding in nixos-A as hygiene, but the gate belongs in code: a config option cannot protect a host whose config was just reverted. |
 | **The scraper's pending-artifact count never reaches zero** (sustained load, or a stuck pull) | The roll's criterion is the scraper's own queue depth, so a permanently non-idle scraper defers the roll indefinitely. | `scraperQuietSeconds` caps the wait; past it the roll reports and keeps waiting rather than restarting over un-pulled artifacts. Deferring a roll is latency; restarting on top of live artifacts would be data loss. A roll pending over 24 h notifies. **This row describes the NEW scraper only** — see the next row for the one roll that cannot do this. |
 | **The T2 legacy scraper roll can drop a finished run's artifacts, silently** (found by the 2026-11-04 advisor pass; confirmed in code) | The old scraper reports no idle counters, so the legacy branch of the roll holds every slot for `scraperQuietSeconds` and then restarts "treating as idle" (`research-vm-roll.nix:219-222`) — it cannot distinguish idle from busy. Holding every slot does **not** mean no run is still being processed: `_vm_lock` wraps only `_run_agent` (`mcp_server/server.py:2249`), and the host-side scan plus `fetch_artifacts` run **after** the slot is released. The repo's own measurement makes the window ordinary rather than exotic: under Lakera 429 throttling a scan takes minutes (~1 success per 4–5 min fleet-wide, `session-constraints.md` 2026-09-05), well past a 300 s quiet window. `fetch_artifacts` then returns `[]` "on any failure", the report is delivered without its screenshots, and **nothing reports a loss** — the call still succeeds. Note the `ARTIFACT_TTL_S` of 30 min is NOT the binding constraint; the restart is. | Gate the one legacy roll on the host side instead of guessing a quiet window: §12.6 step 2 now requires no report in flight before the merge (a touched zero-length `reports/<id>.md` is the observable, written at `mcp_server/server.py:2247` before the jail runs). A longer `scraperQuietSeconds` only moves the guess. The real fix — pull artifacts inside the slot, before scanning — is a change to the scanner/quarantine path and does not belong in a switchover PR; it is noted in §11 as follow-up. **The lane cannot see this** (§12.5 item 9). |
+
+**Store-pinned limits (2026-12-01):**
+
+| Spot | Why | Closest achievable |
+|---|---|---|
+| **GC of an old src under a deferred roll** (advisor risk 4) | Each microVM mounts its src with the string context discarded (nixos main `research-agent-microvm.nix:81`, `scraper-microvm.nix:96`), so the runner holds no reference to it; only the generation that set `restartTriggers = [ researchAgentSrc ]` does. After a bump the running guest still mounts the *old* src until its roll, and the roll waits for an idle window with no bound (§12.3). Once the old generation is deleted (`nix.gc`, `--delete-older-than`), the old src is collectible while a guest is serving from it. Whether virtiofsd's open directory fds count as Nix runtime roots is **unverified**; relying on it is a guess. The same holds, more mildly, for a long-lived old MCP process: modules it has not imported yet live in an old venv path no root may hold. | **nixos side: a GC root for the booted src** — e.g. the roll unit (or `microvm-set-booted`'s caller) links `/nix/var/nix/gcroots/research-vm-<name>-booted-src` to the src of the generation it booted, replaced at each roll. Then a deferred roll can never lose its code. Until that exists, §12.6 item 5: no GC between a bump and both rolls. The lane's GC step (§12.5) is the test. Old MCP processes: accepted; a session reconnect fixes it, and the GC window is days. |
+| **A restart or shutdown now waits for registered runs** | SIGTERM is always a stop (§12.2): the broker serves its runs out for up to `DRAIN_RUNS_BUDGET_S` (150 s) and answers `503 stopping` to new registrations meanwhile. | Accepted: simplest correct. A planned code change is a reload and never pays it. An operator restarting the broker mid-run would otherwise drop runs; a call started during the wait fails loudly with `research-broker unavailable`, which is a deliberate operator action, not a switchover step. |
+| **A unit change that does not move the pin reloads to a no-op** | With `reloadIfChanged`, any change to `research-broker.service` is a reload, and the broker hands over only when its code identity moved. An env or sandbox change alone keeps the old process (and its old settings) until the next restart or bump. | Accepted for this switchover — no such change is planned. If one is: land it together with a pin bump (the handover's successor is started from the new unit, settings included), or `systemctl restart` deliberately (terminal stop, row above). |
+| **The reload ordering is unverified** | §12.2 assumes `switch-to-configuration-ng` re-points `/etc` (activation) before it reloads units, and reloads rather than restarts a changed `reloadIfChanged` unit that has sockets. | Lane T2b asserts both (§12.5). If either fails, the broker would come up on the new code through a terminal stop or not at all; the fix then belongs in the nixos module, not here. |
+| **A lying guest can choose legacy in the transition era** | The guest probe trusts the guest's answer (§12.4). | Accepted: the transition era permits legacy anyway, and `broker-only` never admits it. A compromised guest gains nothing pre-nixos-A did not already give it. |
 
 **Size of §12 work** (on top of §9):
 - nixos-A additions: roll template + path units + protocheck + watchdog marker + broker
