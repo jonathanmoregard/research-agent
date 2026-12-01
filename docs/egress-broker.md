@@ -1840,22 +1840,48 @@ would have come back "verified" without having been tested. Run T1 before trusti
     for sshd first, and the era can move in that wait (nixos-B: `legacy-ok` → `broker-only`); a
     verdict cached from the first attempt shipped the 8 keys under `broker-only`. Regression:
     `test_a_broker_attempts_retry_rereads_the_era`, `test_a_legacy_attempts_retry_rereads_the_era`.
-  - **One gate where the keys leave** (fixed 2026-12-02; the second instance of the same root
-    cause). Reading the era at the top of an attempt still left the guest probe (up to 60 s) and
-    registration (up to 255 s) between that read and ssh, and a not-serving fallback checked the
-    stale value and shipped the keys under `broker-only`. Legacy keys now enter a dial's stdin only
-    through `_legacy_shipment()`, called immediately before the ssh process is spawned. It
-    re-reads the era file (the only input that denies legacy; the socket only ever chooses broker
-    over legacy) and returns closed on `broker-only` (`mode=closed reason=era-changed`) or on an
-    unreadable or unrecognised file (`era-unreadable` / `era-unrecognised`), with nothing
-    dialled. Every legacy path goes through it: the plain pick (`no-broker`), `guest-pre-broker`
-    and the not-serving fallback (`broker-stopping`). The dial line prints the era the gate read.
-    No other code calls `_legacy_keys()`, which an AST test enforces
-    (`test_only_the_shipment_gate_reads_the_legacy_keys`). **The remaining window is spawn time
-    only:** between the gate's read and `subprocess.run` there is only building the argv and
-    stdin strings and touching the activity heartbeat. Provider auth (which can reach the keyring)
-    is read before the gate. An era flip in that window, or after ssh starts, is not seen by the
-    attempt. Closing that is nixos-B removing the keys from the environment.
+  - **One decision per attempt, then one secret read** (redesigned 2026-12-02). Twice, the
+    permission to ship the legacy keys came from an era read made long before they left: once per
+    dial, then once per attempt, ahead of the guest probe (up to 60 s) and registration (up to
+    255 s), where a not-serving fallback checked the stale value and shipped the keys under
+    `broker-only`. A spawn-time gate followed, but it read provider auth before itself and failed
+    calls that broker mode could serve. The redesign:
+    - **`_decide_attempt`** is the only place an attempt's protocol is decided. It runs once per
+      ssh attempt, immediately before the spawn. It reads the era and the socket
+      (`_egress_mode`), asks the guest (broker candidates only), registers (broker only), applies
+      the not-serving fallback, then **re-reads the era**. If the era moved, it drops any
+      registration it made and decides again from the fresh state, logging
+      `egress redecide id=… era=<old>-><new> round=<n>`. After `_DECIDE_ROUNDS` (3) rounds that
+      all saw the era move, the attempt closes with `mode=closed reason=era-changed`. It never
+      raises where a re-decision could serve, so an era flip at nixos-B re-decides to broker and
+      the call succeeds. It raises only when a broker is up and refuses the registration
+      (`status-*`), which a re-decision cannot fix.
+    - **`_attempt_payload`** is the dial's only secret reader, called once the mode is final and
+      only for that mode: broker → provider auth only; legacy → the 8 keys (os.environ only, never
+      the keyring), then provider auth; closed → nothing (no env key, no keyring, no credentials
+      file). With no key in env, a legacy attempt closes `legacy-no-keys` before provider auth is
+      read.
+    - **Enforced on the source** (`test_secrets_reach_a_dial_only_through_the_payload_builder`,
+      AST):
+      1. Every secret source (`_SECRET_ENV`, `SECRETS_CACHE`, `_secrets`, `_resolve_secret`,
+         `_keyring_lookup`, `_keyring_env`, `_load_claude_credentials_token`,
+         `_load_codex_auth_json`) has a closed set of functions allowed to use it. At module
+         scope it may appear only in its own definition.
+      2. The 8 key env names are spelled out only in the `_SECRET_ENV` table.
+      3. Everywhere except the resolvers, os.environ is read only as `os.environ.get("<CONST>")` /
+         `os.environ["<CONST>"]` with a non-key name. `os.getenv` and `from os import` are
+         refused.
+      4. `test_the_secret_guard_catches_a_key_built_elsewhere` injects 8 ways to build a key
+         elsewhere and checks that each one is caught.
+    - The dial line `egress dial id= mode= reason= era=` is logged once per attempt, for the final
+      decision, with its era; the reason vocabulary is unchanged. After a re-decision the line
+      carries the final decision's own reason (e.g. `guest-pre-broker`, `broker-absent`,
+      `broker-stopping` under `broker-only`). `era-changed` now means only "the era kept moving
+      for every round".
+    - **Remaining window:** after the final era read comes only the payload build (local reads:
+      the env, the credentials file, the keyring only when neither holds the claude token) and the
+      spawn. An era flip there, or once ssh runs, is not seen by that attempt. Closing that is
+      nixos-B removing the keys from the environment.
   - A legacy dial (nothing listening on the admin socket) does not probe: both generations of
     guest serve the legacy protocol.
   - **Probe and dial are two connections.** An undrained guest restart in between (the watchdog)
@@ -1901,8 +1927,8 @@ would have come back "verified" without having been tested. Run T1 before trusti
   `EXA_API_KEY` exported after nixos-B, because the MCP keeps the `_direct_exa` fast path and
   item 2 leaves `exa-api-key` jonathan-owned for it.
 
-  `_legacy_keys()` admits the legacy protocol when **any** of the eight is non-empty
-  (`mcp_server/server.py:1533-1535`: `if not any(legacy_keys.values())` → `legacy-no-keys`), so
+  `_attempt_payload` admits the legacy protocol when **any** of the eight is non-empty
+  (`if not any(legacy)` → `legacy-no-keys`), so
   while that one export exists the keyless check never fires. An era file tampered or rolled back
   to `legacy-ok` after nixos-B would therefore ship a live Exa key into the guest. For Exa the era
   file is the **sole** control; for the other seven the two mechanisms overlap as described.
@@ -2452,7 +2478,7 @@ Forward fixes stay the default; rollback is for a gate that fails without a quic
 | A scraper browse session open across a scraper roll | Sessions are VM-memory. | Cannot happen: the roll holds every slot (no run, hence no session in use) **and** waits for `/health` to report 0 sessions and 0 pending artifacts before restarting (§12.3). |
 | **Broker outage in the `broker-only` era** (crash-loop, failed reload, an operator stopping the socket) | §12.4 refuses legacy whatever the socket's state, so calls fail closed rather than silently re-opening the keyed path. | Accepted, and deliberate: this is the trade that closes the fail-open. The zero-downtime promise covers the planned switchover steps, not an unplanned broker outage. `Restart=on-failure` plus the code-watch oneshot cover the recoverable cases; T5b tests the branch. |
 | **code⁻¹ applied without B⁻¹ first** | New-code processes are fail-closed while `egress-era` is still `broker-only`, until each session reconnects. | Reverse-order rollback (B⁻¹ → code⁻¹ → A⁻¹) avoids it entirely. T6 asserts both the correct order's zero failures and the wrong order's loud failure. |
-| **code⁻¹ in the CORRECT order still fails closed for any MCP process spawned during the `broker-only` era** (the 2026-11-04 advisor finding; chain confirmed in code) | Such a process has no keys in its environment — B dropped the wrapper exports, and an environment cannot be changed after spawn. B⁻¹ restores the exports for *new* spawns only, so these processes are fine while they stay in broker mode, then code⁻¹ removes the protocol marker: `_egress_mode` returns `legacy/no-protocol-marker` (`mcp_server/server.py:637`; **store-pinned, 2026-12-01:** the guest probe returns pre-broker once the research VM has rolled back, so `legacy/guest-pre-broker` — same chain, §12.4), `_legacy_keys()` reads `os.environ` ONLY and finds nothing, so the dial becomes `closed/legacy-no-keys` (`:1545`) and raises `research-broker unavailable` until that session reconnects. MCP servers are one per pane and long-lived, so after B lands every new pane is in this state. §12.6 step 2's rollback cell said "legacy mode (keys still exported) ✓" — **true only for processes that predate B or postdate B⁻¹, and the ✓ hid that.** It fails *closed*, so it is downtime and not a leak, but the zero-downtime claim for rollback was false. | Gate code⁻¹ the way G3 gates nixos-B, in the mirror direction: no MCP process spawned under `broker-only` may still be alive. The marker directory `/run/user/1000/research-agent-mcp/<pid>` already distinguishes process generations for G3 and §12.6 step 2, so the check is available; a process in this state must be drained (its pane reconnects) before code⁻¹. Added to §12.6 step 2's rollback cell as **G2⁻¹**. ~~The lane cannot currently see this.~~ **The lane now proves it, 2026-11-05** (§12.5 item 8): a keyless second MCP spawned under `contract` serves in broker mode at T5, is still ok at T6a, and at T6b fails closed with exactly the predicted `mode=closed reason=legacy-no-keys era=legacy-ok`; a fresh spawn after B⁻¹ serves legacy. So this row is no longer a code-reading inference — the chain was measured end to end, in the correct rollback order, before the gate was written. |
+| **code⁻¹ in the CORRECT order still fails closed for any MCP process spawned during the `broker-only` era** (the 2026-11-04 advisor finding; chain confirmed in code) | Such a process has no keys in its environment — B dropped the wrapper exports, and an environment cannot be changed after spawn. B⁻¹ restores the exports for *new* spawns only, so these processes are fine while they stay in broker mode, then code⁻¹ removes the protocol marker: `_egress_mode` returns `legacy/no-protocol-marker` (`mcp_server/server.py:637`; **store-pinned, 2026-12-01:** the guest probe returns pre-broker once the research VM has rolled back, so `legacy/guest-pre-broker` — same chain, §12.4), `_legacy_keys()` (since 2026-12-02 `_attempt_payload`) reads `os.environ` ONLY and finds nothing, so the dial becomes `closed/legacy-no-keys` (`:1545`) and raises `research-broker unavailable` until that session reconnects. MCP servers are one per pane and long-lived, so after B lands every new pane is in this state. §12.6 step 2's rollback cell said "legacy mode (keys still exported) ✓" — **true only for processes that predate B or postdate B⁻¹, and the ✓ hid that.** It fails *closed*, so it is downtime and not a leak, but the zero-downtime claim for rollback was false. | Gate code⁻¹ the way G3 gates nixos-B, in the mirror direction: no MCP process spawned under `broker-only` may still be alive. The marker directory `/run/user/1000/research-agent-mcp/<pid>` already distinguishes process generations for G3 and §12.6 step 2, so the check is available; a process in this state must be drained (its pane reconnects) before code⁻¹. Added to §12.6 step 2's rollback cell as **G2⁻¹**. ~~The lane cannot currently see this.~~ **The lane now proves it, 2026-11-05** (§12.5 item 8): a keyless second MCP spawned under `contract` serves in broker mode at T5, is still ok at T6a, and at T6b fails closed with exactly the predicted `mode=closed reason=legacy-no-keys era=legacy-ok`; a fresh spawn after B⁻¹ serves legacy. So this row is no longer a code-reading inference — the chain was measured end to end, in the correct rollback order, before the gate was written. |
 | **`code⁻¹` dropped every broker-token run that was in flight when the revert landed** (found 2026-11-05 by the T6b long-run step, built for exactly this; **FIXED on this branch**) | The drain joined in-flight *requests* and nothing else. A registered run is idle between calls — a 60 s browse session polls with 10 s `browse_wait`s — so an empty request queue says nothing about whether a run still needs the broker. b16's T6b measured it: the code-watch oneshot saw `broker/server.py` gone, the drain ran **4.9 s**, logged `state saved: 2 run(s)`, exited, and every later call returned `broker unavailable (infra)` with ~55 s of the session still to go; the run ended `ok: false, artifacts: 0`. §12.2 step 2's "drains under the same 210 s" was never reached — the broker left as soon as its queue emptied. Until this step existed the case was only ever hit by chance, which is why a green lane had coexisted with it. | **Fixed: on a *terminal* stop the broker keeps serving until the registry empties**, bounded by `DRAIN_RUNS_BUDGET_S = 150 s` (under `TimeoutStopSec = 210`, leaving room for the request grace, the joins and two state writes). ~~"Terminal" is decided by `_successor_possible()`, which reads whether `broker/server.py` still exists: on a reload or restart the state file is a handover and systemd queues the run's next call, so waiting would only delay the new code — `test_a_restart_does_not_wait_for_runs_the_successor_will_inherit` guards that fast path.~~ **Superseded 2026-12-01 (`b5c77ef`):** under store-pinned code `broker/server.py` always exists, so that predicate always said "successor" and this drain never ran. Now every SIGTERM is terminal and only a code-change SIGHUP is a handover (§12.2); `test_a_reload_handover_does_not_wait_for_runs_the_successor_will_inherit` guards the fast path, and the terminal test keeps `broker/server.py` on disk on purpose. `app.stopping` makes `/admin/runs` return `503 stopping` meanwhile, so arrivals cannot hold the drain open, and the outcome is logged either way (`runs drained` or `DROPPING n run(s)`), because a drop here must never be inferable only from a later error. **It is a bound, not a guarantee** — a Lakera-throttled scan can outlast any budget — so the zero-downtime answer is the §12.6 gate that waits for `active_runs == 0` before code⁻¹; this is the net under it. |
 | **A stopped broker socket left its FILE behind, and the transition era read the corpse as a live broker** (the 2026-11-05 independent lane review; **FIXED on this branch**, not merely gated) | `research-broker-admin.socket` declares no `RemoveOnStop`, so systemd's default `no` applies and `/run/research-broker/admin.sock` survives every stop — an operator stop, a failed start, or the A⁻¹ revert that removes the unit from the configuration — and `/run` keeps it until reboot. `_egress_mode` tested `os.path.exists`, so a new-code process on such a host read `broker/broker-present`, committed the dial, and then took `ConnectionRefusedError` for the whole `_BROKER_CONNECT_RETRY_S` before raising `research-broker unavailable`. **That is downtime in the one era built so that legacy still works**, and it needed no wrong-order mistake to reach: stopping the socket unit for any reason was enough. The same stat also made `broker-only`'s restart grace useless, since the loop waited on a path a stale file already satisfied, then burned the connect retry inside the dial. | **Fixed: `_broker_reachable()` connects instead of statting** (one AF_UNIX connect, 1 s timeout, opens and drops — it cannot take a run slot or appear in the broker's request log). The transition era now treats "not serving" uniformly — pre-nixos-A host, stopped unit, or A⁻¹ leftovers all go legacy at once — and `broker-only` waits for an actual listener before returning `closed/broker-absent`. Regression tests: `test_a_stale_socket_file_with_no_listener_is_still_a_legacy_dial`, `test_broker_only_names_a_stale_socket_absent_rather_than_present` (both go red against the stat predicate, verified). **The lane had been hiding this with `rm -f /run/research-broker/admin.sock` before T2c** — justified there as "a fresh pre-A host has never had the admin socket", which is true of a fresh host and false of the post-A⁻¹ host T2c was supposed to represent. The lane now asserts the stale-socket case instead, as the faithful one. `RemoveOnStop` is worth adding in nixos-A as hygiene, but the gate belongs in code: a config option cannot protect a host whose config was just reverted. |
 | **The scraper's pending-artifact count never reaches zero** (sustained load, or a stuck pull) | The roll's criterion is the scraper's own queue depth, so a permanently non-idle scraper defers the roll indefinitely. | `scraperQuietSeconds` caps the wait; past it the roll reports and keeps waiting rather than restarting over un-pulled artifacts. Deferring a roll is latency; restarting on top of live artifacts would be data loss. A roll pending over 24 h notifies. **This row describes the NEW scraper only** — see the next row for the one roll that cannot do this. |

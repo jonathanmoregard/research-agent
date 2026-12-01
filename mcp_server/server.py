@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import atexit
 import contextlib
+import dataclasses
 import errno
 import fcntl
 import json
@@ -585,8 +586,6 @@ _BROKER_CONNECT_RETRY_S = 15.0
 # finished result wait out a drain.
 _BROKER_DEREGISTER_TIMEOUT_S = 5.0
 _BROKER_REPLY_CAP = 64 * 1024
-# The 8 third-party keys the legacy protocol ships, by env var.
-_LEGACY_KEY_ENV = {k: v for k, v in _SECRET_ENV.items() if k != "claude-token"}
 
 
 class _BrokerUnavailable(Exception):
@@ -663,9 +662,8 @@ def _read_era() -> tuple[str | None, str, str | None]:
 
 def _egress_mode() -> tuple[str, str, str]:
     """(mode, reason, era) on the HOST side of one attempt; mode is broker |
-    legacy | closed. `broker` here is a candidate: the guest still has to
-    speak broker-v1 (`_guest_protocol`, asked inside the slot). `legacy` is
-    a candidate too: only `_legacy_shipment` may hand out the keys.
+    legacy | closed: a candidate for `_decide_attempt`, which asks the guest
+    and the broker and re-reads the era before the attempt's mode is final.
 
     Reads only deploy state (era file, socket) — no secret, so a closed
     outcome has touched no key.
@@ -723,45 +721,6 @@ def _guest_protocol(ssh_base: list[str]) -> str | None:
         return None
     return _GUEST_PROTOCOL_BROKER if r.stdout.strip() == _GUEST_PROTOCOL_BROKER \
         else "pre-broker"
-
-
-def _legacy_shipment() -> tuple[str, str | None, str, dict[str, str]]:
-    """THE ONLY door for the legacy keys into a dial (§12.4).
-
-    Returns (mode, closed reason, era label, keys): `legacy` with the keys,
-    or `closed` with a reason and no key read. Called immediately before the
-    ssh process is spawned, and re-reads the era file itself, because the
-    permission to ship keys must come from the era as it is when they
-    leave — not from a read made before a guest probe (up to 60 s) and a
-    registration (up to 255 s). Twice that permission was decided early:
-    once per dial (an rc=255 re-dial reused it), then once per attempt.
-    The era file is the only legacy-denying input `_egress_mode` has; the
-    socket only ever chooses broker OVER legacy, which needs no re-check.
-
-    Era now `broker-only` → `era-changed`; unreadable or unrecognised →
-    their `_read_era` reasons; no key in env → `legacy-no-keys`. Nothing
-    else in this module may call `_legacy_keys()` (a test enforces it).
-    """
-    era, label, closed = _read_era()
-    if closed:
-        return "closed", closed, label, {}
-    if era == "broker-only":
-        return "closed", "era-changed", label, {}
-    keys = _legacy_keys()
-    if not any(keys.values()):
-        return "closed", "legacy-no-keys", label, {}
-    return "legacy", None, label, keys
-
-
-def _legacy_keys() -> dict[str, str]:
-    """The legacy protocol's 8 keys, from os.environ ONLY.
-
-    Never `_resolve_secret`/`_secrets`: those fall back to the GNOME keyring,
-    so dropping the wrapper's exports (nixos-B) would not remove the legacy
-    key capability — the keyring would still answer and the keys would ship
-    into the VM. Env or nothing (§12.4).
-    """
-    return {name: os.environ.get(var) or "" for name, var in _LEGACY_KEY_ENV.items()}
 
 
 def _broker_admin(method: str, path: str, body: dict | None, *,
@@ -887,6 +846,153 @@ def _broker_deregister(report_id: str) -> None:
                       connect_retry_s=0.0, read_timeout_s=_BROKER_DEREGISTER_TIMEOUT_S)
     except _BrokerUnavailable as e:
         _LOG.warning("broker deregister failed id=%s reason=%s", report_id, e)
+
+
+# --- §12.4: one decision per ssh attempt, then one secret read ---------------
+#
+# Every attempt's protocol is decided in ONE place, `_decide_attempt`, as late
+# as possible, from fresh state: the era file, the admin socket, the guest's
+# protocol marker and, for a broker candidate, the registration itself. The
+# probe (up to 60 s) and the registration (up to 255 s) sit between the first
+# era read and ssh, and the era can move meanwhile (nixos-B: `legacy-ok` →
+# `broker-only`), so the era is read again after them: if it moved, the
+# attempt is decided again from the fresh state, up to `_DECIDE_ROUNDS` times,
+# then closed `era-changed`. Only then are secrets read — by
+# `_attempt_payload`, for the final mode only. Twice before, the permission to
+# ship the legacy keys came from an era read made long before they left (once
+# per dial, then once per attempt); this is the structural answer.
+_DECIDE_ROUNDS = 3
+
+
+class _GuestUnreachable(Exception):
+    """The guest probe hit an ssh transport failure (rc 255 or a timeout):
+    the dial's rc=255 policy applies (wait for sshd, try the next attempt)."""
+
+
+@dataclasses.dataclass(frozen=True)
+class _Attempt:
+    """One ssh attempt's final decision. `payload` is the ssh stdin; it is
+    empty when `mode` is closed, and nothing is dialled then."""
+    mode: Literal["broker", "legacy", "closed"]
+    reason: str
+    era: str
+    token: str = dataclasses.field(default="", repr=False)
+    payload: str = dataclasses.field(default="", repr=False)
+
+
+def _attempt_payload(mode: str, token: str, provider: str, full_prompt: str) -> str | None:
+    """THE secret reader of a dial: the ssh stdin for a FINAL mode.
+
+    broker → provider auth only; legacy → the 8 third-party keys, then
+    provider auth. Called only once the mode is final, so a closed attempt
+    reads nothing. None means a legacy attempt with no key to ship
+    (`legacy-no-keys`), decided before provider auth is read.
+
+    The legacy keys come from os.environ ONLY, never `_resolve_secret` /
+    `_secrets`: those fall back to the GNOME keyring, so dropping the
+    wrapper's exports (nixos-B) would not remove the legacy key capability —
+    the keyring would still answer and the keys would ship into the VM.
+
+    The single exit is enforced on the source (tests/test_egress_dual_mode.py
+    `test_secrets_reach_a_dial_only_through_the_payload_builder`): every
+    secret source has a closed set of callers, the key names are spelled out
+    only in `_SECRET_ENV`, and os.environ is read with a constant, non-key
+    name everywhere but the resolvers.
+    """
+    legacy: tuple[str, ...] = ()
+    if mode == "legacy":
+        # `_SECRET_ENV` order (exa, tavily, euipo id/secret, ebay id/secret,
+        # tradera id/key) is the wire order `_GUEST_SCRIPT_LEGACY` reads.
+        legacy = tuple(os.environ.get(var) or ""
+                       for name, var in _SECRET_ENV.items() if name != "claude-token")
+        if not any(legacy):
+            return None
+    claude = (_resolve_secret("claude-token") or "") if provider == "claude" else ""
+    codex = (_load_codex_auth_json() or "") if provider == "codex" else ""
+    if mode == "broker":
+        # Version field, then claude token, codex auth, run token, prompt.
+        # Order MUST match `_GUEST_SCRIPT_BROKER`.
+        fields: tuple[str, ...] = (_GUEST_PROTOCOL_BROKER, claude, codex, token, full_prompt)
+    else:
+        # Eleven fields, today's legacy contract; order MUST match
+        # `_GUEST_SCRIPT_LEGACY`. Missing keys travel as empty strings so the
+        # wire format stays stable; the shims fail cleanly on auth.
+        fields = (claude, codex, *legacy, full_prompt)
+    return "".join(f + "\0" for f in fields)
+
+
+def _decide_attempt(report_id: str, *, ask_guest, register, build_payload) -> _Attempt:
+    """Decide one ssh attempt, from fresh state, immediately before its spawn.
+
+    `ask_guest()` → `_GUEST_PROTOCOL_BROKER`, "pre-broker", or None (a
+    transport failure: raises `_GuestUnreachable`). `register(era)` → a run
+    token, or raises `_BrokerUnavailable`. `build_payload(mode, token)` is
+    `_attempt_payload` bound to the call.
+
+    Logs exactly one `egress dial id= mode= reason= era=` line, for the
+    final decision, plus an `egress redecide` line per re-decision. Raises
+    only for a broker that is there and refused the registration (any era):
+    re-deciding cannot serve that. Every other non-admissible state returns
+    a closed `_Attempt`; the caller raises.
+    """
+    era = "unrecognised"
+    for round_ in range(_DECIDE_ROUNDS):
+        mode, reason, era = _egress_mode()
+        token = ""
+        if mode == "broker":
+            # Only a broker candidate asks: a legacy dial is served by old
+            # and new guests alike.
+            guest = ask_guest()
+            if guest is None:
+                raise _GuestUnreachable
+            if guest != _GUEST_PROTOCOL_BROKER:
+                # A new server on an old guest: legacy where the era permits
+                # it, otherwise closed — never broker fields.
+                mode = "closed" if era == "broker-only" else "legacy"
+                reason = "guest-pre-broker"
+        if mode == "broker":
+            # Per attempt (§2.4), before ssh: a broker found not serving can
+            # still change this attempt's protocol, as nothing has run yet.
+            try:
+                token = register(era)
+            except _BrokerUnavailable as e:
+                cause = str(e)
+                if cause not in _BROKER_NOT_SERVING:
+                    _LOG.info("egress dial id=%s mode=%s reason=%s era=%s",
+                              report_id, mode, reason, era)
+                    raise
+                # Listening when the era was read, not serving now: a terminal
+                # serve-out (code⁻¹, T6b) or an exit. In the transition era
+                # that is the state `no-broker` covers, so legacy; a stopping
+                # broker must cost no call (§12.6). `broker-only` already rode
+                # out the restart grace: closed.
+                _LOG.warning("broker not serving id=%s cause=%s era=%s",
+                             report_id, cause, era)
+                if cause == "io":
+                    # The request may have landed with its reply lost; drop
+                    # the orphan so it cannot hold a serve-out open.
+                    _broker_deregister(report_id)
+                mode = "closed" if era == "broker-only" else "legacy"
+                reason = "broker-stopping"
+        _, now, _ = _read_era()
+        if now != era:
+            if token:
+                _broker_deregister(report_id)
+            _LOG.info("egress redecide id=%s era=%s->%s round=%d",
+                      report_id, era, now, round_ + 1)
+            era = now
+            continue
+        payload = ""
+        if mode != "closed":
+            built = build_payload(mode, token)
+            if built is None:
+                mode, reason = "closed", "legacy-no-keys"
+            else:
+                payload = built
+        _LOG.info("egress dial id=%s mode=%s reason=%s era=%s", report_id, mode, reason, era)
+        return _Attempt(mode, reason, era, token, payload)
+    _LOG.info("egress dial id=%s mode=closed reason=era-changed era=%s", report_id, era)
+    return _Attempt("closed", "era-changed", era)
 
 
 # Timeout for a single research call (seconds).
@@ -1675,10 +1781,11 @@ def _dial_agent(
 
     Connects to the agent's sshd on RESEARCH_SSH_HOST:RESEARCH_SSH_PORT,
     streams the protocol's null-terminated fields over stdin, and waits for
-    run-agent.sh inside the VM to complete. The protocol is chosen per ssh
-    ATTEMPT by `_egress_mode()` and the guest probe (§12.4): `broker-v1` (version + provider auth + run
-    token + prompt, registered with the broker per attempt) or legacy (the
-    eleven fields with the 8 keys, from env only).
+    run-agent.sh inside the VM to complete. The protocol is decided per ssh
+    ATTEMPT by `_decide_attempt` (§12.4): `broker-v1` (version + provider
+    auth + run token + prompt, registered with the broker per attempt) or
+    legacy (the eleven fields with the 8 keys, from env only); the stdin
+    comes from `_attempt_payload`, the dial's only secret reader.
 
     Returns (exit_code, combined_output). Raises _BrokerUnavailable when no
     protocol is admissible (fail closed; nothing is dialled).
@@ -1697,13 +1804,10 @@ def _dial_agent(
         prompt=prompt,
     )
 
-    # §12.4: the protocol comes from deploy state, read per ATTEMPT (in the
-    # loop below) and before any secret is touched, so a fail-closed attempt
-    # has read no key from anywhere. Per attempt because an rc=255 re-dial
-    # waits for sshd first, and the era can move in that wait (nixos-B flips
-    # `legacy-ok` to `broker-only`): a verdict cached from attempt 1 would
-    # ship the legacy keys under `broker-only`. A broker candidate is then
-    # confirmed with the guest, inside the slot (`attempt_mode` below).
+    # §12.4: each attempt is decided by `_decide_attempt` (in the loop
+    # below), from fresh state, right before its spawn. Nothing from an
+    # earlier attempt carries over: an rc=255 re-dial waits for sshd first,
+    # and the era can move in that wait.
     prompt_urls_memo: list[list[str]] = []
 
     def prompt_urls() -> list[str]:
@@ -1712,52 +1816,13 @@ def _dial_agent(
             prompt_urls_memo.append(urlpolicy.extract_prompt_urls(prompt))
         return prompt_urls_memo[0]
 
-    def attempt_mode(host_mode: str, host_reason: str, era: str,
-                     guest: str | None) -> tuple[str, str]:
-        """(mode, reason) for one attempt, given this attempt's host-side
-        verdict and what the guest speaks (None: not asked, the host side
-        already chose legacy). `legacy` is a candidate: the keys come only
-        from `_legacy_shipment`, at spawn time."""
-        mode, reason = host_mode, host_reason
-        if guest is not None and guest != _GUEST_PROTOCOL_BROKER:
-            # A new server on an old guest (§12.4): legacy where the era
-            # permits it, otherwise closed — never broker fields.
-            mode = "closed" if era == "broker-only" else "legacy"
-            reason = "guest-pre-broker"
-        return mode, reason
+    def register(era: str) -> str:
+        if era == "broker-only":
+            return _broker_register_within_grace(report_id, depth, provider, prompt_urls())
+        return _broker_register(report_id, depth, provider, prompt_urls())
 
-    creds: dict[str, str] = {}
-
-    def provider_creds() -> dict[str, str]:
-        # Provider auth only (not a third-party key); re-read per dial so
-        # token refreshes propagate, as `_secrets()` did.
-        if not creds:
-            creds["claude"] = (
-                (_resolve_secret("claude-token") or "") if provider == "claude" else "")
-            creds["codex"] = (
-                (_load_codex_auth_json() or "") if provider == "codex" else "")
-        return creds
-
-    def stdin_payload_for(mode: str, token: str, legacy_keys: dict[str, str]) -> str:
-        c = provider_creds()
-        if mode == "broker":
-            # Version field, then claude token, codex auth, run token, prompt.
-            # Order MUST match `_GUEST_SCRIPT_BROKER`.
-            fields: tuple[str, ...] = (
-                _GUEST_PROTOCOL_BROKER, c["claude"], c["codex"], token, full_prompt)
-        else:
-            # Eleven null-terminated fields, today's legacy contract. Order
-            # MUST match `_GUEST_SCRIPT_LEGACY` exactly (claude, codex auth,
-            # exa, tavily, euipo-id, euipo-secret, ebay-id, ebay-secret,
-            # tradera-id, tradera-key, prompt). Missing keys are sent as empty
-            # strings so the wire format stays stable; downstream shims fail
-            # cleanly on auth rather than the protocol desynchronising.
-            fields = (
-                c["claude"], c["codex"],
-                *(legacy_keys[name] for name in _LEGACY_KEY_ENV),
-                full_prompt,
-            )
-        return "".join(s + "\0" for s in fields)
+    def build_payload(mode: str, token: str) -> str | None:
+        return _attempt_payload(mode, token, provider, full_prompt)
 
     ssh = _ssh_settings()
     Path(ssh["known_hosts"]).parent.mkdir(parents=True, exist_ok=True)
@@ -1838,18 +1903,13 @@ def _dial_agent(
     # the VM died mid-run (its scratch report is gone) — both mean re-running
     # the agent is correct, not double work. Non-255 rc is returned as-is.
     for attempt in range(_SSH_RETRIES + 1):
-        # This attempt's era and host-side mode; nothing from an earlier
-        # attempt carries over (see above).
-        host_mode, host_reason, era = _egress_mode()
-        if host_mode == "closed":
-            _LOG.info("egress dial id=%s mode=%s reason=%s era=%s",
-                      report_id, host_mode, host_reason, era)
-            raise _BrokerUnavailable(host_reason)
-        # Ask the guest first, per attempt: an rc=255 re-dial may land on a
-        # guest the watchdog restarted. Only a broker candidate needs to ask;
-        # a legacy dial is served by old and new guests alike.
-        guest = _guest_protocol(ssh_base) if host_mode == "broker" else None
-        if host_mode == "broker" and guest is None:
+        try:
+            decided = _decide_attempt(
+                report_id, ask_guest=lambda: _guest_protocol(ssh_base),
+                register=register, build_payload=build_payload)
+        except _GuestUnreachable:
+            # The probe rides the dial's rc=255 policy: an rc=255 re-dial may
+            # land on a guest the watchdog restarted, so ask again then.
             _LOG.warning(
                 "agent ssh transport-fail id=%s at=guest-protocol attempt=%d",
                 report_id, attempt,
@@ -1858,53 +1918,10 @@ def _dial_agent(
                 return 255, "ssh transport failure asking the guest its protocol\n"
             _wait_for_sshd(ssh["host"], int(ssh["port"]), _SSH_WAIT_SECS)
             continue
-        mode, reason = attempt_mode(host_mode, host_reason, era, guest)
-        # Broker mode registers per ssh ATTEMPT (§2.4): each attempt is a new
-        # agent process with a fresh token and ledger, and is deregistered in
-        # its own finally. Registration comes before the attempt's mode line
-        # and before ssh, so a broker that turns out not to be serving can
-        # still change this attempt's protocol: nothing has run yet.
-        token = ""
-        if mode == "broker":
-            try:
-                token = (_broker_register_within_grace(report_id, depth, provider, prompt_urls())
-                         if era == "broker-only"
-                         else _broker_register(report_id, depth, provider, prompt_urls()))
-            except _BrokerUnavailable as e:
-                cause = str(e)
-                if cause not in _BROKER_NOT_SERVING:
-                    # A broker that is there and said no: closed in every era.
-                    _LOG.info("egress dial id=%s mode=%s reason=%s era=%s",
-                              report_id, mode, reason, era)
-                    raise
-                # Listening when the era was read, not serving now: a terminal
-                # serve-out (code⁻¹, T6b) or an exit. In the transition era
-                # that is the state `no-broker` already covers, so this
-                # attempt takes legacy exactly as `no-broker` would; a
-                # stopping broker must cost no research call (§12.6).
-                # `broker-only` already rode out the restart grace: closed.
-                _LOG.warning("broker not serving id=%s cause=%s era=%s",
-                             report_id, cause, era)
-                if cause == "io":
-                    # The request may have landed with its reply lost; drop
-                    # the orphan so it cannot hold a serve-out open.
-                    _broker_deregister(report_id)
-                mode = "closed" if era == "broker-only" else "legacy"
-                reason = "broker-stopping"
-        legacy_keys: dict[str, str] = {}
-        if mode != "closed":
-            provider_creds()  # may hit the keyring: before the gate, not after
-        if mode == "legacy":
-            # The gate, last thing before spawn: every legacy path (plain
-            # pick, guest-pre-broker, a not-serving broker) arrives here, and
-            # the era it reads now is the one the dial line names.
-            mode, closed_reason, era, legacy_keys = _legacy_shipment()
-            reason = closed_reason or reason
-        _LOG.info("egress dial id=%s mode=%s reason=%s era=%s", report_id, mode, reason, era)
-        if mode == "closed":
-            raise _BrokerUnavailable(reason)
+        if decided.mode == "closed":
+            raise _BrokerUnavailable(decided.reason)
+        mode = decided.mode
         ssh_cmd = [*ssh_base, remote_cmd_for(mode)]
-        payload = stdin_payload_for(mode, token, legacy_keys)
         t0 = time.monotonic()
         try:
             # Heartbeat ONLY around the live ssh call: while the agent is
@@ -1914,7 +1931,7 @@ def _dial_agent(
             with _activity_heartbeat():
                 result = subprocess.run(
                     ssh_cmd,
-                    input=payload,
+                    input=decided.payload,
                     capture_output=True,
                     text=True,
                     timeout=AGENT_TIMEOUT,

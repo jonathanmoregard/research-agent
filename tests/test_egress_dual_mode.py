@@ -897,17 +897,19 @@ def test_the_guest_script_hands_over_the_prompt_and_leaves_no_file(tmp_path, pro
     assert sorted(os.listdir(home)) == [], "the prompt was left on the guest's disk"
 
 
-# --- one gate where legacy keys leave (F1 root cause) -------------------------------
+# --- one decision per attempt, from fresh state (F1 root cause) --------------------
 #
 # Twice the permission to ship the 8 keys was decided from an era read made
 # long before they left: once per dial (F1), then once per attempt, ahead of a
-# guest probe (up to 60 s) and a registration (up to 255 s). Legacy keys now
-# enter a dial only through `_legacy_shipment`, which re-reads the era right
-# before ssh is spawned; the dial line names the era IT read.
+# guest probe (up to 60 s) and a registration (up to 255 s). `_decide_attempt`
+# now re-reads the era after the probe and the registration; if it moved, the
+# attempt is decided again from the fresh state, and the dial line names the
+# era of the FINAL decision. Secrets are read only after that, for that mode.
 
-def _closed_by_the_gate(dial, reason="era-changed", era="broker-only"):
+def _closed_after_redecide(dial, reason, era="broker-only"):
     assert dial.calls == [], "nothing may be dialled"
     assert f"mode=closed reason={reason} era={era}" in dial.mode_line()
+    assert any("egress redecide" in r.getMessage() for r in dial.caplog.records)
 
 
 @pytest.mark.parametrize("cause", ["io", "stopping", "unreachable"])
@@ -924,11 +926,11 @@ def test_the_era_flipping_during_registration_ships_no_key(dial, monkeypatch, ca
     monkeypatch.setattr(server, "_broker_register_within_grace", register)
     b = dial.broker()
     try:
-        with pytest.raises(server._BrokerUnavailable, match="^era-changed$"):
+        with pytest.raises(server._BrokerUnavailable, match="^broker-stopping$"):
             dial.run()
     finally:
         b.shutdown()
-    _closed_by_the_gate(dial)
+    _closed_after_redecide(dial, "broker-stopping")
 
 
 def test_the_era_flipping_during_the_guest_probe_ships_no_key(dial, monkeypatch):
@@ -943,11 +945,11 @@ def test_the_era_flipping_during_the_guest_probe_ships_no_key(dial, monkeypatch)
     monkeypatch.setattr(server, "_guest_protocol", probe)
     b = dial.broker()
     try:
-        with pytest.raises(server._BrokerUnavailable, match="^era-changed$"):
+        with pytest.raises(server._BrokerUnavailable, match="^guest-pre-broker$"):
             dial.run()
     finally:
         b.shutdown()
-    _closed_by_the_gate(dial)
+    _closed_after_redecide(dial, "guest-pre-broker")
 
 
 def test_the_era_flipping_after_a_plain_legacy_pick_ships_no_key(dial, monkeypatch):
@@ -960,9 +962,9 @@ def test_the_era_flipping_after_a_plain_legacy_pick_ships_no_key(dial, monkeypat
         return False
 
     monkeypatch.setattr(server, "_broker_reachable", reachable)
-    with pytest.raises(server._BrokerUnavailable, match="^era-changed$"):
+    with pytest.raises(server._BrokerUnavailable, match="^broker-absent$"):
         dial.run()
-    _closed_by_the_gate(dial)
+    _closed_after_redecide(dial, "broker-absent")
 
 
 def test_an_unrecognised_era_at_the_gate_ships_no_key(dial, monkeypatch):
@@ -979,27 +981,272 @@ def test_an_unrecognised_era_at_the_gate_ships_no_key(dial, monkeypatch):
             dial.run()
     finally:
         b.shutdown()
-    _closed_by_the_gate(dial, reason="era-unrecognised", era="unrecognised")
+    _closed_after_redecide(dial, "era-unrecognised", era="unrecognised")
 
 
 def test_a_legacy_dial_names_the_era_the_gate_read(dial):
-    """absent → legacy: the line still carries the era, now from the gate."""
+    """absent → legacy: the line carries the era of the final decision."""
     rc, _ = dial.run()
     assert rc == 0 and len(dial.fields()) == 11
     assert "mode=legacy reason=no-broker era=absent" in dial.mode_line()
 
 
-def test_only_the_shipment_gate_reads_the_legacy_keys():
-    """Structural: a new `_legacy_keys()` call anywhere else would reopen the
-    stale-era window this gate closes."""
+def test_an_era_flip_at_decision_time_is_redecided_and_served_by_the_broker(
+        dial, monkeypatch):
+    """nixos-B flips the era while an attempt is being decided: legacy-ok and
+    no broker when it began, broker-only with a serving broker by the end.
+    The attempt is decided again and dialled in broker mode — not failed
+    (round-3 finding: the gate used to close with `era-changed`)."""
+    dial.era.write_text("legacy-ok\n")
+    b = dial.broker()
+    real = server._broker_reachable
+    first = []
+
+    def reachable(path):
+        if not first:
+            first.append(1)
+            dial.era.write_text("broker-only\n")
+            return False  # this read: not serving yet, so legacy/no-broker
+        return real(path)
+
+    monkeypatch.setattr(server, "_broker_reachable", reachable)
+    try:
+        rc, _ = dial.run()
+    finally:
+        b.shutdown()
+    assert rc == 0 and len(dial.calls) == 1
+    assert dial.fields()[0] == "broker-v1"
+    assert not any(v in dial.calls[0][1] for v in KEY_ENV.values())
+    assert "mode=broker reason=broker-present era=broker-only" in dial.mode_line()
+    assert any("egress redecide" in r.getMessage() and "legacy-ok->broker-only"
+               in r.getMessage() for r in dial.caplog.records)
+
+
+def test_an_era_that_keeps_moving_closes_after_the_bound(dial, monkeypatch):
+    """Re-decision is bounded: an era that changes on every read ends the
+    attempt `era-changed`, with nothing dialled."""
+    flips = []
+
+    def reachable(path):
+        flips.append(1)
+        if dial.era.exists():
+            dial.era.unlink()
+        else:
+            dial.era.write_text("legacy-ok\n")
+        return False
+
+    monkeypatch.setattr(server, "_broker_reachable", reachable)
+    with pytest.raises(server._BrokerUnavailable, match="^era-changed$"):
+        dial.run()
+    assert dial.calls == []
+    assert len(flips) == server._DECIDE_ROUNDS
+    assert "mode=closed reason=era-changed" in dial.mode_line()
+
+
+class _Reads:
+    """Every secret read the dial could make, recorded."""
+
+    def __init__(self, dial, monkeypatch):
+        self.names = []
+        real_resolve, real_codex = server._resolve_secret, server._load_codex_auth_json
+
+        def resolve(name):
+            self.names.append(name)
+            return real_resolve(name)
+
+        def codex():
+            self.names.append("codex-auth-json")
+            return real_codex()
+
+        monkeypatch.setattr(server, "_resolve_secret", resolve)
+        monkeypatch.setattr(server, "_load_codex_auth_json", codex)
+        watched = set(KEY_ENV) | {"CLAUDE_CODE_OAUTH_TOKEN"}
+        outer = self
+
+        class Env(dict):
+            def get(self, k, default=None):
+                if k in watched:
+                    outer.names.append(k)
+                return super().get(k, default)
+
+            def __getitem__(self, k):
+                if k in watched:
+                    outer.names.append(k)
+                return super().__getitem__(k)
+
+        monkeypatch.setattr(os, "environ", Env(os.environ))
+        self.keyring = dial.keyring_calls
+
+
+@pytest.mark.parametrize("case", [
+    "broker-only-no-socket", "broker-only-pre-broker-guest", "broker-only-stopping",
+    "transition-registration-refused", "unrecognised-era", "legacy-no-keys",
+    "redecided-to-closed",
+])
+def test_a_closed_attempt_reads_no_secret(dial, monkeypatch, case):
+    """Round-3 finding: provider auth (which can reach the keyring) was read
+    before the legacy gate, so a dial the gate then closed had touched it.
+    Secrets are read only for the FINAL mode: closed reads nothing (except,
+    for `legacy-no-keys`, the empty legacy env names that make it closed)."""
+    broker = None
+    if case == "broker-only-no-socket":
+        dial.era.write_text("broker-only\n")
+    elif case == "broker-only-pre-broker-guest":
+        dial.era.write_text("broker-only\n")
+        dial.guest = ""
+        broker = dial.broker()
+    elif case == "broker-only-stopping":
+        dial.era.write_text("broker-only\n")
+        broker = dial.broker(respond=_post_stopping)
+    elif case == "transition-registration-refused":
+        dial.era.write_text("legacy-ok\n")
+        broker = dial.broker(status=500)
+    elif case == "unrecognised-era":
+        dial.era.write_text("LEGACY-OK\n")
+    elif case == "legacy-no-keys":
+        for name in KEY_ENV:
+            monkeypatch.delenv(name)
+    elif case == "redecided-to-closed":
+        dial.era.write_text("legacy-ok\n")
+
+        def reachable(path):
+            dial.era.write_text("broker-only\n")
+            return False
+
+        monkeypatch.setattr(server, "_broker_reachable", reachable)
+    reads = _Reads(dial, monkeypatch)
+    try:
+        with pytest.raises(server._BrokerUnavailable):
+            dial.run()
+    finally:
+        if broker:
+            broker.shutdown()
+    assert dial.calls == []
+    assert reads.keyring == []
+    allowed = set(KEY_ENV) if case == "legacy-no-keys" else set()
+    assert set(reads.names) <= allowed, reads.names
+
+
+def test_a_broker_attempt_reads_provider_auth_and_no_legacy_key(dial, monkeypatch):
+    dial.era.write_text("legacy-ok\n")
+    b = dial.broker()
+    reads = _Reads(dial, monkeypatch)
+    try:
+        assert dial.run()[0] == 0
+    finally:
+        b.shutdown()
+    assert "claude-token" in reads.names
+    assert not set(reads.names) & set(KEY_ENV), reads.names
+
+
+# --- the single exit for secrets, enforced on the source ----------------------------
+
+_SECRET_SYMBOLS = {
+    # symbol: the only top-level functions that may reference it
+    "_SECRET_ENV": {"_resolve_secret", "_attempt_payload"},
+    "SECRETS_CACHE": {"_secrets"},
+    "_secrets": {"_direct_exa"},
+    "_resolve_secret": {"_secrets", "_attempt_payload"},
+    "_keyring_lookup": {"_resolve_secret"},
+    "_keyring_env": {"_keyring_lookup"},
+    "_load_claude_credentials_token": {"_resolve_secret"},
+    "_load_codex_auth_json": {"_secrets", "_attempt_payload"},
+}
+# Functions that may read os.environ with a non-constant key (they resolve a
+# name they were handed, or copy the environment for a child process).
+_ENVIRON_FREE = {"_resolve_secret", "_attempt_payload", "_keyring_env"}
+
+
+def _secret_guard_violations(src: str) -> list[str]:
     import ast
-    tree = ast.parse(Path(server.__file__).read_text())
-    callers = []
-    for fn in ast.walk(tree):
-        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            for node in ast.walk(fn):
-                if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "_legacy_keys":
-                    callers.append(fn.name)
-    # ast.walk visits nested functions under their parents too; the gate is
-    # top-level, so a call anywhere else names some other function.
-    assert callers and set(callers) == {"_legacy_shipment"}, callers
+    tree = ast.parse(src)
+    owner: dict[int, str] = {}
+    for top in tree.body:
+        if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            name = top.name
+        else:
+            # Module scope may touch a secret symbol only in its own
+            # definition: `X = derive(_SECRET_ENV)` up here is a second door.
+            targets = (top.targets if isinstance(top, ast.Assign) else
+                       [top.target] if isinstance(top, ast.AnnAssign) else [])
+            defined = [t.id for t in targets if isinstance(t, ast.Name)
+                       and t.id in _SECRET_SYMBOLS]
+            name = f"<def {defined[0]}>" if defined else "<module>"
+        for n in ast.walk(top):
+            owner[id(n)] = name
+    key_names = set(KEY_ENV)
+    bad = []
+    for n in ast.walk(tree):
+        where = owner.get(id(n), "<module>")
+        # 1. secret-bearing symbols, referenced only by their allowed users
+        sym = n.id if isinstance(n, ast.Name) else (
+            n.attr if isinstance(n, ast.Attribute) else None)
+        if sym in _SECRET_SYMBOLS and where not in _SECRET_SYMBOLS[sym] | {f"<def {sym}>"}:
+            bad.append(f"{sym} used in {where}")
+        # 2. a legacy key's env NAME as a literal: only in the _SECRET_ENV table
+        if isinstance(n, ast.Constant) and n.value in key_names:
+            bad.append(f"key name {n.value!r} spelled out in {where}")
+        # 3. os.environ: a constant, non-key name everywhere but the resolvers
+        if (isinstance(n, ast.Attribute) and n.attr == "environ"
+                and getattr(n.value, "id", None) == "os" and where not in _ENVIRON_FREE):
+            bad.append(f"os.environ in {where}")  # cleared below if it is a plain get
+        if isinstance(n, ast.Attribute) and n.attr in ("getenv", "environb"):
+            bad.append(f"os.{n.attr} in {where}")
+        if isinstance(n, ast.ImportFrom) and n.module == "os":
+            bad.append(f"from os import ... in {where}")
+    # Plain `os.environ.get("<CONST>", ...)` / `os.environ["<CONST>"]` with a
+    # non-key constant are configuration reads; allow exactly those.
+    for n in ast.walk(tree):
+        where = owner.get(id(n), "<module>")
+        env = None
+        if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                and n.func.attr == "get" and n.args):
+            env, arg = n.func.value, n.args[0]
+        elif isinstance(n, ast.Subscript):
+            env, arg = n.value, n.slice
+        if (env is not None and isinstance(env, ast.Attribute) and env.attr == "environ"
+                and getattr(env.value, "id", None) == "os"
+                and isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                and arg.value not in key_names and f"os.environ in {where}" in bad):
+            bad.remove(f"os.environ in {where}")
+    # The _SECRET_ENV literal is the one place the names are spelled out.
+    for n in tree.body:
+        if isinstance(n, ast.Assign) and any(getattr(t, "id", None) == "_SECRET_ENV"
+                                             for t in n.targets):
+            for c in ast.walk(n.value):
+                if isinstance(c, ast.Constant) and c.value in key_names:
+                    bad.remove(f"key name {c.value!r} spelled out in <def _SECRET_ENV>")
+    return bad
+
+
+def test_secrets_reach_a_dial_only_through_the_payload_builder():
+    """Round-3 finding: the old guard only caught direct `_legacy_keys()`
+    calls, so rebuilding the keys from os.environ or `_secrets()` anywhere
+    else stayed green. Every secret source has a closed set of users, the key
+    names are spelled out only in `_SECRET_ENV`, and os.environ is read with
+    a constant, non-key name everywhere except the resolvers."""
+    assert _secret_guard_violations(Path(server.__file__).read_text()) == []
+
+
+@pytest.mark.parametrize("injected", [
+    'k = {v: os.environ.get(v) for v in ("EXA_API_KEY", "TAVILY_API_KEY")}',
+    'k = {n: v for n, v in os.environ.items() if n.endswith("_KEY")}',
+    'k = dict(os.environ)',
+    'k = _secrets()',
+    'k = [_resolve_secret(n) for n in ("exa-api-key",)]',
+    'k = {v: os.environ.get(v) for v in _SECRET_ENV.values()}',
+    'k = os.getenv("EXA" + "_API_KEY")',
+    'MODULE:_LEGACY = {k: v for k, v in _SECRET_ENV.items() if k != "claude-token"}',
+])
+def test_the_secret_guard_catches_a_key_built_elsewhere(injected):
+    """Mutation proof for the guard itself: each line, injected into the dial
+    function (or at module scope), is a way to put a key into a dial without
+    the builder."""
+    src = Path(server.__file__).read_text()
+    if injected.startswith("MODULE:"):
+        mutated = src + "\n" + injected[len("MODULE:"):] + "\n"
+    else:
+        anchor = "    if provider not in (\"claude\", \"codex\"):\n        raise ValueError"
+        assert src.count(anchor) == 1
+        mutated = src.replace(anchor, f"    {injected}\n{anchor}")
+    assert _secret_guard_violations(mutated), injected
