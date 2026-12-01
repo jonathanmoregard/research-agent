@@ -921,13 +921,20 @@ def _attempt_payload(mode: str, token: str, provider: str, full_prompt: str) -> 
     return "".join(f + "\0" for f in fields)
 
 
-def _decide_attempt(report_id: str, *, ask_guest, register, build_payload) -> _Attempt:
+def _decide_attempt(report_id: str, provider: str, full_prompt: str, *,
+                    ask_guest, register) -> _Attempt:
     """Decide one ssh attempt, from fresh state, immediately before its spawn.
 
     `ask_guest()` → `_GUEST_PROTOCOL_BROKER`, "pre-broker", or None (a
     transport failure: raises `_GuestUnreachable`). `register(era)` → a run
-    token, or raises `_BrokerUnavailable`. `build_payload(mode, token)` is
-    `_attempt_payload` bound to the call.
+    token, or raises `_BrokerUnavailable`. The stdin comes from
+    `_attempt_payload`, which only this function calls (a test enforces it).
+
+    A token this function obtained and does not hand back is always
+    deregistered: on a re-decision, and on ANY exception after the
+    registration succeeded (a payload build that raises, say), before the
+    exception propagates. Otherwise the run would stay registered at the
+    broker for its TTL. Once returned, the caller owns it (its `finally`).
 
     Logs exactly one `egress dial id= mode= reason= era=` line, for the
     final decision, plus an `egress redecide` line per re-decision. Raises
@@ -974,21 +981,27 @@ def _decide_attempt(report_id: str, *, ask_guest, register, build_payload) -> _A
                     _broker_deregister(report_id)
                 mode = "closed" if era == "broker-only" else "legacy"
                 reason = "broker-stopping"
-        _, now, _ = _read_era()
-        if now != era:
+        payload = ""
+        try:
+            _, now, _ = _read_era()
+            moved = now != era
+            if not moved and mode != "closed":
+                built = _attempt_payload(mode, token, provider, full_prompt)
+                if built is None:
+                    mode, reason = "closed", "legacy-no-keys"
+                else:
+                    payload = built
+        except BaseException:
             if token:
                 _broker_deregister(report_id)
+            raise
+        if moved:
+            if token:
+                _broker_deregister(report_id)  # the token this round no longer uses
             _LOG.info("egress redecide id=%s era=%s->%s round=%d",
                       report_id, era, now, round_ + 1)
             era = now
             continue
-        payload = ""
-        if mode != "closed":
-            built = build_payload(mode, token)
-            if built is None:
-                mode, reason = "closed", "legacy-no-keys"
-            else:
-                payload = built
         _LOG.info("egress dial id=%s mode=%s reason=%s era=%s", report_id, mode, reason, era)
         return _Attempt(mode, reason, era, token, payload)
     _LOG.info("egress dial id=%s mode=closed reason=era-changed era=%s", report_id, era)
@@ -1821,9 +1834,6 @@ def _dial_agent(
             return _broker_register_within_grace(report_id, depth, provider, prompt_urls())
         return _broker_register(report_id, depth, provider, prompt_urls())
 
-    def build_payload(mode: str, token: str) -> str | None:
-        return _attempt_payload(mode, token, provider, full_prompt)
-
     ssh = _ssh_settings()
     Path(ssh["known_hosts"]).parent.mkdir(parents=True, exist_ok=True)
 
@@ -1905,8 +1915,8 @@ def _dial_agent(
     for attempt in range(_SSH_RETRIES + 1):
         try:
             decided = _decide_attempt(
-                report_id, ask_guest=lambda: _guest_protocol(ssh_base),
-                register=register, build_payload=build_payload)
+                report_id, provider, full_prompt,
+                ask_guest=lambda: _guest_protocol(ssh_base), register=register)
         except _GuestUnreachable:
             # The probe rides the dial's rc=255 policy: an rc=255 re-dial may
             # land on a guest the watchdog restarted, so ask again then.
@@ -1921,9 +1931,9 @@ def _dial_agent(
         if decided.mode == "closed":
             raise _BrokerUnavailable(decided.reason)
         mode = decided.mode
-        ssh_cmd = [*ssh_base, remote_cmd_for(mode)]
         t0 = time.monotonic()
-        try:
+        try:  # from here a broker token is ours: the finally deregisters it
+            ssh_cmd = [*ssh_base, remote_cmd_for(mode)]
             # Heartbeat ONLY around the live ssh call: while the agent is
             # actually connected the watchdog must not restart the VM;
             # once ssh returns (done or rc=255) the heartbeat clears so a

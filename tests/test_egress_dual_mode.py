@@ -1151,6 +1151,8 @@ _SECRET_SYMBOLS = {
     "_keyring_env": {"_keyring_lookup"},
     "_load_claude_credentials_token": {"_resolve_secret"},
     "_load_codex_auth_json": {"_secrets", "_attempt_payload"},
+    # The builder returns the keys: only the one decision point may call it.
+    "_attempt_payload": {"_decide_attempt"},
 }
 # Functions that may read os.environ with a non-constant key (they resolve a
 # name they were handed, or copy the environment for a child process).
@@ -1237,6 +1239,7 @@ def test_secrets_reach_a_dial_only_through_the_payload_builder():
     'k = {v: os.environ.get(v) for v in _SECRET_ENV.values()}',
     'k = os.getenv("EXA" + "_API_KEY")',
     'MODULE:_LEGACY = {k: v for k, v in _SECRET_ENV.items() if k != "claude-token"}',
+    'k = _attempt_payload("legacy", "", provider, "x")',
 ])
 def test_the_secret_guard_catches_a_key_built_elsewhere(injected):
     """Mutation proof for the guard itself: each line, injected into the dial
@@ -1250,3 +1253,93 @@ def test_the_secret_guard_catches_a_key_built_elsewhere(injected):
         assert src.count(anchor) == 1
         mutated = src.replace(anchor, f"    {injected}\n{anchor}")
     assert _secret_guard_violations(mutated), injected
+
+
+# --- a registration is never left behind (round 6) ----------------------------------
+
+def test_a_payload_failure_after_registration_deregisters(dial, monkeypatch, tmp_path):
+    """The payload is built after the broker issued a token. If building it
+    raises (here: a non-UTF-8 credentials file, which the loader does not
+    catch), the run must still be deregistered — not held at the broker for
+    its TTL — and the error must propagate unchanged."""
+    creds = tmp_path / "credentials.json"
+    creds.write_bytes(b"\xff\xfe not utf-8")
+    monkeypatch.setattr(server, "_CLAUDE_CREDENTIALS_PATH", creds)
+    dial.era.write_text("legacy-ok\n")
+    b = dial.broker()
+    try:
+        with pytest.raises(UnicodeDecodeError):
+            dial.run()
+    finally:
+        b.shutdown()
+    assert dial.calls == [], "nothing dialled"
+    assert [(m, p) for m, p, _ in b.requests] == [
+        ("POST", "/admin/runs"), ("DELETE", f"/admin/runs/{REPORT_ID}")]
+
+
+@pytest.mark.parametrize("ends", ["closed", "legacy"])
+def test_a_registration_discarded_by_a_redecision_is_deregistered(dial, monkeypatch, ends):
+    """Registration succeeds, then the era moves before the attempt is final:
+    the attempt is decided again, and the token it no longer uses must be
+    deregistered — exactly once — whatever the re-decision ends in."""
+    dial.era.write_text("legacy-ok\n")
+    real = server._broker_register
+
+    def register(*a, **k):
+        token = real(*a, **k)
+        if ends == "closed":
+            dial.era.write_text("LEGACY-OK\n")  # unrecognised: closed
+        else:
+            dial.era.unlink()  # absent; the restarted guest is pre-broker
+            dial.guest = ""
+        return token
+
+    monkeypatch.setattr(server, "_broker_register", register)
+    b = dial.broker()
+    try:
+        if ends == "closed":
+            with pytest.raises(server._BrokerUnavailable, match="^era-unrecognised$"):
+                dial.run()
+        else:
+            assert dial.run()[0] == 0
+    finally:
+        b.shutdown()
+    assert [(m, p) for m, p, _ in b.requests] == [
+        ("POST", "/admin/runs"), ("DELETE", f"/admin/runs/{REPORT_ID}")]
+    if ends == "legacy":
+        assert len(dial.calls) == 1 and len(dial.fields()) == 11
+    else:
+        assert dial.calls == []
+
+
+def test_research_reports_a_payload_failure_opaquely_and_deregisters(dial, monkeypatch,
+                                                                    tmp_path):
+    """The same failure seen from the tool: the opaque invocation error, no
+    exception text, and the broker run already released."""
+    creds = tmp_path / "credentials.json"
+    creds.write_bytes(b"\xff\xfe not utf-8")
+    monkeypatch.setattr(server, "_CLAUDE_CREDENTIALS_PATH", creds)
+    monkeypatch.setattr(server, "REPORTS_DIR", tmp_path / "reports")
+    (tmp_path / "reports").mkdir()
+
+    class _Lock:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(server, "_vm_lock", lambda *a, **k: _Lock())
+    monkeypatch.setattr(server, "_scanner_health_gate", lambda: (True, ""))
+    monkeypatch.setattr(server, "_log_agent_failure", lambda *a, **k: None)
+    dial.era.write_text("legacy-ok\n")
+    b = dial.broker()
+    try:
+        out = server.research("a question", depth="normal")
+    finally:
+        b.shutdown()
+    assert out["status"] == "error" and out["error"] == "agent invocation failed", out
+    assert "utf" not in json.dumps(out).lower()
+    posts = [p for m, p, _ in b.requests if m == "POST"]
+    deletes = [p for m, p, _ in b.requests if m == "DELETE"]
+    assert posts and len(deletes) == len(posts), b.requests

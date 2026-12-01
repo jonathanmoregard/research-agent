@@ -1855,8 +1855,12 @@ would have come back "verified" without having been tested. Run T1 before trusti
       all saw the era move, the attempt closes with `mode=closed reason=era-changed`. It never
       raises where a re-decision could serve, so an era flip at nixos-B re-decides to broker and
       the call succeeds. It raises only when a broker is up and refuses the registration
-      (`status-*`), which a re-decision cannot fix.
-    - **`_attempt_payload`** is the dial's only secret reader, called once the mode is final and
+      (`status-*`), which a re-decision cannot fix. A token it obtained and does not hand back is
+      always deregistered: on a re-decision, and on any exception after the registration
+      succeeded (e.g. a payload build that raises), before the exception propagates, so no run
+      stays registered for its TTL. From the hand-off on, the dial's `finally` owns it.
+    - **`_attempt_payload`** is the dial's only secret reader; only `_decide_attempt` may call it
+      (guard-enforced, like the sources below). It is called once the mode is final and
       only for that mode: broker → provider auth only; legacy → the 8 keys (os.environ only, never
       the keyring), then provider auth; closed → nothing (no env key, no keyring, no credentials
       file). With no key in env, a legacy attempt closes `legacy-no-keys` before provider auth is
@@ -1865,13 +1869,13 @@ would have come back "verified" without having been tested. Run T1 before trusti
       AST):
       1. Every secret source (`_SECRET_ENV`, `SECRETS_CACHE`, `_secrets`, `_resolve_secret`,
          `_keyring_lookup`, `_keyring_env`, `_load_claude_credentials_token`,
-         `_load_codex_auth_json`) has a closed set of functions allowed to use it. At module
+         `_load_codex_auth_json`, `_attempt_payload`) has a closed set of functions allowed to use it. At module
          scope it may appear only in its own definition.
       2. The 8 key env names are spelled out only in the `_SECRET_ENV` table.
       3. Everywhere except the resolvers, os.environ is read only as `os.environ.get("<CONST>")` /
          `os.environ["<CONST>"]` with a non-key name. `os.getenv` and `from os import` are
          refused.
-      4. `test_the_secret_guard_catches_a_key_built_elsewhere` injects 8 ways to build a key
+      4. `test_the_secret_guard_catches_a_key_built_elsewhere` injects 9 ways to build a key
          elsewhere and checks that each one is caught.
     - The dial line `egress dial id= mode= reason= era=` is logged once per attempt, for the final
       decision, with its era; the reason vocabulary is unchanged. After a re-decision the line
