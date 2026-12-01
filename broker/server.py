@@ -17,11 +17,24 @@ Run as `python3 -I -B /run/rb/broker/server.py`: isolated mode, so the
 directory holding broker/ and scraper/ is put on sys.path here, and only
 that directory (in production it holds exactly those two read-only binds).
 
-Lifecycle (docs/egress-broker.md §12.2):
-  * SIGHUP (`systemctl reload`) first recomputes the code digest
-    (broker/digest.py). Unchanged: a no-op, the same process keeps serving
-    (no drain, no state write). Changed: the drain below.
-  * SIGTERM always drains:
+Lifecycle (docs/egress-broker.md §12.2). Code is a pinned store path
+(`${src}`); a pin bump reaches this unit as `systemctl reload`
+(`reloadIfChanged`), never as a restart:
+  * SIGHUP asks whether the code we should run is the code we loaded.
+    Store-pinned: does $RESEARCH_BROKER_CODE_LINK (a stable path the switch
+    re-points, e.g. /etc/research-broker/code) still resolve to
+    $RESEARCH_BROKER_CODE_ROOT (the src the unit started us from)? Without
+    the link (a run from a mutable checkout): the code digest
+    (broker/digest.py) against the one taken at boot. Same: a no-op, the
+    same process keeps serving (no drain, no state write). Different: a
+    HANDOVER — the drain below, then exit 0; socket activation starts the
+    new code on the next connection and it loads the runs, so a reload
+    mid-run is invisible to the run.
+  * SIGTERM is a STOP (the unit was removed, an operator stop, shutdown):
+    the same drain, but first the broker keeps serving its registered runs
+    until they deregister, up to DRAIN_RUNS_BUDGET_S, refusing new ones
+    with `503 stopping`, and logs `runs drained` or `DROPPING n run(s)`.
+  The drain:
       1. persist the run registry to $STATE_DIRECTORY at once, before any
          waiting, so a SIGKILL at TimeoutStopSec leaves state at most one
          drain stale instead of gone;
@@ -29,10 +42,6 @@ Lifecycle (docs/egress-broker.md §12.2):
          sockets, so nothing is refused);
       3. finish in-flight requests (never orphan a scraper command);
       4. persist again, then exit 0.
-    The next start loads the runs, so a restart mid-run is invisible to
-    the run.
-  * The code-watch oneshot reloads on every path event without hashing
-    anything; the comparison is ours, against the digest taken at boot.
 """
 from __future__ import annotations
 
@@ -87,6 +96,7 @@ class Broker:
                  scraper: scraper_proxy.Scraper | None = None,
                  registry: Registry | None = None, state_dir: str | None = None,
                  code_root: str = _ROOT, loaded_digest: str | None = None,
+                 code_link: str | None = None, loaded_root: str | None = None,
                  sleep=time.sleep):
         self.creds = creds
         self.transport = transport
@@ -95,8 +105,14 @@ class Broker:
         self.state_dir = state_dir
         self.code_root = code_root
         self.loaded_digest = loaded_digest or code_digest(code_root)
+        # Store-pinned identity (§12.2): the src the unit started this process
+        # from, and the stable link the switch re-points at the current src.
+        # Never derived from `code_root`: production runs the code from the
+        # /run/rb binds, a path that names no src at all.
+        self.code_link = code_link
+        self.loaded_root = os.path.realpath(loaded_root or code_root)
         self.sleep = sleep
-        # Set once a terminal stop has begun (see `_successor_possible`): the
+        # Set once a terminal stop (SIGTERM, see `serve`) has begun: the
         # broker keeps serving the runs it has, and takes no new ones, so the
         # drain's wait for an empty registry cannot be extended indefinitely
         # by arrivals. Plain bool, written by the signal loop and read by
@@ -170,17 +186,35 @@ class Broker:
             sem.release()
 
     def code_changed(self) -> bool:
-        """SIGHUP's question: is the tree on disk not the code we loaded?"""
+        """SIGHUP's question: is the code we should be running not the code
+        we loaded?
+
+        Store-pinned (`code_link` set): does the stable link still resolve to
+        the src this process was started from? The running tree is an
+        immutable store path, so its digest can never change and comparing
+        digests would answer "unchanged" to every reload — the broker would
+        serve the old pin forever. An unresolvable link is not evidence of
+        currency: hand over, and the successor starts from what the unit now
+        names.
+
+        Checkout (no link; a broker run from a mutable tree): the digest of
+        the tree on disk against the digest taken at boot.
+        """
+        if self.code_link:
+            try:
+                return os.path.realpath(self.code_link, strict=True) != self.loaded_root
+            except OSError:
+                return True
         try:
             return code_digest(self.code_root) != self.loaded_digest
-        except Exception:  # unreadable tree: reload, the oneshot handles "gone"
+        except Exception:  # unreadable tree: hand over rather than guess
             return True
 
     # --- admin listener ---------------------------------------------------------
     def handle_admin(self, method: str, path: str, body: dict | None) -> tuple[int, dict]:
         if method == "GET" and path == "/admin/health":
             return 200, {"status": "ok", "active_runs": self.registry.active(),
-                         "code": self.loaded_digest}
+                         "code": self.loaded_digest, "code_root": self.loaded_root}
         if method == "POST" and path == "/admin/runs":
             return self._register(body)
         m = _ADMIN_RUN_PATH.match(path)
@@ -555,6 +589,7 @@ def serve(app: Broker, socks: dict[str, socket.socket]) -> int:
         t.start()
     threading.Thread(target=_sweep_loop, args=(app,), daemon=True).start()
 
+    terminal = True  # set by whichever signal ends the loop below
     while True:
         # Nothing but signals here. The timeout only bounds how long select blocks;
         # a wake with no signal pending just loops (see _sweep_loop for why no work
@@ -568,40 +603,34 @@ def serve(app: Broker, socks: dict[str, socket.socket]) -> int:
         stop = sorted(got & {signal.SIGTERM, signal.SIGINT})
         if stop:
             log(f"signal {stop[0]}: draining")
+            terminal = True
             break
         if signal.SIGHUP in got:
             # `systemctl reload` on every code-path event (§12.2 step 4).
             if app.code_changed():
                 log(f"signal {signal.SIGHUP}: code changed, draining for reload")
+                terminal = False
                 break
             log(f"signal {signal.SIGHUP}: code unchanged "
                 f"({app.loaded_digest[:12]}), still serving")
-    # A terminal stop — code⁻¹ removed `broker/`, so no successor process can
-    # load the state we are about to save — must wait for the RUNS, not just
-    # the requests. A registered run is idle between calls, so an empty
-    # request queue means nothing about whether it still needs us, and
-    # everything below stops serving. Measured in b16's T6b: the drain
-    # finished in 4.9 s, saved 2 runs and exited with ~55 s of a browse
-    # session left, and every later call got `broker unavailable (infra)`.
-    # Keep accepting for the runs we already have; `app.stopping` refuses new
-    # registrations so arrivals cannot hold this open.
-    if not _successor_possible(app):
-        app.stopping = True
-        deadline = time.monotonic() + config.DRAIN_RUNS_BUDGET_S
-        left = app.registry.active()
-        if left:
-            log(f"terminal stop: serving {left} registered run(s) out, "
-                f"up to {config.DRAIN_RUNS_BUDGET_S:.0f}s")
-        while left and time.monotonic() < deadline:
-            time.sleep(0.2)
-            left = app.registry.active()
-        # Loud either way: a drop here is the one case §12.6's gate exists to
-        # prevent, so it must never be inferable only from a later error.
-        log(f"terminal stop: {'runs drained' if not left else f'DROPPING {left} run(s)'}"
-            f" after {config.DRAIN_RUNS_BUDGET_S - max(deadline - time.monotonic(), 0):.1f}s")
     # Persist first: everything below can outlast TimeoutStopSec, and a
     # SIGKILL then must cost at most the drain's progress, not the registry.
     _save(app)
+    # SIGTERM is a STOP, never a handover (§12.2). Under store-pinned code a
+    # code change reaches us as SIGHUP (`reloadIfChanged`); a SIGTERM means
+    # the unit is going away (code⁻¹ removed it), an operator stop, or host
+    # shutdown — none of which promises a successor that will load the state.
+    # So it must wait for the RUNS, not just the requests: a registered run
+    # is idle between calls, so an empty request queue means nothing about
+    # whether it still needs us, and everything below stops serving. Measured
+    # in b16's T6b: the drain finished in 4.9 s, saved 2 runs and exited with
+    # ~55 s of a browse session left, and every later call got `broker
+    # unavailable (infra)`. Keep serving the runs we already have;
+    # `app.stopping` refuses new registrations so arrivals cannot hold this
+    # open. The earlier test for "terminal" — is `broker/server.py` gone? —
+    # can never be true of an immutable store path, so it is gone.
+    if terminal:
+        _serve_runs_out(app)
     for s in servers:
         s.shutdown()          # stop accepting at once; systemd queues new connections
     # Requests still arriving get a short grace, then are cut; only fully
@@ -626,45 +655,39 @@ def _save(app: Broker) -> None:
         log(f"state save failed: {type(e).__name__}")
 
 
-def _successor_possible(app: Broker) -> bool:
-    """Can another broker process come back and load the state we save?
-
-    This is the question that decides whether a drain may exit on an empty
-    request queue. On a reload or a restart the answer is yes: the state file
-    is a handover, the sockets stay activated, and a run's next call is
-    queued by systemd for the successor to serve — so waiting for runs would
-    only delay the new code for no gain.
-
-    On code⁻¹ the answer is no. The oneshot stops the sockets *and* the
-    service because `broker/server.py` is gone from the checkout, so the
-    saved state has no reader and every registered run is orphaned the
-    moment this process exits.
-
-    Read the entry module itself rather than the tree digest: `code_changed`
-    already treats an unreadable tree as "reload" and cannot distinguish
-    changed from deleted, which is precisely the distinction that matters
-    here. A missing file is unambiguous; any other error means the file is
-    there and something else is wrong, so assume a successor and keep the
-    fast path.
-    """
-    try:
-        return os.path.exists(os.path.join(app.code_root, "broker", "server.py"))
-    except OSError:
-        return True
+def _serve_runs_out(app: Broker) -> None:
+    """A terminal stop's wait: keep serving until the registry empties,
+    bounded by DRAIN_RUNS_BUDGET_S, and say which way it ended."""
+    app.stopping = True
+    deadline = time.monotonic() + config.DRAIN_RUNS_BUDGET_S
+    left = app.registry.active()
+    if left:
+        log(f"terminal stop: serving {left} registered run(s) out, "
+            f"up to {config.DRAIN_RUNS_BUDGET_S:.0f}s")
+    while left and time.monotonic() < deadline:
+        time.sleep(0.2)
+        left = app.registry.active()
+    # Loud either way: a drop here is the one case §12.6's gate exists to
+    # prevent, so it must never be inferable only from a later error.
+    log(f"terminal stop: {'runs drained' if not left else f'DROPPING {left} run(s)'}"
+        f" after {config.DRAIN_RUNS_BUDGET_S - max(deadline - time.monotonic(), 0):.1f}s")
 
 
 def main() -> int:
     creds = upstream.load_credentials()
     configured = sorted(k for k, v in creds.items() if v)
     app = Broker(creds, state_dir=os.environ.get("STATE_DIRECTORY", "").split(":")[0] or None,
-                 loaded_digest=BOOT_DIGEST)
+                 loaded_digest=BOOT_DIGEST,
+                 code_link=os.environ.get("RESEARCH_BROKER_CODE_LINK") or None,
+                 loaded_root=os.environ.get("RESEARCH_BROKER_CODE_ROOT") or None)
     app.load_state()
     socks = inherited_sockets() or _dev_sockets()
     missing = {config.FD_NAME_VM, config.FD_NAME_ADMIN} - set(socks)
     if missing:
         log(f"missing listener(s): {sorted(missing)} (got {sorted(socks)})")
         return 2
-    log(f"start code={app.loaded_digest[:12]} credentials={configured}")
+    log(f"start code={app.loaded_digest[:12]} root={app.loaded_root} "
+        f"link={app.code_link or '-'} credentials={configured}")
     return serve(app, socks)
 
 

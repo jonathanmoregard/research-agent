@@ -1,12 +1,15 @@
-"""The real broker process: socket activation, SIGTERM drain, restart.
+"""The real broker process: socket activation, reload handover, SIGTERM stop.
 
 Runs broker/server.py exactly as systemd does (`python3 -I -B server.py`,
 listeners inherited as fds 3.. named by $LISTEN_FDNAMES, keys from
 $CREDENTIALS_DIRECTORY, state in $STATE_DIRECTORY) and checks:
   * fds are mapped by name, not order (admin first, as systemd sends them);
-  * SIGTERM finishes an in-flight scraper call before exiting 0;
-  * a connection made while the old process drains is served by the next;
-  * the next process loads the runs, so the old token keeps working.
+  * a drain finishes an in-flight scraper call before exiting 0;
+  * a code-change SIGHUP hands over: a connection made while the old
+    process drains is served by the next, which loads the runs, so the old
+    token keeps working; under store-pinned code "changed" means the stable
+    link no longer names the src the process was started from;
+  * SIGTERM is a stop: registered runs are served out first.
 Hermetic: the scraper is a local stub; no keyed route is called.
 """
 from __future__ import annotations
@@ -91,7 +94,7 @@ class Rig:
     """A copy of the broker code wired to a stub scraper, plus the two
     listeners systemd would hold. `start()` is one socket activation."""
 
-    def __init__(self, tmp_path, delay):
+    def __init__(self, tmp_path, delay, config=None):
         self.scraper = SlowScraper(delay=delay)
         # The broker reads its scraper base from config; point a copy of the
         # code at the stub (config is code, not env, by design).
@@ -105,6 +108,9 @@ class Rig:
                                     f'SCRAPER_BASE = "http://127.0.0.1:{self.scraper.server_port}"')
                 text = text.replace('SCRAPER_TOKEN_FILE = "/var/lib/scraper-bearer/token"',
                                     f'SCRAPER_TOKEN_FILE = "{tmp_path / "bearer"}"')
+                for name, value in (config or {}).items():
+                    line = next(ln for ln in text.splitlines() if ln.startswith(f"{name} = "))
+                    text = text.replace(line, f"{name} = {value!r}")
             (code / "broker" / f.name).write_text(text)
         for name in ("digest.py", "urlpolicy.py"):  # the scraper/ modules it imports
             (code / "scraper" / name).write_text((REPO / "scraper" / name).read_text())
@@ -122,10 +128,18 @@ class Rig:
         self.port = self.vm.getsockname()[1]
         self.procs = []
 
-    def start(self):
+    def start(self, root=None):
+        """`root`: start as the store-pinned unit does — RESEARCH_BROKER_CODE_ROOT
+        names the src this process was started from, RESEARCH_BROKER_CODE_LINK
+        the stable path the switch re-points (§12.2). The code itself still
+        runs from `self.code`, as production runs it from the /run/rb binds,
+        so the identity can never be read off the running tree's path."""
         env = {"PATH": os.environ.get("PATH", ""), "CREDENTIALS_DIRECTORY": str(self.creds),
                "STATE_DIRECTORY": str(self.state), "T_VM_FD": str(self.vm.fileno()),
                "T_ADMIN_FD": str(self.admin.fileno())}
+        if root is not None:
+            env["RESEARCH_BROKER_CODE_ROOT"] = str(root)
+            env["RESEARCH_BROKER_CODE_LINK"] = str(self.link)
         p = subprocess.Popen(
             [sys.executable, "-c", LAUNCHER, str(self.code / "broker" / "server.py")],
             env=env, pass_fds=(self.vm.fileno(), self.admin.fileno()),
@@ -160,6 +174,20 @@ class Rig:
             time.sleep(0.02)
         assert self.scraper.hits
 
+    @property
+    def link(self):
+        return self.code.parent / "etc-research-broker-code"
+
+    def pin(self, name):
+        """What a pin bump's switch does: a new src store path, and the
+        stable link re-pointed at it (atomically, as /etc is)."""
+        src = self.code.parent / "store" / name
+        src.mkdir(parents=True, exist_ok=True)
+        tmp = self.link.with_name(self.link.name + ".tmp")
+        tmp.symlink_to(src)
+        tmp.replace(self.link)
+        return src
+
     def change_code(self):
         """What a pull does: a real change to a file the digest covers."""
         cfg = self.code / "broker" / "config.py"
@@ -180,7 +208,10 @@ def rig(tmp_path):
     r.close()
 
 
-def test_socket_activation_drain_and_restart(rig):
+def test_socket_activation_reload_hands_over_to_the_next_process(rig):
+    """A code-change SIGHUP is the handover: in-flight work finishes, a
+    connection made during the drain queues on the held socket, and the next
+    process serves it with the old process's registry."""
     state = rig.state
     p1 = rig.start()
     token = rig.register()
@@ -190,7 +221,8 @@ def test_socket_activation_drain_and_restart(rig):
         first=rig.post("/v1/scraper/render", {"url": "https://start.example/"}, token)))
     t.start()
     rig.wait_for_hit(t.is_alive)
-    p1.send_signal(signal.SIGTERM)  # mid-flight
+    rig.change_code()
+    p1.send_signal(signal.SIGHUP)  # mid-flight
     time.sleep(0.2)
     # Made during the drain: queues on the held socket.
     t2 = threading.Thread(target=lambda: results.update(
@@ -208,6 +240,7 @@ def test_socket_activation_drain_and_restart(rig):
     # Served by the new process, with the ledger from the old one
     # (next.example/page came from the first render's links[]).
     assert results["queued"][0] == 200, results
+    rig.admin_call("DELETE", f"/admin/runs/{RUN_ID}")  # SIGTERM serves runs out
     p2.send_signal(signal.SIGTERM)
     assert p2.wait(10) == 0
     assert "state loaded: 1 run(s)" in p2.stderr.read()
@@ -258,6 +291,7 @@ def test_drain_persists_before_joining_in_flight(tmp_path, sig):
         # Not 401 "run not registered": the token survived the kill.
         assert status != 401, reply
         assert rig.scraper.hits == ["https://start.example/"]
+        rig.admin_call("DELETE", f"/admin/runs/{RUN_ID}")  # SIGTERM serves runs out
         t_sig = time.monotonic()
         p2.send_signal(signal.SIGTERM)
         try:
@@ -273,27 +307,30 @@ def test_drain_persists_before_joining_in_flight(tmp_path, sig):
 
 
 def test_a_terminal_stop_serves_registered_runs_out_before_exiting(rig):
-    """code⁻¹ must not orphan a run that is merely between calls.
+    """SIGTERM is a stop, never a handover, and it must not orphan a run that
+    is merely between calls.
 
     A registered run is idle most of its life — a 60 s browse session polls
     with 10 s waits — so joining in-flight REQUESTS says nothing about
     whether it still needs the broker. b16's T6b measured the consequence:
     the drain finished in 4.9 s, saved state for 2 runs, exited, and every
     later `browse_wait` got `broker unavailable (infra)` with ~55 s of the
-    session still to go. Deleting `broker/server.py` is exactly what the
-    oneshot sees at code⁻¹, and it means the saved state has no reader.
+    session still to go.
+
+    `broker/server.py` stays on disk here on purpose. Under store-pinned
+    code (§12.0) it always does — the running process's tree is an immutable
+    store path — so the earlier "is server.py gone?" test for a terminal
+    stop was always false and this drain never ran. A code change now
+    arrives as SIGHUP (`reloadIfChanged`), so SIGTERM needs no such test.
     """
     p = rig.start()
     token = rig.register()
-    (rig.code / "broker" / "server.py").unlink()  # code⁻¹: no successor can load the state
+    assert (rig.code / "broker" / "server.py").exists()
     p.send_signal(signal.SIGTERM)
 
-    deadline = time.monotonic() + 5
-    while p.poll() is None and time.monotonic() < deadline:
-        status, reply = rig.post("/v1/scraper/render",
-                                 {"url": "https://start.example/"}, token)
-        assert status == 200, f"a registered run must keep being served: {reply}"
-        break
+    time.sleep(0.5)
+    status, reply = rig.post("/v1/scraper/render", {"url": "https://start.example/"}, token)
+    assert status == 200, f"a registered run must keep being served: {reply}"
     assert p.poll() is None, "the drain must still be serving, not exited"
 
     # Arrivals must not be able to hold the drain open indefinitely.
@@ -309,29 +346,59 @@ def test_a_terminal_stop_serves_registered_runs_out_before_exiting(rig):
     p.wait(20)
     assert p.returncode == 0
     assert time.monotonic() - t0 < 15, "exit must follow deregistration, not the budget"
+    err = p.stderr.read()
+    assert "terminal stop: serving 1 registered run(s) out" in err, err
+    assert "terminal stop: runs drained" in err and "DROPPING" not in err, err
+    # Persisted before the wait, not only after it (a SIGKILL at
+    # TimeoutStopSec must not cost the registry).
+    assert err.index("state saved: 1 run(s)") < err.index("terminal stop: runs drained"), err
 
 
-def test_a_restart_does_not_wait_for_runs_the_successor_will_inherit(rig):
-    """The fast path must stay fast: with the code still on disk, the state
-    file is a handover and systemd queues the run's next call for the next
-    process, so waiting out the registry would delay every reload for no
-    gain. This is the guard against the fix above turning each of §12.2's
-    reloads into a multi-minute stall."""
+def test_a_terminal_stop_past_its_budget_says_how_many_runs_it_dropped(tmp_path):
+    """The bound is a bound: a run that outlives DRAIN_RUNS_BUDGET_S is
+    dropped, and the drop is logged with its count — never left to be
+    inferred from a user's later error (§12.6 G2⁻¹ watches for it)."""
+    rig = Rig(tmp_path, delay=0.1, config={"DRAIN_RUNS_BUDGET_S": 1.0})
+    try:
+        p = rig.start()
+        rig.register()  # and never deregistered
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(15) == 0
+        err = p.stderr.read()
+        assert "terminal stop: DROPPING 1 run(s)" in err, err
+        assert "runs drained" not in err, err
+    finally:
+        rig.close()
+
+
+def test_a_reload_handover_does_not_wait_for_runs_the_successor_will_inherit(rig):
+    """The handover must stay fast: on a code-change SIGHUP the state file is
+    a handover and systemd queues the run's next call for the next process,
+    so waiting out the registry would delay every code bump for no gain.
+    This is the guard against the terminal drain leaking into reloads."""
     p = rig.start()
     rig.register()  # registered, and deliberately never deregistered
+    rig.change_code()
     t0 = time.monotonic()
-    p.send_signal(signal.SIGTERM)
+    p.send_signal(signal.SIGHUP)
     p.wait(20)
     assert p.returncode == 0
     assert time.monotonic() - t0 < 10, (
         "a drain with a successor must not wait for registered runs")
+    err = p.stderr.read()
+    assert "terminal stop" not in err, err
+    assert "state saved: 1 run(s)" in err, err
 
 
-def test_sighup_with_unchanged_code_keeps_the_same_process_serving(rig):
-    """§12.2 step 4: the code-watch oneshot reloads unconditionally on every
-    path event; the broker owns the comparison. Same digest → no drain, no
-    re-exec, no state write — a spurious event costs nothing."""
-    p = rig.start()
+@pytest.mark.parametrize("identity", ["checkout", "store"])
+def test_sighup_with_unchanged_code_keeps_the_same_process_serving(rig, identity):
+    """An unchanged-code SIGHUP is a no-op: no drain, no re-exec, no state
+    write. `checkout`: identity is the digest of the tree the broker runs
+    from. `store`: identity is the src the unit started it from, compared
+    with what the stable link names now — a reload whose link still names
+    our own src (any unit change but the pin) costs nothing."""
+    root = rig.pin("aaaa-source") if identity == "store" else None
+    p = rig.start(root)
     token = rig.register()
     p.send_signal(signal.SIGHUP)
     time.sleep(1.0)  # a drain with nothing in flight exits well inside this
@@ -344,6 +411,8 @@ def test_sighup_with_unchanged_code_keeps_the_same_process_serving(rig):
     time.sleep(0.5)
     assert p.poll() is None
     p.send_signal(signal.SIGTERM)  # SIGTERM always drains
+    time.sleep(0.3)
+    rig.admin_call("DELETE", f"/admin/runs/{RUN_ID}")  # ... and serves the run out
     assert p.wait(10) == 0
     err = p.stderr.read()
     assert err.count("code unchanged") == 2, err
@@ -372,8 +441,59 @@ def test_sighup_after_a_real_change_drains_and_the_next_process_has_the_new_code
     assert reply["code"] == code_digest(str(rig.code)), "the new process loaded the new code"
     status, reply = rig.post("/v1/scraper/render", {"url": "https://start.example/"}, token)
     assert status == 200, reply  # the run survived the reload
+    rig.admin_call("DELETE", f"/admin/runs/{RUN_ID}")  # SIGTERM serves runs out
     p2.send_signal(signal.SIGTERM)
     assert p2.wait(10) == 0
+
+
+def test_sighup_after_a_pin_bump_hands_over_to_the_new_store_path(rig):
+    """§12.2 under store-pinned code: the running tree is an immutable store
+    path, so its digest never changes and a digest self-check would answer
+    "unchanged" to every reload — the broker would serve the old pin
+    forever. The question is instead whether the stable link still names
+    the src this process was started from."""
+    a = rig.pin("aaaa-source")
+    p1 = rig.start(a)
+    token = rig.register()
+    p1.send_signal(signal.SIGHUP)
+    time.sleep(1.0)
+    assert p1.poll() is None, "the link still names our src: no handover"
+
+    b = rig.pin("bbbb-source")  # the switch: new src, link re-pointed, then reload
+    p1.send_signal(signal.SIGHUP)
+    try:
+        assert p1.wait(10) == 0
+    except subprocess.TimeoutExpired:
+        raise AssertionError("a SIGHUP after the link moved must hand over: "
+                             "the old process is still serving the old pin") from None
+    err1 = p1.stderr.read()
+    assert "code unchanged" in err1 and "code changed" in err1, err1
+    assert "state saved: 1 run(s)" in err1 and "terminal stop" not in err1, err1
+
+    p2 = rig.start(b)  # socket activation, from the unit that names the new src
+    status, reply = rig.admin_call("GET", "/admin/health")
+    assert status == 200
+    assert reply["code_root"] == os.path.realpath(b), reply
+    status, reply = rig.post("/v1/scraper/render", {"url": "https://start.example/"}, token)
+    assert status == 200, reply  # the run survived the handover
+    p2.send_signal(signal.SIGHUP)  # the new process is current: no-op
+    time.sleep(0.5)
+    assert p2.poll() is None
+    rig.admin_call("DELETE", f"/admin/runs/{RUN_ID}")
+    p2.send_signal(signal.SIGTERM)
+    assert p2.wait(10) == 0
+
+
+def test_sighup_with_the_link_gone_hands_over_rather_than_guess(rig):
+    """An unresolvable link is not evidence the code is current: hand over
+    (the successor starts from whatever the unit now names), as an
+    unreadable tree always did."""
+    p = rig.start(rig.pin("aaaa-source"))
+    assert rig.admin_call("GET", "/admin/health")[0] == 200  # serving: handlers are up
+    rig.link.unlink()
+    p.send_signal(signal.SIGHUP)
+    assert p.wait(10) == 0
+    assert "code changed" in p.stderr.read()
 
 
 def test_no_connection_is_kept_alive_after_its_reply(rig):

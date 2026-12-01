@@ -119,12 +119,15 @@ DRAIN_READ_GRACE_S = 2.0
 
 # A REGISTERED RUN is not a request: it sits between calls for most of its
 # life (a 60 s browse session polls with 10 s waits), so joining requests says
-# nothing about whether a run still needs the broker. When no successor
-# process can exist — code⁻¹ deleted `broker/` and the oneshot is stopping us
-# for good — exiting on an empty request queue orphans every live run, which
-# is what b16's T6b measured: the drain took 4.9 s, saved state for 2 runs,
-# and exited with ~55 s of a browse session still to go. So on a terminal
-# stop the broker keeps SERVING until the registry empties.
+# nothing about whether a run still needs the broker. A SIGTERM is a terminal
+# stop — code⁻¹ removed the unit, an operator stop, host shutdown; a code
+# change arrives as SIGHUP instead (§12.2) — and exiting on an empty request
+# queue then orphans every live run, which is what b16's T6b measured: the
+# drain took 4.9 s, saved state for 2 runs, and exited with ~55 s of a browse
+# session still to go. So on SIGTERM the broker keeps SERVING until the
+# registry empties. The cost, accepted: `systemctl restart` and host
+# shutdown wait up to this long while runs are registered, and refuse new
+# registrations (`503 stopping`) meanwhile.
 #
 # Under `TimeoutStopSec = 210` (research-broker.nix), and deliberately well
 # under: the budget has to leave room for the request grace, the thread joins
