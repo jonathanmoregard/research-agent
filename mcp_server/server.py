@@ -1640,8 +1640,8 @@ def _dial_agent(
 
     Connects to the agent's sshd on RESEARCH_SSH_HOST:RESEARCH_SSH_PORT,
     streams the protocol's null-terminated fields over stdin, and waits for
-    run-agent.sh inside the VM to complete. The protocol is chosen per dial
-    by `_egress_mode()` (§12.4): `broker-v1` (version + provider auth + run
+    run-agent.sh inside the VM to complete. The protocol is chosen per ssh
+    ATTEMPT by `_egress_mode()` and the guest probe (§12.4): `broker-v1` (version + provider auth + run
     token + prompt, registered with the broker per attempt) or legacy (the
     eleven fields with the 8 keys, from env only).
 
@@ -1662,23 +1662,26 @@ def _dial_agent(
         prompt=prompt,
     )
 
-    # §12.4: pick the protocol from deploy state BEFORE touching any secret,
-    # so a fail-closed dial has read no key from anywhere. The host side
-    # decides here; a broker candidate is confirmed with the guest per
-    # attempt, inside the slot (`attempt_mode` below).
-    host_mode, host_reason, era = _egress_mode()
-    if host_mode == "closed":
-        _LOG.info("egress dial id=%s mode=%s reason=%s era=%s",
-                  report_id, host_mode, host_reason, era)
-        raise _BrokerUnavailable(host_reason)
-    prompt_urls: list[str] = []
-    if host_mode == "broker":
-        from scraper import urlpolicy  # the broker's own extractor; never the template
-        prompt_urls = urlpolicy.extract_prompt_urls(prompt)
+    # §12.4: the protocol comes from deploy state, read per ATTEMPT (in the
+    # loop below) and before any secret is touched, so a fail-closed attempt
+    # has read no key from anywhere. Per attempt because an rc=255 re-dial
+    # waits for sshd first, and the era can move in that wait (nixos-B flips
+    # `legacy-ok` to `broker-only`): a verdict cached from attempt 1 would
+    # ship the legacy keys under `broker-only`. A broker candidate is then
+    # confirmed with the guest, inside the slot (`attempt_mode` below).
+    prompt_urls_memo: list[list[str]] = []
 
-    def attempt_mode(guest: str | None) -> tuple[str, str, dict[str, str]]:
-        """(mode, reason, legacy keys) for one attempt, given what the guest
-        speaks (None: not asked, the host side already chose legacy)."""
+    def prompt_urls() -> list[str]:
+        if not prompt_urls_memo:
+            from scraper import urlpolicy  # the broker's own extractor; never the template
+            prompt_urls_memo.append(urlpolicy.extract_prompt_urls(prompt))
+        return prompt_urls_memo[0]
+
+    def attempt_mode(host_mode: str, host_reason: str, era: str,
+                     guest: str | None) -> tuple[str, str, dict[str, str]]:
+        """(mode, reason, legacy keys) for one attempt, given this attempt's
+        host-side verdict and what the guest speaks (None: not asked, the
+        host side already chose legacy)."""
         mode, reason = host_mode, host_reason
         if guest is not None and guest != _GUEST_PROTOCOL_BROKER:
             # A new server on an old guest (§12.4): legacy where the era
@@ -1804,6 +1807,13 @@ def _dial_agent(
     # the VM died mid-run (its scratch report is gone) — both mean re-running
     # the agent is correct, not double work. Non-255 rc is returned as-is.
     for attempt in range(_SSH_RETRIES + 1):
+        # This attempt's era and host-side mode; nothing from an earlier
+        # attempt carries over (see above).
+        host_mode, host_reason, era = _egress_mode()
+        if host_mode == "closed":
+            _LOG.info("egress dial id=%s mode=%s reason=%s era=%s",
+                      report_id, host_mode, host_reason, era)
+            raise _BrokerUnavailable(host_reason)
         # Ask the guest first, per attempt: an rc=255 re-dial may land on a
         # guest the watchdog restarted. Only a broker candidate needs to ask;
         # a legacy dial is served by old and new guests alike.
@@ -1817,7 +1827,7 @@ def _dial_agent(
                 return 255, "ssh transport failure asking the guest its protocol\n"
             _wait_for_sshd(ssh["host"], int(ssh["port"]), _SSH_WAIT_SECS)
             continue
-        mode, reason, legacy_keys = attempt_mode(guest)
+        mode, reason, legacy_keys = attempt_mode(host_mode, host_reason, era, guest)
         # Broker mode registers per ssh ATTEMPT (§2.4): each attempt is a new
         # agent process with a fresh token and ledger, and is deregistered in
         # its own finally. Registration comes before the attempt's mode line
@@ -1826,9 +1836,9 @@ def _dial_agent(
         token = ""
         if mode == "broker":
             try:
-                token = (_broker_register_within_grace(report_id, depth, provider, prompt_urls)
+                token = (_broker_register_within_grace(report_id, depth, provider, prompt_urls())
                          if era == "broker-only"
-                         else _broker_register(report_id, depth, provider, prompt_urls))
+                         else _broker_register(report_id, depth, provider, prompt_urls()))
             except _BrokerUnavailable as e:
                 cause = str(e)
                 if cause not in _BROKER_NOT_SERVING:

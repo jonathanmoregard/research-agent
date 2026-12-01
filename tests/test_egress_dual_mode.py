@@ -780,3 +780,75 @@ def test_broker_only_registers_with_a_successor_that_appears_within_the_grace(
     assert [(m, p) for m, p, _ in new.requests] == [
         ("POST", "/admin/runs"), ("DELETE", f"/admin/runs/{REPORT_ID}")]
     assert "mode=broker reason=broker-present era=broker-only" in dial.mode_line()
+
+
+# --- every attempt reads its own era (F1) ------------------------------------------
+#
+# An rc=255 re-dial is a new attempt, possibly much later (it waits for sshd
+# first). The era is deploy state and can move in that wait: nixos-B flips
+# `legacy-ok` to `broker-only`. An attempt made under `broker-only` must never
+# ship the 8 legacy keys, so the host-side mode is decided per attempt, and
+# the dial line names that attempt's era.
+
+def _mode_lines(dial):
+    return [r.getMessage() for r in dial.caplog.records if " mode=" in r.getMessage()]
+
+
+def _flip_to_broker_only_while_waiting(dial, monkeypatch, guest_after):
+    def wait(*a, **k):
+        dial.era.write_text("broker-only\n")
+        dial.guest = guest_after
+    monkeypatch.setattr(server, "_wait_for_sshd", wait)
+
+
+def test_a_broker_attempts_retry_rereads_the_era(dial, monkeypatch):
+    """Attempt 1: legacy-ok, broker. rc=255; meanwhile the era becomes
+    broker-only and the restarted guest answers pre-broker. Attempt 2 is
+    closed — before this fix it took legacy and shipped the keys."""
+    dial.era.write_text("legacy-ok\n")
+    dial.rc = [255, 0]
+    _flip_to_broker_only_while_waiting(dial, monkeypatch, "")
+    b = dial.broker()
+    try:
+        with pytest.raises(server._BrokerUnavailable, match="^guest-pre-broker$"):
+            dial.run()
+    finally:
+        b.shutdown()
+    assert len(dial.calls) == 1, "no second dial"
+    assert not any(v in dial.calls[0][1] for v in KEY_ENV.values())
+    lines = _mode_lines(dial)
+    assert "mode=broker reason=broker-present era=legacy-ok" in lines[0], lines
+    assert "mode=closed reason=guest-pre-broker era=broker-only" in lines[1], lines
+
+
+def test_a_legacy_attempts_retry_rereads_the_era(dial, monkeypatch):
+    """Attempt 1: legacy-ok, no broker, legacy. rc=255; the era becomes
+    broker-only. Attempt 2 is the era's verdict (closed), not legacy again."""
+    dial.era.write_text("legacy-ok\n")
+    dial.rc = [255, 0]
+    _flip_to_broker_only_while_waiting(dial, monkeypatch, "")
+    with pytest.raises(server._BrokerUnavailable, match="^broker-absent$"):
+        dial.run()
+    assert len(dial.calls) == 1, "no second dial"
+    lines = _mode_lines(dial)
+    assert "mode=legacy reason=no-broker era=legacy-ok" in lines[0], lines
+    assert "mode=closed reason=broker-absent era=broker-only" in lines[1], lines
+
+
+def test_a_retry_reads_a_broker_that_came_up_in_the_wait(dial, monkeypatch):
+    """The other direction, also from the per-attempt read: attempt 1 is
+    legacy (no broker), attempt 2 finds a listener and registers."""
+    dial.era.write_text("legacy-ok\n")
+    dial.rc = [255, 0]
+    brokers = []
+    monkeypatch.setattr(server, "_wait_for_sshd",
+                        lambda *a, **k: brokers.append(dial.broker()))
+    try:
+        rc, _ = dial.run()
+    finally:
+        for b in brokers:
+            b.shutdown()
+    assert rc == 0 and len(dial.calls) == 2
+    assert len(dial.fields(0)) == 11 and dial.fields(1)[0] == "broker-v1"
+    lines = _mode_lines(dial)
+    assert "mode=legacy reason=no-broker" in lines[0] and "mode=broker" in lines[1], lines

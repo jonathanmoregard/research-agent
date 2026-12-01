@@ -1828,6 +1828,13 @@ would have come back "verified" without having been tested. Run T1 before trusti
     issued (the guest is running) changes nothing: the fallback is decided before ssh only.
   - A probe that gets ssh rc 255 (or times out) is a transport failure and follows the dial's own
     rc=255 policy: wait for sshd, re-ask on the next attempt.
+  - **Every attempt decides afresh** (fixed 2026-12-01): an rc=255 re-dial re-reads the era file
+    and the socket, re-probes the guest, and its dial line names its own era. The re-dial waits
+    for sshd first, and the era can move in that wait (nixos-B: `legacy-ok` → `broker-only`); a
+    verdict cached from the first attempt shipped the 8 keys under `broker-only`. Regression:
+    `test_a_broker_attempts_retry_rereads_the_era`, `test_a_legacy_attempts_retry_rereads_the_era`.
+    What remains is the window inside one attempt, between the era read and ssh (the guest
+    probe, at most `_GUEST_PROBE_TIMEOUT_S`, plus registration).
   - A legacy dial (nothing listening on the admin socket) does not probe: both generations of
     guest serve the legacy protocol.
   - **Probe and dial are two connections.** An undrained guest restart in between (the watchdog)
