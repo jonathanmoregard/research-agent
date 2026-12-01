@@ -215,6 +215,36 @@ PROMPT_CONTENT="$(cat "${PROMPT_FILE}")"
 # where the agent's Read tool could open it.) Codex likewise passes the
 # names listed in codex-config.toml `env_vars` from its environment.
 #
+# The per-call directories below (scratch, agent snapshot, Codex state) are
+# removed by an EXIT trap installed BEFORE the first is made, so no exit
+# path in between (codex missing: 8, no Codex auth: 9, a failed copy) can
+# leak one into the guest's /tmp. Each path starts empty; cleanup skips an
+# empty one.
+#
+# Cleanup runs after the run's result is decided and must never change it:
+# under `set -e` a failing command in the EXIT trap replaces the exit code
+# (exit 0 becomes 1). A path it cannot remove is logged and left behind.
+SCRATCH_DIR=""
+AGENT_SNAPSHOT=""
+CODEX_STATE_DIR=""
+# shellcheck disable=SC2329  # invoked by the EXIT trap below
+remove_tree() {
+  [[ -n "$1" ]] || return 0
+  rm -rf -- "$1" || echo "run-agent: cleanup: cannot remove $1" >&2
+}
+# shellcheck disable=SC2329  # invoked by the EXIT trap below
+cleanup() {
+  remove_tree "${SCRATCH_DIR}"
+  if [[ -n "${AGENT_SNAPSHOT}" ]]; then
+    # A copy that failed midway out of a store-mode tree keeps 0555 dirs
+    # (the chmod after the copy never ran): make it removable first.
+    chmod -R u+w -- "${AGENT_SNAPSHOT}" 2>/dev/null || true
+    remove_tree "${AGENT_SNAPSHOT}"
+  fi
+  remove_tree "${CODEX_STATE_DIR}"
+}
+trap cleanup EXIT
+
 # Per-call scratch directory, bound at /scratch inside the jail. Guest /tmp
 # (in-VM disk), never a host-visible share.
 SCRATCH_DIR=$(mktemp -d --suffix=.scratch)
@@ -283,7 +313,6 @@ chmod -R u+w "${AGENT_SNAPSHOT}" || {
 # Codex auth and state live in a fresh directory on the guest's /tmp.  The
 # directory is bind-mounted into the already-ephemeral bwrap home, then removed
 # when this call exits.  The auth JSON arrived over ssh stdin, never argv.
-CODEX_STATE_DIR=""
 CODEX_AUTH_FD=""
 CODEX_BIND_ARGS=()
 if [[ "${PROVIDER}" == "codex" ]]; then
@@ -322,25 +351,6 @@ if [[ "${PROVIDER}" == "codex" ]]; then
 else
   unset CODEX_AUTH_JSON
 fi
-# Cleanup runs after the run's result is decided and must never change it:
-# under `set -e` a failing command in the EXIT trap replaces the exit code
-# (exit 0 becomes 1). A path it cannot remove is logged and left behind.
-# shellcheck disable=SC2329  # invoked by the EXIT trap below
-remove_tree() {
-  rm -rf -- "$1" || echo "run-agent: cleanup: cannot remove $1" >&2
-}
-# shellcheck disable=SC2329  # invoked by the EXIT trap below
-cleanup() {
-  remove_tree "${SCRATCH_DIR}"
-  if [[ -n "${AGENT_SNAPSHOT:-}" ]]; then
-    remove_tree "${AGENT_SNAPSHOT}"
-  fi
-  if [[ -n "${CODEX_STATE_DIR}" ]]; then
-    remove_tree "${CODEX_STATE_DIR}"
-  fi
-}
-trap cleanup EXIT
-
 # Build the bwrap invocation. Each run = fresh ephemeral FS.
 #
 # NixOS guest layout (post-microvm migration):

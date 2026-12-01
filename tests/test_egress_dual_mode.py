@@ -852,3 +852,46 @@ def test_a_retry_reads_a_broker_that_came_up_in_the_wait(dial, monkeypatch):
     assert len(dial.fields(0)) == 11 and dial.fields(1)[0] == "broker-v1"
     lines = _mode_lines(dial)
     assert "mode=legacy reason=no-broker" in lines[0] and "mode=broker" in lines[1], lines
+
+
+# --- the guest scripts leave no prompt file behind (F5 class) ----------------------
+#
+# Both inline guest scripts used to write the prompt to $HOME/research-prompt.*,
+# set `trap 'rm -f "$TMP"' EXIT`, then `exec run-agent.sh`. exec replaces the
+# shell, so the trap never ran: every call left the user's prompt on the
+# guest's disk. Run each script for real in bash, /workspace relocated.
+
+def _run_guest_script(tmp_path, script_src, fields):
+    ws = tmp_path / "workspace"
+    (ws / "scripts").mkdir(parents=True)
+    (ws / "scripts" / ".guest-protocol").write_text("broker-v1\n")
+    home = tmp_path / "home"
+    home.mkdir()
+    seen = tmp_path / "seen"
+    agent = ws / "scripts" / "run-agent.sh"
+    # Reads its prompt exactly as every run-agent.sh generation does: one cat.
+    agent.write_text('#!/bin/sh\ncat "$2" >"$SEEN"\n')
+    agent.chmod(0o755)
+    script = script_src.replace("/workspace/", f"{ws}/")
+    assert script != script_src
+    payload = "".join(f + "\0" for f in fields)
+    r = subprocess.run(["bash", "-c", script, "bash", REPORT_ID], input=payload,
+                       capture_output=True, text=True, timeout=30,
+                       env={"PATH": os.environ["PATH"], "HOME": str(home),
+                            "SEEN": str(seen)})
+    return r, home, seen
+
+
+@pytest.mark.parametrize("protocol", ["legacy", "broker-v1"])
+def test_the_guest_script_hands_over_the_prompt_and_leaves_no_file(tmp_path, protocol):
+    prompt = "a prompt with 'quotes', $dollars and\nnewlines"
+    if protocol == "legacy":
+        script = server._GUEST_SCRIPT_LEGACY
+        fields = ["claude", "", *KEY_ENV.values(), prompt]
+    else:
+        script = server._GUEST_SCRIPT_BROKER
+        fields = ["broker-v1", "claude", "", "TOKEN", prompt]
+    r, home, seen = _run_guest_script(tmp_path, script, fields)
+    assert r.returncode == 0, r.stderr
+    assert seen.read_text() == prompt
+    assert sorted(os.listdir(home)) == [], "the prompt was left on the guest's disk"

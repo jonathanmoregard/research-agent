@@ -1518,10 +1518,13 @@ CODEX_PROMPT_TEMPLATE = (
 # Guest-side inline bash run by sshd inside the microvm. Reads eleven
 # null-terminated fields from stdin (claude_token, codex_auth_json, exa,
 # tavily, euipo_client_id, euipo_client_secret, ebay_client_id,
-# ebay_client_secret, tradera_app_id, tradera_app_key, prompt_body), writes the prompt
-# to a tmp file under $HOME, then exec's run-agent.sh with (uuid,
-# prompt_file). The EXIT trap cleans the tmp file even if SSH
-# disconnects mid-call.
+# ebay_client_secret, tradera_app_id, tradera_app_key, prompt_body), then
+# exec's run-agent.sh with (uuid, prompt_file). The prompt file is a process
+# substitution (/dev/fd/N, a pipe the exec'd script inherits): never on disk.
+# It used to be $HOME/research-prompt.* with `trap 'rm' EXIT`, but exec
+# replaces the shell, so that trap never ran and every call left the user's
+# prompt in the guest's home. Every run-agent.sh generation reads the file
+# exactly once (`cat "$PROMPT_FILE"`), which is all a pipe allows.
 #
 # Field order must match the writer side in `_run_agent` exactly —
 # adding a new secret means BOTH the writer's tuple AND this script's
@@ -1545,11 +1548,7 @@ _GUEST_SCRIPT_LEGACY = (
     "export CLAUDE_CODE_OAUTH_TOKEN CODEX_AUTH_JSON EXA_API_KEY TAVILY_API_KEY"
     " EUIPO_CLIENT_ID EUIPO_CLIENT_SECRET"
     " EBAY_CLIENT_ID EBAY_CLIENT_SECRET TRADERA_APP_ID TRADERA_APP_KEY; "
-    'TMP=$(mktemp -p "$HOME" research-prompt.XXXXXX); '
-    'chmod 600 "$TMP"; '
-    "trap 'rm -f \"$TMP\"' EXIT; "
-    'printf %s "$PROMPT_BODY" > "$TMP"; '
-    'exec /workspace/scripts/run-agent.sh "$1" "$TMP"'
+    'exec /workspace/scripts/run-agent.sh "$1" <(printf %s "$PROMPT_BODY")'
 )
 
 # BROKER protocol `broker-v1`: a version field first, then exactly four
@@ -1576,11 +1575,7 @@ _GUEST_SCRIPT_BROKER = (
     "IFS= read -r -d '' PROMPT_BODY; "
     "export RESEARCH_GUEST_PROTOCOL CLAUDE_CODE_OAUTH_TOKEN CODEX_AUTH_JSON"
     " RESEARCH_BROKER_TOKEN; "
-    'TMP=$(mktemp -p "$HOME" research-prompt.XXXXXX); '
-    'chmod 600 "$TMP"; '
-    "trap 'rm -f \"$TMP\"' EXIT; "
-    'printf %s "$PROMPT_BODY" > "$TMP"; '
-    'exec /workspace/scripts/run-agent.sh "$1" "$TMP"'
+    'exec /workspace/scripts/run-agent.sh "$1" <(printf %s "$PROMPT_BODY")'
 )
 
 

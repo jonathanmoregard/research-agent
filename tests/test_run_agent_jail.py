@@ -584,3 +584,94 @@ def test_every_bind_outside_the_writable_set_is_read_only(jail, provider):
                 if f not in ("--ro-bind", "--ro-bind-try")]
     stray = [b for b in writable if b[2] not in WRITABLE_BIND_DESTS]
     assert not stray, f"bound writable outside {sorted(WRITABLE_BIND_DESTS)}: {stray}"
+
+
+# --- early exits leave nothing behind (F5) -----------------------------------------
+#
+# run-agent.sh makes three per-call directories in the guest's /tmp (scratch,
+# agent snapshot, Codex state). The EXIT trap that removes them used to be
+# installed only after all three, so every exit in between leaked them —
+# codex not installed (8), no Codex auth (9), a failed snapshot or config
+# copy. TMPDIR points at a private dir so every leftover is this run's.
+
+def _private_tmpdir(tmp_path):
+    d = tmp_path / "tmpdir"
+    d.mkdir()
+    assert str(d).startswith("/tmp/"), "run-agent.sh refuses dirs outside /tmp"
+    return d
+
+
+def _leftovers(d):
+    left = sorted(os.listdir(d))
+    for n in left:  # let tmp_path's teardown remove a read-only leftover
+        _make_writable(d / n)
+    return left
+
+
+def _path_without_codex(tmp_path):
+    """The fixture's PATH with every `codex` hidden: bin dirs that hold one
+    are mirrored minus that entry."""
+    bin2 = tmp_path / "bin-no-codex"
+    bin2.mkdir()
+    dirs = [str(tmp_path / "bin"), *os.environ["PATH"].split(":")]
+    keep = [str(bin2)]
+    for x in dirs:
+        if os.path.exists(os.path.join(x, "codex")):
+            for n in os.listdir(x):
+                if n != "codex" and not (bin2 / n).exists():
+                    os.symlink(os.path.join(x, n), bin2 / n)
+        else:
+            keep.append(x)
+    return ":".join(keep)
+
+
+def _agent_without(tmp_path, name):
+    src = tmp_path / f"agent-without-{name}"
+    shutil.copytree(REPO_ROOT / "agent", src,
+                    ignore=shutil.ignore_patterns("__pycache__", name))
+    return src
+
+
+@pytest.mark.parametrize("case", [
+    "codex-not-installed", "codex-no-auth", "codex-config-missing",
+    "mcp-json-missing", "snapshot-source-missing", "snapshot-copy-fails-midway",
+    "normal",
+])
+def test_no_exit_path_leaves_a_per_call_dir_behind(jail, tmp_path, case):
+    td = _private_tmpdir(tmp_path)
+    extra = {"TMPDIR": str(td)}
+    provider, drop, want_rc = "claude", (), 0
+    if case == "codex-not-installed":
+        provider, want_rc = "codex", 8
+        extra["PATH"] = _path_without_codex(tmp_path)
+    elif case == "codex-no-auth":
+        provider, drop, want_rc = "codex", ("CODEX_AUTH_JSON",), 9
+    elif case == "codex-config-missing":  # `cp` under set -e: its own rc
+        provider, want_rc = "codex", 1
+        extra["FAKE_AGENT_SRC"] = str(_agent_without(tmp_path, "codex-config.toml"))
+    elif case == "mcp-json-missing":
+        want_rc = 3
+        extra["FAKE_AGENT_SRC"] = str(_agent_without(tmp_path, ".mcp.json"))
+    elif case == "snapshot-source-missing":
+        want_rc = 3
+        extra["FAKE_AGENT_SRC"] = str(tmp_path / "no-such-agent-dir")
+    elif case == "snapshot-copy-fails-midway":
+        # A store-mode tree with one unreadable file: `cp -a` copies the
+        # rest, applies the 0555 dir modes, then fails, so the partial
+        # snapshot cannot be removed without making it writable first.
+        if os.geteuid() == 0:
+            pytest.skip("root reads a 0000 file")
+        src = _store_like_copy(REPO_ROOT / "agent", tmp_path / "store-agent")
+        os.chmod(src / "shims", 0o755)
+        os.chmod(src / "shims" / "exa_shim.py", 0o000)
+        os.chmod(src / "shims", 0o555)
+        want_rc = 3
+        extra["FAKE_AGENT_SRC"] = str(src)
+    try:
+        p, _, _ = jail(provider=provider, drop=drop, extra=extra)
+    finally:
+        if case == "snapshot-copy-fails-midway":
+            _make_writable(src)
+    left = _leftovers(td)
+    assert p.returncode == want_rc, (case, p.returncode, p.stderr)
+    assert left == [], f"{case}: leaked {left}"
