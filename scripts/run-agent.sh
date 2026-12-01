@@ -264,6 +264,15 @@ cp -a "${AGENT_DIR}/." "${AGENT_SNAPSHOT}/" || {
   echo "run-agent: cannot snapshot ${AGENT_DIR}" >&2
   exit 3
 }
+# Owner-writable, so the EXIT trap can remove it. /workspace may be a nix
+# store path (dirs 0555, files 0444/0555) and `cp -a` keeps those modes; an
+# unremovable snapshot failed every run at cleanup (vm-egress-switchover
+# lane, T2r). Exec bits are untouched. The jail still cannot write here: it
+# sees the snapshot only through --ro-bind, which no mode bit overrides.
+chmod -R u+w "${AGENT_SNAPSHOT}" || {
+  echo "run-agent: cannot make the agent snapshot removable" >&2
+  exit 3
+}
 # Fail closed rather than run an agent with no tools: a missing .mcp.json
 # would silently become a run with no shims at all.
 [[ -f "${AGENT_SNAPSHOT}/.mcp.json" ]] || {
@@ -313,14 +322,21 @@ if [[ "${PROVIDER}" == "codex" ]]; then
 else
   unset CODEX_AUTH_JSON
 fi
+# Cleanup runs after the run's result is decided and must never change it:
+# under `set -e` a failing command in the EXIT trap replaces the exit code
+# (exit 0 becomes 1). A path it cannot remove is logged and left behind.
+# shellcheck disable=SC2329  # invoked by the EXIT trap below
+remove_tree() {
+  rm -rf -- "$1" || echo "run-agent: cleanup: cannot remove $1" >&2
+}
 # shellcheck disable=SC2329  # invoked by the EXIT trap below
 cleanup() {
-  rm -rf -- "${SCRATCH_DIR}"
+  remove_tree "${SCRATCH_DIR}"
   if [[ -n "${AGENT_SNAPSHOT:-}" ]]; then
-    rm -rf -- "${AGENT_SNAPSHOT}"
+    remove_tree "${AGENT_SNAPSHOT}"
   fi
   if [[ -n "${CODEX_STATE_DIR}" ]]; then
-    rm -rf -- "${CODEX_STATE_DIR}"
+    remove_tree "${CODEX_STATE_DIR}"
   fi
 }
 trap cleanup EXIT

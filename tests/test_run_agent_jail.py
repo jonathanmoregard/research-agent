@@ -125,8 +125,16 @@ for src, dst in binds:
         except OSError:
             continue
         hits += [(dst, k) for k, v in canaries.items() if v in data]
+# Modes of the tree that lands at /workspace/agent, relative to its root.
+agent_modes = {}
+for src, dst in binds:
+    if dst == "/workspace/agent" and os.path.isdir(src):
+        for d, ds, fs in os.walk(src):
+            for n in ds + fs:
+                p = os.path.join(d, n)
+                agent_modes[os.path.relpath(p, src)] = os.lstat(p).st_mode & 0o7777
 json.dump({"argv": argv, "binds": binds, "hits": hits, "scratch": scratch,
-           "jail_env": jail_env, "files": files},
+           "jail_env": jail_env, "files": files, "agent_modes": agent_modes},
           open(os.environ["BWRAP_LOG"], "w"))
 if scratch:
     open(os.path.join(scratch, os.environ["REPORT_NAME"]), "w").write("# report\nok\n")
@@ -155,10 +163,26 @@ def jail(tmp_path):
     cp = bin_dir / "cp"
     cp.write_text(
         "#!/usr/bin/env bash\n"
-        'args=("${@//\\/workspace\\/agent/' + str(REPO_ROOT / "agent") + '}")\n'
+        'args=("${@//\\/workspace\\/agent/${FAKE_AGENT_SRC:-' + str(REPO_ROOT / "agent") + '}}")\n'
         f'exec {real_cp} "${{args[@]}}"\n'
     )
     cp.chmod(0o755)
+    # `rm` passes through, except that it fails on an argument ending in
+    # $FAKE_RM_FAIL_SUFFIX: a cleanup that cannot remove something.
+    real_rm = shutil.which("rm")
+    rm = bin_dir / "rm"
+    rm.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ -n "${FAKE_RM_FAIL_SUFFIX:-}" ]]; then\n'
+        '  for a in "$@"; do\n'
+        '    if [[ "$a" == *"${FAKE_RM_FAIL_SUFFIX}" ]]; then\n'
+        '      echo "rm: cannot remove \'$a\': Permission denied" >&2; exit 1\n'
+        '    fi\n'
+        '  done\n'
+        'fi\n'
+        f'exec {real_rm} "$@"\n'
+    )
+    rm.chmod(0o755)
     # The guest log. Faked so a test never writes to this host's journal.
     logger = bin_dir / "logger"
     logger.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{tmp_path / "guest.log"}"\n')
@@ -467,3 +491,66 @@ def test_each_run_snapshots_the_agent_tree_separately(jail):
     assert _agent_bind(rec1) != _agent_bind(rec2), (
         "both runs bound the same agent snapshot path"
     )
+
+
+def _store_like_copy(src: Path, dst: Path) -> Path:
+    """A copy of `src` with nix-store modes: dirs 0555, files 0444 / 0555.
+
+    Under the store-pinned switchover /workspace is a store path shared over
+    virtiofs, so every directory the snapshot copies from is read-only.
+    """
+    shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__"))
+    for d, ds, fs in os.walk(dst, topdown=False):
+        for f in fs:
+            p = os.path.join(d, f)
+            os.chmod(p, 0o555 if os.stat(p).st_mode & 0o100 else 0o444)
+        os.chmod(d, 0o555)
+    return dst
+
+
+def _make_writable(root: Path) -> None:
+    """Let tmp_path's own teardown remove a store-mode tree."""
+    for d, _, _ in os.walk(root):
+        os.chmod(d, 0o755)
+
+
+def test_a_store_mode_agent_tree_snapshots_and_cleans_up(jail, tmp_path):
+    """A read-only (nix store) /workspace/agent must not fail the run.
+
+    `cp -a` preserves 0555 directories, so the EXIT trap's `rm -rf` of the
+    snapshot hit "Permission denied" on every file, and under `set -e` that
+    turned a run whose agent exited 0 into exit 1 — every call failed
+    (vm-egress-switchover lane run 4, step T2r) and every run leaked a
+    snapshot into the guest's /tmp.
+    """
+    src = _store_like_copy(REPO_ROOT / "agent", tmp_path / "store-agent")
+    try:
+        p, rec, final = jail(extra={"FAKE_AGENT_SRC": str(src)})
+    finally:
+        _make_writable(src)
+    assert p.returncode == 0, p.stderr
+    assert final.read_text() == "# report\nok\n"
+    snap = _agent_bind(rec)
+    assert not os.path.exists(snap), f"agent snapshot {snap} outlived the run"
+    modes = rec["agent_modes"]
+    # Exec bits survive the copy: wrap-untrusted.py is run as a program.
+    assert modes["wrap-untrusted.py"] & 0o100, oct(modes["wrap-untrusted.py"])
+    assert not modes[".mcp.json"] & 0o111, oct(modes[".mcp.json"])
+
+
+def test_a_cleanup_failure_is_logged_and_never_changes_the_exit_code(jail):
+    """Cleanup runs after the result is decided; it must not rewrite it.
+
+    A snapshot the trap cannot remove is a leak worth a log line, not a
+    failed research call. The agent's own exit code, success or not, is
+    what the run returns.
+    """
+    for rc in (0, 3):
+        p, rec, _ = jail(rc=rc, extra={"FAKE_RM_FAIL_SUFFIX": ".agentsnap"})
+        assert p.returncode == rc, (rc, p.stderr)
+        snap = _agent_bind(rec)
+        assert f"run-agent: cleanup: cannot remove {snap}" in p.stderr, p.stderr
+        # The rest of the cleanup still ran.
+        assert not os.path.exists(rec["scratch"]), "scratch dir leaked"
+        _make_writable(Path(snap))
+        shutil.rmtree(snap)
