@@ -56,12 +56,17 @@ PROVIDER_CANARIES = {
 FAKE_BWRAP = r'''#!/usr/bin/env python3
 import json, os, sys
 argv = sys.argv[1:]
-binds, scratch = [], None
+binds, bind_flags, scratch = [], [], None
+# Every bind-family flag, with its writability: a writable --bind where a
+# --ro-bind belongs is invisible in `binds` alone.
+BIND_FLAGS = ("--bind", "--ro-bind", "--dev-bind",
+              "--bind-try", "--ro-bind-try", "--dev-bind-try")
 i = 0
 while i < len(argv):
     a = argv[i]
-    if a in ("--bind", "--ro-bind"):
+    if a in BIND_FLAGS:
         binds.append((argv[i + 1], argv[i + 2]))
+        bind_flags.append((a, argv[i + 1], argv[i + 2]))
         if argv[i + 2] == "/scratch":
             scratch = argv[i + 1]
         i += 3
@@ -134,7 +139,8 @@ for src, dst in binds:
                 p = os.path.join(d, n)
                 agent_modes[os.path.relpath(p, src)] = os.lstat(p).st_mode & 0o7777
 json.dump({"argv": argv, "binds": binds, "hits": hits, "scratch": scratch,
-           "jail_env": jail_env, "files": files, "agent_modes": agent_modes},
+           "jail_env": jail_env, "files": files, "agent_modes": agent_modes,
+           "bind_flags": bind_flags},
           open(os.environ["BWRAP_LOG"], "w"))
 if scratch:
     open(os.path.join(scratch, os.environ["REPORT_NAME"]), "w").write("# report\nok\n")
@@ -475,6 +481,10 @@ def test_the_jail_binds_a_per_run_snapshot_of_agent_not_the_live_tree(jail):
         f"{rec['scratch']}: the agent could edit its own shims"
     )
 
+    # Read-only inside the jail: that, not its file modes, is what stops the
+    # agent rewriting its own shim code for the next shim to load.
+    assert ["--ro-bind", src, "/workspace/agent"] in rec["bind_flags"], rec["bind_flags"]
+
     # Removed when the call exits — a snapshot per run, not a growing pile.
     assert not os.path.exists(src), f"agent snapshot {src} outlived the run"
 
@@ -554,3 +564,23 @@ def test_a_cleanup_failure_is_logged_and_never_changes_the_exit_code(jail):
         assert not os.path.exists(rec["scratch"]), "scratch dir leaked"
         _make_writable(Path(snap))
         shutil.rmtree(snap)
+
+
+# The only jail paths the design makes writable: the report scratch dir, the
+# shims' index cache, and Codex's own state dir (its auth file arrives by
+# --bind-data, not a bind). Everything else bound in is read-only.
+WRITABLE_BIND_DESTS = {"/scratch", "/tool-cache", "/home/agent/.codex"}
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_every_bind_outside_the_writable_set_is_read_only(jail, provider):
+    """`--bind` and `--ro-bind` differ by one token; a slip on the agent
+    snapshot (or /etc, /nix/store, ...) would let the agent rewrite code a
+    later shim loads, and nothing else in the suite would notice."""
+    p, rec, _ = jail(provider=provider)
+    assert p.returncode == 0, p.stderr
+    assert rec["bind_flags"], "no binds recorded"
+    writable = [(f, s, d) for f, s, d in rec["bind_flags"]
+                if f not in ("--ro-bind", "--ro-bind-try")]
+    stray = [b for b in writable if b[2] not in WRITABLE_BIND_DESTS]
+    assert not stray, f"bound writable outside {sorted(WRITABLE_BIND_DESTS)}: {stray}"
