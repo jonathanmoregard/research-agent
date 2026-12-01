@@ -1840,8 +1840,22 @@ would have come back "verified" without having been tested. Run T1 before trusti
     for sshd first, and the era can move in that wait (nixos-B: `legacy-ok` → `broker-only`); a
     verdict cached from the first attempt shipped the 8 keys under `broker-only`. Regression:
     `test_a_broker_attempts_retry_rereads_the_era`, `test_a_legacy_attempts_retry_rereads_the_era`.
-    What remains is the window inside one attempt, between the era read and ssh (the guest
-    probe, at most `_GUEST_PROBE_TIMEOUT_S`, plus registration).
+  - **One gate where the keys leave** (fixed 2026-12-02; the second instance of the same root
+    cause). Reading the era at the top of an attempt still left the guest probe (up to 60 s) and
+    registration (up to 255 s) between that read and ssh, and a not-serving fallback checked the
+    stale value and shipped the keys under `broker-only`. Legacy keys now enter a dial's stdin only
+    through `_legacy_shipment()`, called immediately before the ssh process is spawned. It
+    re-reads the era file (the only input that denies legacy; the socket only ever chooses broker
+    over legacy) and returns closed on `broker-only` (`mode=closed reason=era-changed`) or on an
+    unreadable or unrecognised file (`era-unreadable` / `era-unrecognised`), with nothing
+    dialled. Every legacy path goes through it: the plain pick (`no-broker`), `guest-pre-broker`
+    and the not-serving fallback (`broker-stopping`). The dial line prints the era the gate read.
+    No other code calls `_legacy_keys()`, which an AST test enforces
+    (`test_only_the_shipment_gate_reads_the_legacy_keys`). **The remaining window is spawn time
+    only:** between the gate's read and `subprocess.run` there is only building the argv and
+    stdin strings and touching the activity heartbeat. Provider auth (which can reach the keyring)
+    is read before the gate. An era flip in that window, or after ssh starts, is not seen by the
+    attempt. Closing that is nixos-B removing the keys from the environment.
   - A legacy dial (nothing listening on the admin socket) does not probe: both generations of
     guest serve the legacy protocol.
   - **Probe and dial are two connections.** An undrained guest restart in between (the watchdog)

@@ -645,22 +645,34 @@ def _read_small(path: Path) -> str | None:
         return f.read(256).decode("utf-8", "replace")
 
 
+def _read_era() -> tuple[str | None, str, str | None]:
+    """(era, label, closed reason) from the era file, read NOW.
+
+    `era` is None when the file is absent; `label` is what the dial line
+    prints; a closed reason (`era-unreadable` / `era-unrecognised`) means no
+    protocol is admissible."""
+    try:
+        raw = _read_small(_EGRESS_ERA_PATH)
+    except OSError:
+        return None, "unrecognised", "era-unreadable"
+    era = None if raw is None else raw.strip()
+    if era is not None and era not in _EGRESS_ERAS:
+        return None, "unrecognised", "era-unrecognised"
+    return era, era or "absent", None
+
+
 def _egress_mode() -> tuple[str, str, str]:
-    """(mode, reason, era) on the HOST side of one dial; mode is broker |
+    """(mode, reason, era) on the HOST side of one attempt; mode is broker |
     legacy | closed. `broker` here is a candidate: the guest still has to
-    speak broker-v1 (`_guest_protocol`, asked inside the slot).
+    speak broker-v1 (`_guest_protocol`, asked inside the slot). `legacy` is
+    a candidate too: only `_legacy_shipment` may hand out the keys.
 
     Reads only deploy state (era file, socket) — no secret, so a closed
     outcome has touched no key.
     """
-    try:
-        raw = _read_small(_EGRESS_ERA_PATH)
-    except OSError:
-        return "closed", "era-unreadable", "unrecognised"
-    era = None if raw is None else raw.strip()
-    if era is not None and era not in _EGRESS_ERAS:
-        return "closed", "era-unrecognised", "unrecognised"
-    label = era or "absent"
+    era, label, closed = _read_era()
+    if closed:
+        return "closed", closed, label
     admin = _broker_admin_path()
     # Reachable, not merely present: a stopped socket unit leaves its file
     # behind (see `_broker_reachable`), and in the transition era that lie
@@ -711,6 +723,34 @@ def _guest_protocol(ssh_base: list[str]) -> str | None:
         return None
     return _GUEST_PROTOCOL_BROKER if r.stdout.strip() == _GUEST_PROTOCOL_BROKER \
         else "pre-broker"
+
+
+def _legacy_shipment() -> tuple[str, str | None, str, dict[str, str]]:
+    """THE ONLY door for the legacy keys into a dial (§12.4).
+
+    Returns (mode, closed reason, era label, keys): `legacy` with the keys,
+    or `closed` with a reason and no key read. Called immediately before the
+    ssh process is spawned, and re-reads the era file itself, because the
+    permission to ship keys must come from the era as it is when they
+    leave — not from a read made before a guest probe (up to 60 s) and a
+    registration (up to 255 s). Twice that permission was decided early:
+    once per dial (an rc=255 re-dial reused it), then once per attempt.
+    The era file is the only legacy-denying input `_egress_mode` has; the
+    socket only ever chooses broker OVER legacy, which needs no re-check.
+
+    Era now `broker-only` → `era-changed`; unreadable or unrecognised →
+    their `_read_era` reasons; no key in env → `legacy-no-keys`. Nothing
+    else in this module may call `_legacy_keys()` (a test enforces it).
+    """
+    era, label, closed = _read_era()
+    if closed:
+        return "closed", closed, label, {}
+    if era == "broker-only":
+        return "closed", "era-changed", label, {}
+    keys = _legacy_keys()
+    if not any(keys.values()):
+        return "closed", "legacy-no-keys", label, {}
+    return "legacy", None, label, keys
 
 
 def _legacy_keys() -> dict[str, str]:
@@ -1673,22 +1713,18 @@ def _dial_agent(
         return prompt_urls_memo[0]
 
     def attempt_mode(host_mode: str, host_reason: str, era: str,
-                     guest: str | None) -> tuple[str, str, dict[str, str]]:
-        """(mode, reason, legacy keys) for one attempt, given this attempt's
-        host-side verdict and what the guest speaks (None: not asked, the
-        host side already chose legacy)."""
+                     guest: str | None) -> tuple[str, str]:
+        """(mode, reason) for one attempt, given this attempt's host-side
+        verdict and what the guest speaks (None: not asked, the host side
+        already chose legacy). `legacy` is a candidate: the keys come only
+        from `_legacy_shipment`, at spawn time."""
         mode, reason = host_mode, host_reason
         if guest is not None and guest != _GUEST_PROTOCOL_BROKER:
             # A new server on an old guest (§12.4): legacy where the era
             # permits it, otherwise closed — never broker fields.
             mode = "closed" if era == "broker-only" else "legacy"
             reason = "guest-pre-broker"
-        keys: dict[str, str] = {}
-        if mode == "legacy":
-            keys = _legacy_keys()
-            if not any(keys.values()):
-                mode, reason = "closed", "legacy-no-keys"
-        return mode, reason, keys
+        return mode, reason
 
     creds: dict[str, str] = {}
 
@@ -1822,7 +1858,7 @@ def _dial_agent(
                 return 255, "ssh transport failure asking the guest its protocol\n"
             _wait_for_sshd(ssh["host"], int(ssh["port"]), _SSH_WAIT_SECS)
             continue
-        mode, reason, legacy_keys = attempt_mode(host_mode, host_reason, era, guest)
+        mode, reason = attempt_mode(host_mode, host_reason, era, guest)
         # Broker mode registers per ssh ATTEMPT (§2.4): each attempt is a new
         # agent process with a fresh token and ledger, and is deregistered in
         # its own finally. Registration comes before the attempt's mode line
@@ -1853,17 +1889,22 @@ def _dial_agent(
                     # The request may have landed with its reply lost; drop
                     # the orphan so it cannot hold a serve-out open.
                     _broker_deregister(report_id)
-                if era == "broker-only":
-                    mode, reason = "closed", "broker-stopping"
-                else:
-                    mode, reason = "legacy", "broker-stopping"
-                    legacy_keys = _legacy_keys()
-                    if not any(legacy_keys.values()):
-                        mode, reason = "closed", "legacy-no-keys"
+                mode = "closed" if era == "broker-only" else "legacy"
+                reason = "broker-stopping"
+        legacy_keys: dict[str, str] = {}
+        if mode != "closed":
+            provider_creds()  # may hit the keyring: before the gate, not after
+        if mode == "legacy":
+            # The gate, last thing before spawn: every legacy path (plain
+            # pick, guest-pre-broker, a not-serving broker) arrives here, and
+            # the era it reads now is the one the dial line names.
+            mode, closed_reason, era, legacy_keys = _legacy_shipment()
+            reason = closed_reason or reason
         _LOG.info("egress dial id=%s mode=%s reason=%s era=%s", report_id, mode, reason, era)
         if mode == "closed":
             raise _BrokerUnavailable(reason)
         ssh_cmd = [*ssh_base, remote_cmd_for(mode)]
+        payload = stdin_payload_for(mode, token, legacy_keys)
         t0 = time.monotonic()
         try:
             # Heartbeat ONLY around the live ssh call: while the agent is
@@ -1873,7 +1914,7 @@ def _dial_agent(
             with _activity_heartbeat():
                 result = subprocess.run(
                     ssh_cmd,
-                    input=stdin_payload_for(mode, token, legacy_keys),
+                    input=payload,
                     capture_output=True,
                     text=True,
                     timeout=AGENT_TIMEOUT,

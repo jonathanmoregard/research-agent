@@ -895,3 +895,111 @@ def test_the_guest_script_hands_over_the_prompt_and_leaves_no_file(tmp_path, pro
     assert r.returncode == 0, r.stderr
     assert seen.read_text() == prompt
     assert sorted(os.listdir(home)) == [], "the prompt was left on the guest's disk"
+
+
+# --- one gate where legacy keys leave (F1 root cause) -------------------------------
+#
+# Twice the permission to ship the 8 keys was decided from an era read made
+# long before they left: once per dial (F1), then once per attempt, ahead of a
+# guest probe (up to 60 s) and a registration (up to 255 s). Legacy keys now
+# enter a dial only through `_legacy_shipment`, which re-reads the era right
+# before ssh is spawned; the dial line names the era IT read.
+
+def _closed_by_the_gate(dial, reason="era-changed", era="broker-only"):
+    assert dial.calls == [], "nothing may be dialled"
+    assert f"mode=closed reason={reason} era={era}" in dial.mode_line()
+
+
+@pytest.mark.parametrize("cause", ["io", "stopping", "unreachable"])
+def test_the_era_flipping_during_registration_ships_no_key(dial, monkeypatch, cause):
+    """The verifier's repro: legacy-ok when the attempt began, broker-only by
+    the time registration fails not-serving."""
+    dial.era.write_text("legacy-ok\n")
+
+    def register(*a, **k):
+        dial.era.write_text("broker-only\n")
+        raise server._BrokerUnavailable(cause)
+
+    monkeypatch.setattr(server, "_broker_register", register)
+    monkeypatch.setattr(server, "_broker_register_within_grace", register)
+    b = dial.broker()
+    try:
+        with pytest.raises(server._BrokerUnavailable, match="^era-changed$"):
+            dial.run()
+    finally:
+        b.shutdown()
+    _closed_by_the_gate(dial)
+
+
+def test_the_era_flipping_during_the_guest_probe_ships_no_key(dial, monkeypatch):
+    """legacy-ok at the top of the attempt; the probe answers pre-broker after
+    the era became broker-only."""
+    dial.era.write_text("legacy-ok\n")
+
+    def probe(ssh_base):
+        dial.era.write_text("broker-only\n")
+        return "pre-broker"
+
+    monkeypatch.setattr(server, "_guest_protocol", probe)
+    b = dial.broker()
+    try:
+        with pytest.raises(server._BrokerUnavailable, match="^era-changed$"):
+            dial.run()
+    finally:
+        b.shutdown()
+    _closed_by_the_gate(dial)
+
+
+def test_the_era_flipping_after_a_plain_legacy_pick_ships_no_key(dial, monkeypatch):
+    """No broker: `_egress_mode` picks legacy, and the era moves after it
+    was read (inside the socket check, the last thing it does)."""
+    dial.era.write_text("legacy-ok\n")
+
+    def reachable(path):
+        dial.era.write_text("broker-only\n")
+        return False
+
+    monkeypatch.setattr(server, "_broker_reachable", reachable)
+    with pytest.raises(server._BrokerUnavailable, match="^era-changed$"):
+        dial.run()
+    _closed_by_the_gate(dial)
+
+
+def test_an_unrecognised_era_at_the_gate_ships_no_key(dial, monkeypatch):
+    dial.era.write_text("legacy-ok\n")
+
+    def probe(ssh_base):
+        dial.era.write_text("legacy-ok broker-only\n")
+        return "pre-broker"
+
+    monkeypatch.setattr(server, "_guest_protocol", probe)
+    b = dial.broker()
+    try:
+        with pytest.raises(server._BrokerUnavailable, match="^era-unrecognised$"):
+            dial.run()
+    finally:
+        b.shutdown()
+    _closed_by_the_gate(dial, reason="era-unrecognised", era="unrecognised")
+
+
+def test_a_legacy_dial_names_the_era_the_gate_read(dial):
+    """absent → legacy: the line still carries the era, now from the gate."""
+    rc, _ = dial.run()
+    assert rc == 0 and len(dial.fields()) == 11
+    assert "mode=legacy reason=no-broker era=absent" in dial.mode_line()
+
+
+def test_only_the_shipment_gate_reads_the_legacy_keys():
+    """Structural: a new `_legacy_keys()` call anywhere else would reopen the
+    stale-era window this gate closes."""
+    import ast
+    tree = ast.parse(Path(server.__file__).read_text())
+    callers = []
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Call) and getattr(node.func, "id", None) == "_legacy_keys":
+                    callers.append(fn.name)
+    # ast.walk visits nested functions under their parents too; the gate is
+    # top-level, so a call anywhere else names some other function.
+    assert callers and set(callers) == {"_legacy_shipment"}, callers
