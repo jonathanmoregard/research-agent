@@ -1,9 +1,9 @@
 """The broker's code digest (docs/egress-broker.md §12.2 step 4).
 
 The broker reports the digest of the code it LOADED at GET /admin/health as
-`code`. On SIGHUP it recomputes this over the tree it runs from and drains
-only when the two differ; the root-run code-watch oneshot reloads
-unconditionally and never hashes anything itself.
+`code`. Run from a checkout, on SIGHUP it recomputes this over the tree it
+runs from and drains only when the two differ. Store-pinned, every SIGHUP
+hands over and the digest is only reported (docs §12.2).
 
 This module only picks the broker's file set: the sorted `broker/*.py`, then
 the scraper/ files the broker imports (SCRAPER_DEPS). The hashing is

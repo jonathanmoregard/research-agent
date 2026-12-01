@@ -1357,7 +1357,7 @@ systemd already has a verb for each case:
 | Switch does | Because | Broker sees | Broker does |
 |---|---|---|---|
 | starts the sockets | the bump that first ships `broker/` adds the units (`lib.mkIf (builtins.pathExists "${src}/broker/server.py")`, evaluated at build time); new socket units `wantedBy = [ "sockets.target" ]` are started by the switch | its first connection | start (socket activation) |
-| reloads the service | a later bump changes the unit (its `RESEARCH_BROKER_CODE_ROOT` names the new src) and the unit has `reloadIfChanged = true` | SIGHUP | **handover** if the code moved, otherwise no-op |
+| reloads the service | any change to the unit — a later bump (its `RESEARCH_BROKER_CODE_ROOT` names the new src), or one that leaves the pin alone (python/nixpkgs, Environment, hardening, LoadCredential) — and the unit has `reloadIfChanged = true` | SIGHUP | **handover**, always (the unit changed; the successor starts from the new unit) |
 | stops the service and sockets | a pin revert (code⁻¹) to code without `broker/` removes the units; a switch stops removed units | SIGTERM | **terminal stop**: serve registered runs out, then drain |
 
 **Reload contract** (nixos implements, `broker/server.py` reads; fixed on this branch, `b5c77ef`):
@@ -1370,19 +1370,26 @@ systemd already has a verb for each case:
    `BindReadOnlyPaths = [ "${src}/broker:/run/rb/broker" "${src}/scraper:/run/rb/scraper" ]`, the
    rest of the unit as before (`TimeoutStopSec = 210`, `StateDirectory`, `Restart = on-failure`).
    `ROOT` is what makes a bump change the unit, so the switch reloads it; no `restartTriggers`.
-3. On SIGHUP the broker compares `realpath($RESEARCH_BROKER_CODE_LINK)` with
-   `realpath($RESEARCH_BROKER_CODE_ROOT)`. Equal: a no-op, as before — the same process keeps
-   serving, no drain, no state write. Different, **or the link does not resolve**: the handover
-   drain below, exit 0, and socket activation starts the new `ExecStart` on the next connection,
-   which loads `runs.json`. Without the link variable (a broker run from a checkout) the old digest
-   comparison applies unchanged. `/admin/health` reports `code_root`.
+3. On SIGHUP the broker **always hands over** (fixed 2026-12-01, close-out review F2): the
+   handover drain below, exit 0, and socket activation starts the new unit — its `ExecStart`,
+   `Environment` and credentials — on the next connection, which loads `runs.json`. It still
+   compares `realpath($RESEARCH_BROKER_CODE_LINK)` with `realpath($RESEARCH_BROKER_CODE_ROOT)`,
+   but only to label the log: `signal 1: reload, handing over (code changed)` when they differ or
+   the link does not resolve, `(code same)` when they are equal. That comparison used to decide:
+   equal was a no-op, and since `reloadIfChanged` sends SIGHUP only when the *unit* changed, every
+   unit change that left the pin alone (a python/nixpkgs bump, an Environment, hardening or
+   LoadCredential change, a credential reload trigger) was logged as a reload and ignored — the
+   old process kept its old configuration for ever. Without the link variable (a broker run from
+   a checkout, with no unit to change) the old digest comparison still decides, and an unchanged
+   digest is a no-op. `/admin/health` reports `code_root`.
 
 Two choices in that contract were made against the obvious alternative:
 
 - **The loaded identity comes from the unit, not from the broker's own path.** The obvious design
   compares the link's target with the process's own code root. Production runs the broker from the
-  `/run/rb` binds, which name no src, so that comparison would differ on every reload — the no-op
-  would never fire.
+  `/run/rb` binds, which name no src, so that comparison would differ on every reload. (Since
+  every store-pinned SIGHUP now hands over, this only keeps the `code changed|code same` label
+  honest.)
 - **It is passed in, not read from the link at start.** Reading the link at start would race the
   switch: a connection arriving after the activation script re-points `/etc` but before
   `daemon-reload` socket-activates the *old* `ExecStart`, which would then record the *new* src as
@@ -1494,10 +1501,10 @@ when the pull later creates the file. Add to nixos-A:
 `ExecReload=kill -HUP $MAINPID`, `TimeoutStopSec=210`, `StateDirectory=research-broker`,
 `StateDirectoryMode=0700`, and `Restart=on-failure` stays):
 
-1. The broker drains on **`SIGTERM`, or on `SIGHUP` whose code identity moved** — store-pinned: the
-   link no longer resolves to the src the unit started it from (see the contract above); from a
-   checkout: the recomputed digest differs (or the tree cannot be read). A `SIGHUP` whose identity
-   has not moved is a **no-op**: the same process keeps serving, with no drain and no state write.
+1. The broker drains on **`SIGTERM`, or on any `SIGHUP` under store-pinned code** (the unit
+   changed; see the contract above); from a checkout, on a `SIGHUP` whose recomputed digest
+   differs (or the tree cannot be read) — there an unchanged digest is a **no-op**: the same
+   process keeps serving, with no drain and no state write.
    A `SIGTERM` additionally serves its registered runs out before step 3 (see "SIGTERM is always a
    stop" above). The boot digest is taken before the broker's own modules are imported, so a pull
    racing startup can only cause one extra reload, never stale code passing as current.
@@ -2443,7 +2450,7 @@ Forward fixes stay the default; rollback is for a gate that fails without a quic
 |---|---|---|
 | **GC of an old src under a deferred roll** (advisor risk 4) | Each microVM mounts its src with the string context discarded (nixos main `research-agent-microvm.nix:81`, `scraper-microvm.nix:96`), so the runner holds no reference to it; only the generation that set `restartTriggers = [ researchAgentSrc ]` does. After a bump the running guest still mounts the *old* src until its roll, and the roll waits for an idle window with no bound (§12.3). Once the old generation is deleted (`nix.gc`, `--delete-older-than`), the old src is collectible while a guest is serving from it. Whether virtiofsd's open directory fds count as Nix runtime roots is **unverified**; relying on it is a guess. The same holds, more mildly, for a long-lived old MCP process: modules it has not imported yet live in an old venv path no root may hold. | **nixos side: a GC root for the booted src** — e.g. the roll unit (or `microvm-set-booted`'s caller) links `/nix/var/nix/gcroots/research-vm-<name>-booted-src` to the src of the generation it booted, replaced at each roll. Then a deferred roll can never lose its code. Until that exists, §12.6 item 5: no GC between a bump and both rolls. The lane's GC step (§12.5) is the test. Old MCP processes: accepted; a session reconnect fixes it, and the GC window is days. |
 | **A restart or shutdown now waits for registered runs** | SIGTERM is always a stop (§12.2): the broker serves its runs out for up to `DRAIN_RUNS_BUDGET_S` (150 s) and answers `503 stopping` to new registrations meanwhile. | Accepted: simplest correct. A planned code change is a reload and never pays it. An operator restarting the broker mid-run would otherwise drop runs. A call started during the wait takes legacy in the transition era (`mode=legacy reason=broker-stopping`, §12.4), so code⁻¹'s serve-out costs no call; in `broker-only` it waits the restart grace for a successor, then fails closed with `research-broker unavailable`, which there is a deliberate operator action, not a switchover step. |
-| **A unit change that does not move the pin reloads to a no-op** | With `reloadIfChanged`, any change to `research-broker.service` is a reload, and the broker hands over only when its code identity moved. An env or sandbox change alone keeps the old process (and its old settings) until the next restart or bump. | Accepted for this switchover — no such change is planned. If one is: land it together with a pin bump (the handover's successor is started from the new unit, settings included), or `systemctl restart` deliberately (terminal stop, row above). |
+| ~~**A unit change that does not move the pin reloads to a no-op**~~ **FIXED 2026-12-01** (close-out review F2) | With `reloadIfChanged`, any change to `research-broker.service` is a reload, and the broker used to hand over only when its code identity moved, so a python/nixpkgs bump, an Environment, hardening or LoadCredential change, or a credential reload trigger kept the old process (and its old settings) for ever. | **A unit change that does not move the pin now applies via handover:** a store-pinned SIGHUP always drains, saves state and exits 0, and the successor is socket-activated from the new unit, settings and credentials included. The log says which case it was (`reload, handing over (code changed)` / `(code same)`). Cost: one handover (a drain, normally seconds) per unit change; runs survive it as they survive a pin bump. Regression: `test_store_pinned_sighup_hands_over_even_when_the_pin_did_not_move`. |
 | **The reload ordering is unverified** | §12.2 assumes `switch-to-configuration-ng` re-points `/etc` (activation) before it reloads units, and reloads rather than restarts a changed `reloadIfChanged` unit that has sockets. | Lane T2b asserts both (§12.5). If either fails, the broker would come up on the new code through a terminal stop or not at all; the fix then belongs in the nixos module, not here. |
 | **A lying guest can choose legacy in the transition era** | The guest probe trusts the guest's answer (§12.4). | Accepted: the transition era permits legacy anyway, and `broker-only` never admits it. A compromised guest gains nothing pre-nixos-A did not already give it. |
 

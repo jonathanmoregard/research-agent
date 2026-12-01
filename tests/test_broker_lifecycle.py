@@ -390,15 +390,11 @@ def test_a_reload_handover_does_not_wait_for_runs_the_successor_will_inherit(rig
     assert "state saved: 1 run(s)" in err, err
 
 
-@pytest.mark.parametrize("identity", ["checkout", "store"])
-def test_sighup_with_unchanged_code_keeps_the_same_process_serving(rig, identity):
-    """An unchanged-code SIGHUP is a no-op: no drain, no re-exec, no state
-    write. `checkout`: identity is the digest of the tree the broker runs
-    from. `store`: identity is the src the unit started it from, compared
-    with what the stable link names now — a reload whose link still names
-    our own src (any unit change but the pin) costs nothing."""
-    root = rig.pin("aaaa-source") if identity == "store" else None
-    p = rig.start(root)
+def test_checkout_sighup_with_unchanged_code_keeps_the_same_process_serving(rig):
+    """A broker run from a checkout (no stable link): an unchanged-digest
+    SIGHUP is a no-op — no drain, no re-exec, no state write. Store-pinned
+    units always hand over instead (next test)."""
+    p = rig.start()
     token = rig.register()
     p.send_signal(signal.SIGHUP)
     time.sleep(1.0)  # a drain with nothing in flight exits well inside this
@@ -418,6 +414,41 @@ def test_sighup_with_unchanged_code_keeps_the_same_process_serving(rig, identity
     assert err.count("code unchanged") == 2, err
     assert err.count("draining") == 1, err
     assert "state saved: 1 run(s)" in err
+
+
+def test_store_pinned_sighup_hands_over_even_when_the_pin_did_not_move(rig):
+    """Under `reloadIfChanged` systemd sends SIGHUP only when the UNIT
+    changed, and the successor is socket-activated from the NEW unit (its
+    ExecStart, Environment, credentials). A unit change that leaves the src
+    pin alone — a python/nixpkgs bump, an Environment, hardening or
+    LoadCredential change, a credential reload trigger — used to be logged
+    and ignored, so the old process kept its old configuration for ever
+    (close-out review F2). Store-pinned, every SIGHUP is a handover."""
+    (rig.creds / "exa-api-key").write_text("")  # not configured at start
+    a = rig.pin("aaaa-source")
+    p1 = rig.start(a)
+    token = rig.register()
+    (rig.creds / "exa-api-key").write_text("ROTATED-exa-KEY\n")  # the unit's new credential
+    p1.send_signal(signal.SIGHUP)  # ExecReload, link still names our src
+    try:
+        assert p1.wait(10) == 0
+    except subprocess.TimeoutExpired:
+        raise AssertionError("a store-pinned SIGHUP must hand over: the old "
+                             "process keeps its old unit's config") from None
+    err1 = p1.stderr.read()
+    assert "credentials=[]" in err1, err1
+    assert f"signal {int(signal.SIGHUP)}: reload, handing over (code same)" in err1, err1
+    assert "state saved: 1 run(s)" in err1 and "terminal stop" not in err1, err1
+
+    p2 = rig.start(a)  # socket activation from the new unit
+    status, reply = rig.post("/v1/scraper/render", {"url": "https://start.example/"}, token)
+    assert status == 200, reply  # the run survived the handover
+    rig.admin_call("DELETE", f"/admin/runs/{RUN_ID}")
+    p2.send_signal(signal.SIGTERM)
+    assert p2.wait(10) == 0
+    err2 = p2.stderr.read()
+    assert "credentials=['exa-api-key']" in err2, err2
+    assert "ROTATED-exa-KEY" not in err1 + err2
 
 
 def test_sighup_after_a_real_change_drains_and_the_next_process_has_the_new_code(rig):
@@ -455,9 +486,6 @@ def test_sighup_after_a_pin_bump_hands_over_to_the_new_store_path(rig):
     a = rig.pin("aaaa-source")
     p1 = rig.start(a)
     token = rig.register()
-    p1.send_signal(signal.SIGHUP)
-    time.sleep(1.0)
-    assert p1.poll() is None, "the link still names our src: no handover"
 
     b = rig.pin("bbbb-source")  # the switch: new src, link re-pointed, then reload
     p1.send_signal(signal.SIGHUP)
@@ -467,7 +495,7 @@ def test_sighup_after_a_pin_bump_hands_over_to_the_new_store_path(rig):
         raise AssertionError("a SIGHUP after the link moved must hand over: "
                              "the old process is still serving the old pin") from None
     err1 = p1.stderr.read()
-    assert "code unchanged" in err1 and "code changed" in err1, err1
+    assert f"signal {int(signal.SIGHUP)}: reload, handing over (code changed)" in err1, err1
     assert "state saved: 1 run(s)" in err1 and "terminal stop" not in err1, err1
 
     p2 = rig.start(b)  # socket activation, from the unit that names the new src
@@ -476,9 +504,6 @@ def test_sighup_after_a_pin_bump_hands_over_to_the_new_store_path(rig):
     assert reply["code_root"] == os.path.realpath(b), reply
     status, reply = rig.post("/v1/scraper/render", {"url": "https://start.example/"}, token)
     assert status == 200, reply  # the run survived the handover
-    p2.send_signal(signal.SIGHUP)  # the new process is current: no-op
-    time.sleep(0.5)
-    assert p2.poll() is None
     rig.admin_call("DELETE", f"/admin/runs/{RUN_ID}")
     p2.send_signal(signal.SIGTERM)
     assert p2.wait(10) == 0
@@ -493,7 +518,7 @@ def test_sighup_with_the_link_gone_hands_over_rather_than_guess(rig):
     rig.link.unlink()
     p.send_signal(signal.SIGHUP)
     assert p.wait(10) == 0
-    assert "code changed" in p.stderr.read()
+    assert "reload, handing over (code changed)" in p.stderr.read()
 
 
 def test_no_connection_is_kept_alive_after_its_reply(rig):

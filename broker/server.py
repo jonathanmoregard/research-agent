@@ -20,16 +20,18 @@ that directory (in production it holds exactly those two read-only binds).
 Lifecycle (docs/egress-broker.md §12.2). Code is a pinned store path
 (`${src}`); a pin bump reaches this unit as `systemctl reload`
 (`reloadIfChanged`), never as a restart:
-  * SIGHUP asks whether the code we should run is the code we loaded.
-    Store-pinned: does $RESEARCH_BROKER_CODE_LINK (a stable path the switch
-    re-points, e.g. /etc/research-broker/code) still resolve to
-    $RESEARCH_BROKER_CODE_ROOT (the src the unit started us from)? Without
-    the link (a run from a mutable checkout): the code digest
-    (broker/digest.py) against the one taken at boot. Same: a no-op, the
-    same process keeps serving (no drain, no state write). Different: a
-    HANDOVER — the drain below, then exit 0; socket activation starts the
-    new code on the next connection and it loads the runs, so a reload
-    mid-run is invisible to the run.
+  * SIGHUP is a HANDOVER — the drain below, then exit 0; socket activation
+    starts the next process from the unit as it now is on the next
+    connection and it loads the runs, so a reload mid-run is invisible to
+    the run. Store-pinned ($RESEARCH_BROKER_CODE_LINK set): ALWAYS, because
+    `reloadIfChanged` sends SIGHUP only when the unit changed, and the pin
+    is only one of its inputs (python, Environment, hardening, credentials
+    are others). Whether $RESEARCH_BROKER_CODE_LINK still resolves to
+    $RESEARCH_BROKER_CODE_ROOT only labels the log: `reload, handing over
+    (code changed|code same)`. Without the link (a run from a mutable
+    checkout, no unit): hand over only when the code digest
+    (broker/digest.py) differs from the one taken at boot; same is a no-op
+    (no drain, no state write).
   * SIGTERM is a STOP (the unit was removed, an operator stop, shutdown):
     the same drain, but first the broker keeps serving its registered runs
     until they deregister, up to DRAIN_RUNS_BUDGET_S, refusing new ones
@@ -186,8 +188,10 @@ class Broker:
             sem.release()
 
     def code_changed(self) -> bool:
-        """SIGHUP's question: is the code we should be running not the code
-        we loaded?
+        """Is the code we should be running not the code we loaded?
+
+        Store-pinned, this only labels a SIGHUP's log line: every SIGHUP
+        hands over (see `serve`). From a checkout it decides the SIGHUP.
 
         Store-pinned (`code_link` set): does the stable link still resolve to
         the src this process was started from? The running tree is an
@@ -608,12 +612,26 @@ def serve(app: Broker, socks: dict[str, socket.socket]) -> int:
             terminal = True
             break
         if signal.SIGHUP in got:
-            # `systemctl reload` on every code-path event (§12.2 step 4).
-            if app.code_changed():
-                log(f"signal {signal.SIGHUP}: code changed, draining for reload")
+            if app.code_link:
+                # Store-pinned unit (§12.2): systemd's `reloadIfChanged` sends
+                # SIGHUP only when the UNIT changed, and the successor is
+                # socket-activated from the new unit — its ExecStart,
+                # Environment and credentials. The pin is one input of many:
+                # a python/nixpkgs bump, an Environment, hardening or
+                # LoadCredential change all reload with the link unmoved, and
+                # comparing the pin alone kept the old config for ever. So
+                # every SIGHUP hands over; the comparison only labels the log.
+                why = "code changed" if app.code_changed() else "code same"
+                log(f"signal {int(signal.SIGHUP)}: reload, handing over ({why})")
                 terminal = False
                 break
-            log(f"signal {signal.SIGHUP}: code unchanged "
+            # A broker run from a checkout: no unit to change, the tree is
+            # the whole identity; an unchanged digest is a no-op.
+            if app.code_changed():
+                log(f"signal {int(signal.SIGHUP)}: code changed, draining for reload")
+                terminal = False
+                break
+            log(f"signal {int(signal.SIGHUP)}: code unchanged "
                 f"({app.loaded_digest[:12]}), still serving")
     # Persist first: everything below can outlast TimeoutStopSec, and a
     # SIGKILL then must cost at most the drain's progress, not the registry.
