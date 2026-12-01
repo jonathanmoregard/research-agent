@@ -78,6 +78,11 @@ def _unix(path):
     class C(http.client.HTTPConnection):
         def connect(self):
             self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            # Overriding connect() drops HTTPConnection's own timeout handling.
+            # The rig holds the listener, so once the broker exits a connect
+            # still succeeds into the backlog and the read would block forever:
+            # a regression must fail, not hang the run.
+            self.sock.settimeout(self.timeout)
             self.sock.connect(path)
     return C("localhost", timeout=20)
 
