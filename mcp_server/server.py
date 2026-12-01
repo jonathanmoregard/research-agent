@@ -544,22 +544,33 @@ def _secrets() -> dict[str, str]:
 #
 # docs/egress-broker.md §12.4. The predicate that admits the legacy (keys
 # shipped into the VM) path is a DEPLOY-STATE fact, never broker liveness:
-# a root-owned one-word file the nixos module emits. Era first, socket second:
+# a root-owned one-word file the nixos module emits. Era first, socket
+# second, the GUEST third:
 #
 #   era file      legacy (keys in VM)       broker
-#   absent        permitted (pre-nixos-A)   socket exists AND marker = broker-v1
+#   absent        permitted (pre-nixos-A)   socket listening AND guest = broker-v1
 #   legacy-ok     permitted (A … B)         same
-#   broker-only   REFUSED, whatever the     socket + marker, else fail closed
+#   broker-only   REFUSED, whatever the     socket + guest, else fail closed
 #                 socket's state
 #   other         fail closed
 #
 # Deliberately a constant, not env-configurable: the file is the control.
 _EGRESS_ERA_PATH = Path("/etc/research-agent/egress-era")
 _EGRESS_ERAS = ("legacy-ok", "broker-only")
-# Written by the checkout this server runs from (an editable install), so a
-# reverted checkout under a new in-memory server is seen per dial.
-_GUEST_PROTOCOL_PATH = Path(__file__).resolve().parent.parent / "scripts" / ".guest-protocol"
+# The protocol marker as the GUEST sees it: the research VM mounts its src at
+# /workspace, and this file is what that src's run-agent.sh speaks. The
+# server's own src cannot stand in for it. Code is delivered as a pinned
+# store path (§12.0): a switch gives every new MCP process the new pin at
+# once, while the guest keeps its old /workspace until its drained roll, so
+# "my src speaks broker-v1" is true of every new server and says nothing
+# about the guest it is about to dial. Read per attempt, inside the slot.
+_GUEST_PROTOCOL_GUEST_PATH = "/workspace/scripts/.guest-protocol"
 _GUEST_PROTOCOL_BROKER = "broker-v1"
+# A fixed remote command: no agent runs on this connection, so its output is
+# the inline command's alone. `exit 0` makes "no marker" (a pre-broker guest)
+# an rc-0 empty answer, distinct from ssh's own 255.
+_GUEST_PROBE_CMD = f"cat {_GUEST_PROTOCOL_GUEST_PATH} 2>/dev/null; exit 0"
+_GUEST_PROBE_TIMEOUT_S = 60
 _BROKER_ADMIN_DEFAULT = "/run/research-broker/admin.sock"
 # Admin-socket budgets, split by PHASE, not errno (§2.6). systemd holds the
 # listening fd across a reload, so a reload never fails connect(): the
@@ -635,10 +646,12 @@ def _read_small(path: Path) -> str | None:
 
 
 def _egress_mode() -> tuple[str, str, str]:
-    """(mode, reason, era) for one dial; mode is broker | legacy | closed.
+    """(mode, reason, era) on the HOST side of one dial; mode is broker |
+    legacy | closed. `broker` here is a candidate: the guest still has to
+    speak broker-v1 (`_guest_protocol`, asked inside the slot).
 
-    Reads only deploy state (era file, socket path, protocol marker) — no
-    secret, so a closed outcome has touched no key.
+    Reads only deploy state (era file, socket) — no secret, so a closed
+    outcome has touched no key.
     """
     try:
         raw = _read_small(_EGRESS_ERA_PATH)
@@ -648,19 +661,12 @@ def _egress_mode() -> tuple[str, str, str]:
     if era is not None and era not in _EGRESS_ERAS:
         return "closed", "era-unrecognised", "unrecognised"
     label = era or "absent"
-    try:
-        marker = (_read_small(_GUEST_PROTOCOL_PATH) or "").strip()
-    except OSError:
-        marker = ""
-    has_marker = marker == _GUEST_PROTOCOL_BROKER
     admin = _broker_admin_path()
     # Reachable, not merely present: a stopped socket unit leaves its file
     # behind (see `_broker_reachable`), and in the transition era that lie
     # costs a working legacy dial.
     has_socket = _broker_reachable(admin)
     if era == "broker-only":
-        if not has_marker:
-            return "closed", "no-protocol-marker", label
         # Legacy is impossible here; an unreachable socket gets only the short
         # unit-restart grace before the era's verdict (closed). The grace now
         # waits for a LISTENER rather than for a path that a stale file
@@ -680,9 +686,31 @@ def _egress_mode() -> tuple[str, str, str]:
     # once with no grace wait on every pre-nixos-A dial.
     if not has_socket:
         return "legacy", "no-broker", label
-    if not has_marker:
-        return "legacy", "no-protocol-marker", label
     return "broker", "broker-present", label
+
+
+def _guest_protocol(ssh_base: list[str]) -> str | None:
+    """What the guest behind `ssh_base` speaks, asked over the ssh transport.
+
+    `_GUEST_PROTOCOL_BROKER` or "pre-broker" — a closed vocabulary: the
+    guest is untrusted, so its bytes are compared, never logged or passed
+    on. None on a transport failure (ssh rc 255, a timeout), which the
+    caller treats like a dial's rc=255.
+
+    What a lying guest can buy: in the transition era, the legacy protocol —
+    which that era permits anyway (keys exported, `:8123` routed). In
+    `broker-only` a non-broker answer is a closed dial, never legacy.
+    """
+    try:
+        r = subprocess.run([*ssh_base, _GUEST_PROBE_CMD], input="",
+                           capture_output=True, text=True,
+                           timeout=_GUEST_PROBE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return None
+    if r.returncode != 0:
+        return None
+    return _GUEST_PROTOCOL_BROKER if r.stdout.strip() == _GUEST_PROTOCOL_BROKER \
+        else "pre-broker"
 
 
 def _legacy_keys() -> dict[str, str]:
@@ -1485,8 +1513,16 @@ _GUEST_SCRIPT_LEGACY = (
 # third-party key exists on this path. RESEARCH_GUEST_PROTOCOL is the
 # version field run-agent.sh dispatches on; a missing or different version
 # exits non-zero rather than falling through to anything keyed.
+#
+# The first line refuses a guest whose own src does not speak broker-v1
+# (exit 14) before a field is read. The host asked already
+# (`_guest_protocol`), but on a separate connection: an undrained guest
+# restart in between could swap the guest, and broker fields reaching a
+# pre-broker run-agent.sh would run it with no keys and no URL gate.
 _GUEST_SCRIPT_BROKER = (
     "set -euo pipefail; "
+    f'[ "$(cat {_GUEST_PROTOCOL_GUEST_PATH} 2>/dev/null)" = broker-v1 ] || '
+    "{ echo 'guest: pre-broker guest' >&2; exit 14; }; "
     "IFS= read -r -d '' RESEARCH_GUEST_PROTOCOL; "
     '[ "$RESEARCH_GUEST_PROTOCOL" = broker-v1 ] || '
     "{ echo 'guest: unknown protocol version' >&2; exit 12; }; "
@@ -1583,20 +1619,34 @@ def _dial_agent(
     )
 
     # §12.4: pick the protocol from deploy state BEFORE touching any secret,
-    # so a fail-closed dial has read no key from anywhere.
-    mode, reason, era = _egress_mode()
-    legacy_keys: dict[str, str] = {}
-    if mode == "legacy":
-        legacy_keys = _legacy_keys()
-        if not any(legacy_keys.values()):
-            mode, reason = "closed", "legacy-no-keys"
-    _LOG.info("egress dial id=%s mode=%s reason=%s era=%s", report_id, mode, reason, era)
-    if mode == "closed":
-        raise _BrokerUnavailable(reason)
+    # so a fail-closed dial has read no key from anywhere. The host side
+    # decides here; a broker candidate is confirmed with the guest per
+    # attempt, inside the slot (`attempt_mode` below).
+    host_mode, host_reason, era = _egress_mode()
+    if host_mode == "closed":
+        _LOG.info("egress dial id=%s mode=%s reason=%s era=%s",
+                  report_id, host_mode, host_reason, era)
+        raise _BrokerUnavailable(host_reason)
     prompt_urls: list[str] = []
-    if mode == "broker":
+    if host_mode == "broker":
         from scraper import urlpolicy  # the broker's own extractor; never the template
         prompt_urls = urlpolicy.extract_prompt_urls(prompt)
+
+    def attempt_mode(guest: str | None) -> tuple[str, str, dict[str, str]]:
+        """(mode, reason, legacy keys) for one attempt, given what the guest
+        speaks (None: not asked, the host side already chose legacy)."""
+        mode, reason = host_mode, host_reason
+        if guest is not None and guest != _GUEST_PROTOCOL_BROKER:
+            # A new server on an old guest (§12.4): legacy where the era
+            # permits it, otherwise closed — never broker fields.
+            mode = "closed" if era == "broker-only" else "legacy"
+            reason = "guest-pre-broker"
+        keys: dict[str, str] = {}
+        if mode == "legacy":
+            keys = _legacy_keys()
+            if not any(keys.values()):
+                mode, reason = "closed", "legacy-no-keys"
+        return mode, reason, keys
 
     creds: dict[str, str] = {}
 
@@ -1610,7 +1660,7 @@ def _dial_agent(
                 (_load_codex_auth_json() or "") if provider == "codex" else "")
         return creds
 
-    def stdin_payload_for(token: str) -> str:
+    def stdin_payload_for(mode: str, token: str, legacy_keys: dict[str, str]) -> str:
         c = provider_creds()
         if mode == "broker":
             # Version field, then claude token, codex auth, run token, prompt.
@@ -1630,8 +1680,6 @@ def _dial_agent(
                 full_prompt,
             )
         return "".join(s + "\0" for s in fields)
-
-    guest_script = _GUEST_SCRIPT_BROKER if mode == "broker" else _GUEST_SCRIPT_LEGACY
 
     ssh = _ssh_settings()
     Path(ssh["known_hosts"]).parent.mkdir(parents=True, exist_ok=True)
@@ -1659,20 +1707,22 @@ def _dial_agent(
         _LOG.warning(
             "ignoring invalid RESEARCH_MEM_MAX=%r — using guest default", mem_max
         )
-    remote_cmd = " ".join(
-        [
-            *env_assignments,
-            "bash", "-c", shlex.quote(guest_script),
-            "bash", shlex.quote(report_id),
-        ]
-    )
+    def remote_cmd_for(mode: str) -> str:
+        guest_script = _GUEST_SCRIPT_BROKER if mode == "broker" else _GUEST_SCRIPT_LEGACY
+        return " ".join(
+            [
+                *env_assignments,
+                "bash", "-c", shlex.quote(guest_script),
+                "bash", shlex.quote(report_id),
+            ]
+        )
 
     _LOG.info(
         "agent dial id=%s depth=%s provider=%s model=%s host=%s port=%s user=%s",
         report_id, depth, provider, model or "default", ssh["host"], ssh["port"], ssh["user"],
     )
 
-    ssh_cmd = [
+    ssh_base = [
         "ssh",
         "-i", ssh["key"],
         "-p", str(ssh["port"]),
@@ -1697,7 +1747,6 @@ def _dial_agent(
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
         f"{ssh['user']}@{ssh['host']}",
-        remote_cmd,
     ]
 
     # ssh exit 255 is a TRANSPORT failure (connection refused/reset/closed),
@@ -1711,6 +1760,24 @@ def _dial_agent(
     # the VM died mid-run (its scratch report is gone) — both mean re-running
     # the agent is correct, not double work. Non-255 rc is returned as-is.
     for attempt in range(_SSH_RETRIES + 1):
+        # Ask the guest first, per attempt: an rc=255 re-dial may land on a
+        # guest the watchdog restarted. Only a broker candidate needs to ask;
+        # a legacy dial is served by old and new guests alike.
+        guest = _guest_protocol(ssh_base) if host_mode == "broker" else None
+        if host_mode == "broker" and guest is None:
+            _LOG.warning(
+                "agent ssh transport-fail id=%s at=guest-protocol attempt=%d",
+                report_id, attempt,
+            )
+            if attempt == _SSH_RETRIES:
+                return 255, "ssh transport failure asking the guest its protocol\n"
+            _wait_for_sshd(ssh["host"], int(ssh["port"]), _SSH_WAIT_SECS)
+            continue
+        mode, reason, legacy_keys = attempt_mode(guest)
+        _LOG.info("egress dial id=%s mode=%s reason=%s era=%s", report_id, mode, reason, era)
+        if mode == "closed":
+            raise _BrokerUnavailable(reason)
+        ssh_cmd = [*ssh_base, remote_cmd_for(mode)]
         # Broker mode registers per ssh ATTEMPT (§2.4): each attempt is a new
         # agent process with a fresh token and ledger, and is deregistered in
         # its own finally. A failed registration raises _BrokerUnavailable.
@@ -1725,7 +1792,7 @@ def _dial_agent(
             with _activity_heartbeat():
                 result = subprocess.run(
                     ssh_cmd,
-                    input=stdin_payload_for(token),
+                    input=stdin_payload_for(mode, token, legacy_keys),
                     capture_output=True,
                     text=True,
                     timeout=AGENT_TIMEOUT,

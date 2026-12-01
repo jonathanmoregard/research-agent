@@ -1,8 +1,11 @@
 """§12.4 dual-mode dispatch in mcp_server.server._dial_agent.
 
-Every dial picks a protocol from two deploy-state facts, era first:
+Every dial picks a protocol from deploy state, era first, then the guest:
   /etc/research-agent/egress-era   absent | legacy-ok | broker-only | other
-  admin socket + scripts/.guest-protocol == broker-v1
+  a listening admin socket
+  the GUEST's /workspace/scripts/.guest-protocol == broker-v1, read over ssh
+  inside the slot (the server's own src says nothing about the guest: under
+  store-pinned delivery a new server meets an old guest until its roll)
 
 and the security claims pinned here are:
   * `broker-only` never ships keys, whatever the socket's state;
@@ -11,7 +14,8 @@ and the security claims pinned here are:
     keyring, which `_secret()` falls back to and nixos-B cannot clear by
     dropping the wrapper's exports alone;
   * registration retries a socket that is briefly absent or refusing (a
-    reload window), instead of failing the call.
+    reload window), instead of failing the call;
+  * a pre-broker guest is never sent broker fields.
 
 Hermetic: ssh is a fake subprocess.run, the broker is an in-process
 AF_UNIX stub, the keyring is a patched function.
@@ -28,6 +32,7 @@ import socketserver
 import subprocess
 import threading
 import time
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
@@ -91,13 +96,16 @@ class Dial:
     def __init__(self, tmp_path, monkeypatch, caplog):
         self.tmp = tmp_path
         self.era = tmp_path / "egress-era"
-        self.marker = tmp_path / ".guest-protocol"
         self.admin = str(tmp_path / "admin.sock")
         self.calls = []
+        # The guest the slot reaches: what its /workspace/scripts/.guest-protocol
+        # says ("" = no marker, a pre-broker guest), and the probe's ssh rcs.
+        self.guest = "broker-v1"
+        self.probe_rc = []
+        self.probes = []
         self.keyring_calls = []
         self.caplog = caplog
         monkeypatch.setattr(server, "_EGRESS_ERA_PATH", self.era)
-        monkeypatch.setattr(server, "_GUEST_PROTOCOL_PATH", self.marker)
         monkeypatch.setenv("RESEARCH_BROKER_ADMIN", self.admin)
         monkeypatch.setattr(server, "_BROKER_REGISTER_BUDGET_S", 2.0)
         monkeypatch.setattr(server, "_BROKER_CONNECT_RETRY_S", 0.5)
@@ -118,6 +126,11 @@ class Dial:
         server.SECRETS_CACHE.clear()
 
         def fake_run(argv, **kw):
+            if argv[-1] == getattr(server, "_GUEST_PROBE_CMD", None):
+                self.probes.append(argv)
+                rc = self.probe_rc.pop(0) if self.probe_rc else 0
+                return MagicMock(returncode=rc, stdout=self.guest + "\n" if rc == 0 else "",
+                                 stderr="")
             self.calls.append((argv, kw.get("input")))
             return MagicMock(returncode=self.rc.pop(0) if self.rc else 0,
                              stdout="DONE\n", stderr="")
@@ -162,17 +175,73 @@ def test_no_era_no_socket_is_todays_legacy_dial(dial):
     assert "mode=legacy reason=no-broker era=absent" in dial.mode_line()
 
 
-def test_legacy_ok_without_protocol_marker_is_legacy(dial):
-    """A reverted checkout under a new in-memory server: socket up, marker gone."""
+@pytest.mark.parametrize("guest", ["", "legacy", "broker-v2", "broker-v1 \x1b[31mforged"])
+def test_a_pre_broker_guest_gets_a_legacy_dial_from_a_new_server(dial, guest):
+    """New server, old guest: the store-pinned skew. A switch gives every new
+    MCP the new code at once, but the research VM keeps its old `/workspace`
+    until its drained roll, so a new server can win a slot on a guest whose
+    run-agent.sh has never heard of a broker token. It must speak legacy to
+    it (the transition era permits that), and register nothing.
+
+    The server's own src cannot answer this — it is the new pin by
+    construction — so the guest is asked, through the ssh transport, inside
+    the slot. Anything but exactly `broker-v1` is a pre-broker guest: the
+    value is a closed vocabulary and is never echoed."""
     dial.era.write_text("legacy-ok\n")
+    dial.guest = guest
     b = dial.broker()
     try:
-        dial.run()
+        rc, _ = dial.run()
     finally:
         b.shutdown()
-    assert len(dial.fields()) == 11
-    assert b.requests == []
-    assert "mode=legacy reason=no-protocol-marker era=legacy-ok" in dial.mode_line()
+    assert rc == 0
+    assert len(dial.probes) == 1, "the guest is asked once per attempt"
+    assert len(dial.fields()) == 11, "a pre-broker guest gets the legacy payload"
+    assert shlex.quote(server._GUEST_SCRIPT_LEGACY) in dial.calls[0][0][-1]
+    assert b.requests == [], "no broker run for a guest that cannot use it"
+    line = dial.mode_line()
+    assert "mode=legacy reason=guest-pre-broker era=legacy-ok" in line
+    assert "forged" not in line and "\x1b" not in line
+
+
+def test_a_pre_broker_guest_with_no_keys_in_env_fails_closed(dial, monkeypatch):
+    """G2⁻¹(b)'s chain under store-pinned code: a keyless MCP (spawned under
+    `broker-only`) dialling a guest rolled back to pre-broker code falls to
+    legacy and has nothing to ship — closed, never the keyring."""
+    for name in KEY_ENV:
+        monkeypatch.delenv(name)
+    dial.era.write_text("legacy-ok\n")
+    dial.guest = ""
+    b = dial.broker()
+    try:
+        with pytest.raises(server._BrokerUnavailable):
+            dial.run()
+    finally:
+        b.shutdown()
+    assert dial.calls == [] and b.requests == [] and dial.keyring_calls == []
+    assert "mode=closed reason=legacy-no-keys era=legacy-ok" in dial.mode_line()
+
+
+def test_a_guest_probe_that_cannot_reach_sshd_is_a_transport_failure(dial):
+    """The probe rides the dial's rc=255 policy: wait for sshd, ask again."""
+    dial.probe_rc = [255, 0]
+    b = dial.broker()
+    try:
+        rc, _ = dial.run()
+    finally:
+        b.shutdown()
+    assert rc == 0
+    assert len(dial.probes) == 2 and len(dial.calls) == 1
+    assert dial.fields()[0] == "broker-v1"
+    assert [(m, p) for m, p, _ in b.requests] == [
+        ("POST", "/admin/runs"), ("DELETE", f"/admin/runs/{REPORT_ID}")]
+
+
+def test_a_legacy_dial_needs_no_guest_probe(dial):
+    """No broker listening: legacy whatever the guest speaks (a new guest
+    serves both), so no extra ssh round trip."""
+    dial.run()
+    assert dial.probes == [] and len(dial.fields()) == 11
 
 
 def test_a_stale_socket_file_with_no_listener_is_still_a_legacy_dial(dial):
@@ -190,10 +259,9 @@ def test_a_stale_socket_file_with_no_listener_is_still_a_legacy_dial(dial):
     review of the switchover lane; the lane had been `rm -f`-ing the socket,
     which is exactly the state production does NOT leave behind.
 
-    The marker is present on purpose: that is the A⁻¹-before-code⁻¹ ordering,
-    where the checkout still ships `scripts/.guest-protocol`.
+    The guest is a broker guest on purpose: that is the A⁻¹-before-code⁻¹
+    ordering, where the guest still ships `scripts/.guest-protocol`.
     """
-    dial.marker.write_text("broker-v1\n")
     stale = StubBroker(dial.admin, bind_and_activate=False)
     stale.server_bind()  # the inode exists; nothing ever listens on it
     try:
@@ -217,7 +285,6 @@ def test_broker_only_names_a_stale_socket_absent_rather_than_present(dial):
     restart is ridden out, and a corpse is named `broker-absent`.
     """
     dial.era.write_text("broker-only\n")
-    dial.marker.write_text("broker-v1\n")
     stale = StubBroker(dial.admin, bind_and_activate=False)
     stale.server_bind()
     try:
@@ -258,7 +325,6 @@ def test_legacy_without_any_key_in_env_fails_closed(dial, monkeypatch):
 
 def test_broker_mode_registers_ships_token_not_keys_and_deregisters(dial):
     dial.era.write_text("legacy-ok\n")
-    dial.marker.write_text("broker-v1\n")
     b = dial.broker()
     try:
         rc, _ = dial.run()
@@ -285,7 +351,6 @@ def test_broker_mode_registers_ships_token_not_keys_and_deregisters(dial):
 def test_broker_mode_prompt_urls_come_from_the_user_prompt_only(dial):
     """The template is formatted AFTER extraction: template text never seeds
     the ledger."""
-    dial.marker.write_text("broker-v1\n")
     b = dial.broker()
     try:
         dial.run(prompt="no links here")
@@ -296,7 +361,6 @@ def test_broker_mode_prompt_urls_come_from_the_user_prompt_only(dial):
 
 def test_each_ssh_attempt_gets_its_own_registration(dial):
     """§2.4: register per attempt, deregister in that attempt's finally."""
-    dial.marker.write_text("broker-v1\n")
     dial.rc = [255, 0]
     b = dial.broker()
     try:
@@ -312,7 +376,6 @@ def test_each_ssh_attempt_gets_its_own_registration(dial):
 
 def test_registration_failure_in_transition_era_fails_closed(dial):
     """Socket present but registration fails → closed, never legacy."""
-    dial.marker.write_text("broker-v1\n")
     b = dial.broker(status=500)
     try:
         with pytest.raises(server._BrokerUnavailable):
@@ -326,7 +389,6 @@ def test_registration_failure_in_transition_era_fails_closed(dial):
 
 def test_broker_only_with_socket_absent_fails_closed_reading_no_key(dial, monkeypatch):
     dial.era.write_text("broker-only\n")
-    dial.marker.write_text("broker-v1\n")
     read = []
 
     class Env(dict):
@@ -354,7 +416,6 @@ def test_broker_only_with_socket_absent_fails_closed_reading_no_key(dial, monkey
 def test_broker_only_rides_out_a_socket_unit_restart(dial):
     """The socket path reappears within the short retry: broker mode, no error."""
     dial.era.write_text("broker-only\n")
-    dial.marker.write_text("broker-v1\n")
     b = StubBroker(dial.admin, bind_and_activate=False)
 
     def bring_up():
@@ -374,22 +435,25 @@ def test_broker_only_rides_out_a_socket_unit_restart(dial):
     assert "mode=broker" in dial.mode_line()
 
 
-def test_broker_only_without_protocol_marker_fails_closed(dial):
-    """code⁻¹ before B⁻¹: the designed loud failure, not a legacy fallback."""
+def test_broker_only_with_a_pre_broker_guest_fails_closed_never_legacy(dial):
+    """code⁻¹ before B⁻¹, seen from the guest: the designed loud failure.
+    Legacy is impossible in this era, and broker fields to a guest that
+    cannot use them would run it ungated — so neither is dialled."""
     dial.era.write_text("broker-only\n")
+    dial.guest = ""
     b = dial.broker()
     try:
         with pytest.raises(server._BrokerUnavailable):
             dial.run()
     finally:
         b.shutdown()
-    assert dial.calls == [] and b.requests == []
-    assert "mode=closed reason=no-protocol-marker era=broker-only" in dial.mode_line()
+    assert dial.calls == [] and b.requests == [] and dial.keyring_calls == []
+    assert len(dial.probes) == 1
+    assert "mode=closed reason=guest-pre-broker era=broker-only" in dial.mode_line()
 
 
 def test_broker_only_with_broker_up_is_broker_mode(dial):
     dial.era.write_text("broker-only\n")
-    dial.marker.write_text("broker-v1\n")
     b = dial.broker()
     try:
         dial.run()
@@ -455,7 +519,6 @@ def test_registration_retries_through_a_socket_that_appears_late(dial, monkeypat
     listening), then served within the short connect retry — one
     registration, no error."""
     monkeypatch.setattr(server, "_BROKER_CONNECT_RETRY_S", 5.0)
-    dial.marker.write_text("broker-v1\n")
     b = StubBroker(dial.admin, bind_and_activate=False)
 
     def bring_up():
@@ -500,10 +563,46 @@ def test_deregistration_never_waits_out_a_drain(dial, monkeypatch):
     assert any("deregister failed" in r.getMessage() for r in dial.caplog.records)
 
 
-def test_checkout_ships_the_protocol_marker_server_reads():
-    """The marker must sit where `_egress_mode` looks, saying what the guest
-    side (this checkout's run-agent.sh) speaks. A rename on either side would
-    keep every dial in legacy mode without a sound."""
-    assert server._GUEST_PROTOCOL_PATH.read_text().strip() == server._GUEST_PROTOCOL_BROKER
-    run_agent = (server._GUEST_PROTOCOL_PATH.parent / "run-agent.sh").read_text()
+def test_src_ships_the_protocol_marker_the_guest_probe_reads():
+    """The guest mounts this src at /workspace, so `scripts/.guest-protocol`
+    here is what the probe reads there, and must say what this src's
+    run-agent.sh speaks. A rename on any side would keep every dial in
+    legacy mode without a sound."""
+    repo = Path(server.__file__).resolve().parent.parent
+    marker = (repo / "scripts" / ".guest-protocol").read_text().strip()
+    assert marker == server._GUEST_PROTOCOL_BROKER
+    assert server._GUEST_PROTOCOL_GUEST_PATH == "/workspace/scripts/.guest-protocol"
+    assert server._GUEST_PROTOCOL_GUEST_PATH in server._GUEST_PROBE_CMD
+    assert server._GUEST_PROTOCOL_GUEST_PATH in server._GUEST_SCRIPT_BROKER
+    run_agent = (repo / "scripts" / "run-agent.sh").read_text()
     assert f'"{server._GUEST_PROTOCOL_BROKER}"' in run_agent
+
+
+@pytest.mark.parametrize("marker", [None, "", "legacy\n", "broker-v1\n"])
+def test_the_broker_guest_script_refuses_a_pre_broker_guest(tmp_path, marker):
+    """Inside the slot the probe and the dial are two ssh connections; an
+    undrained guest restart between them could swap the guest. Broker fields
+    reaching a pre-broker run-agent.sh would run it with no keys and no
+    gate, so the broker script itself refuses (exit 14) before reading a
+    field. Run for real in bash, with /workspace relocated."""
+    ws = tmp_path / "workspace"
+    (ws / "scripts").mkdir(parents=True)
+    if marker is not None:
+        (ws / "scripts" / ".guest-protocol").write_text(marker)
+    ran = tmp_path / "ran"
+    agent = ws / "scripts" / "run-agent.sh"
+    agent.write_text('#!/bin/sh\nprintf %s "$RESEARCH_BROKER_TOKEN" >"$RAN"\n')
+    agent.chmod(0o755)
+    script = server._GUEST_SCRIPT_BROKER.replace("/workspace/", f"{ws}/")
+    assert script != server._GUEST_SCRIPT_BROKER
+    payload = "".join(f + "\0" for f in ("broker-v1", "claude", "", "TOKEN", "prompt"))
+    r = subprocess.run(["bash", "-c", script, "bash", REPORT_ID], input=payload,
+                       capture_output=True, text=True, timeout=30,
+                       env={"PATH": os.environ["PATH"], "HOME": str(tmp_path),
+                            "RAN": str(ran)})
+    if marker == "broker-v1\n":
+        assert r.returncode == 0, r.stderr
+        assert ran.read_text() == "TOKEN"
+    else:
+        assert r.returncode == 14, (r.returncode, r.stderr)
+        assert not ran.exists(), "run-agent.sh must not run on a pre-broker guest"
