@@ -429,7 +429,13 @@ while reviewing it).
 
 - **Broker:** `check(url, run.ledger)` runs before forwarding `render.url`, `intercept.url`,
   `session/open.url` and every `act[].goto.url`. One refused `goto` refuses the whole `act`
-  call before anything reaches the scraper.
+  call before anything reaches the scraper. What is forwarded is the checked (normalized,
+  fragment-free) URL, never the caller's string: a ledgered URL plus `#<bytes>` would hand
+  model-written data to the page's script (`location.hash`), unbudgeted.
+- **Scraper:** every `page.goto` takes `urlpolicy.without_fragment(url)`: defence in depth for
+  a direct caller. It strips rather than refuses: a fragment is never sent to the server, so
+  stripping costs a legitimate caller (a section link) nothing, and a legacy-era caller keeps
+  working.
 - **Broker:** typed text gets the per-call rule (shared function) **and** the per-run budget
   (§3.5).
 - **Broker:** model-chosen numbers are snapped and the browser-action budget is enforced
@@ -441,8 +447,13 @@ while reviewing it).
 ### 3.2 Normalisation and matching: what the module does, and amendments
 
 What the module does: lowercases the scheme and host; IDNA-encodes the host; drops default
-ports, the fragment and userinfo-bearing URLs; turns an empty path into `/`; keeps the query
-byte for byte; matches ledger entries exactly; matches templates with an exact host and path
+ports, the fragment and userinfo-bearing URLs; turns an empty path into `/`; gives path and
+query the RFC 3986 §6.2.2 canonical encoding (non-ASCII and other must-encode characters
+percent-encoded as UTF-8, uppercase hex, escaped unreserved characters decoded, reserved
+escapes such as `%2F` kept distinct from `/`; `'` in a query becomes `%27`, as a browser
+sends it), so prompt text (`/wiki/Malmö`) and chromium's `request.url` (`/wiki/Malm%C3%B6`)
+are one key for the broker, the ledger and the scraper's nav gate; otherwise keeps the query
+as sent; matches ledger entries exactly; matches templates with an exact host and path
 (or `path_re`), exactly one free param that must pass `query_is_bounded`, and typed extras.
 
 Redirects: the model-authored URL is checked **before** the fetch. Server-side redirect hops are

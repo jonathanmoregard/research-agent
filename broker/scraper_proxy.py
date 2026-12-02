@@ -252,10 +252,12 @@ def session_act(scraper: Scraper, run: Run, sid: str, req: dict, owner_of) -> di
             or not all(isinstance(a, dict) for a in actions):
         raise RouteError(400, f"actions must be a non-empty list of at most "
                               f"{MAX_ACT_ACTIONS} objects", "bad_request")
-    gotos = []
-    for a in actions:
-        if a.get("type") == "goto":
-            gotos.append(_gate(run, a.get("url"), "browse_act goto"))
+    # Each goto travels as the URL _gate checked (normalized, fragment
+    # dropped), never the caller's string: the same rule as render/open/
+    # intercept, applied per action.
+    actions = [dict(a, url=_gate(run, a.get("url"), "browse_act goto"))
+               if a.get("type") == "goto" else a for a in actions]
+    gotos = [a["url"] for a in actions if a.get("type") == "goto"]
     fills = [a.get("text") for a in actions if a.get("type") == "fill"]
     if not all(isinstance(t, str) for t in fills):
         raise RouteError(400, "fill text must be a string", "bad_request")

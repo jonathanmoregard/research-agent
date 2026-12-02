@@ -508,6 +508,96 @@ def test_act_reports_blocked_navigation():
         w.shutdown()
 
 
+# ----- regression: a fragment never reaches page.goto (C1, defence in depth) -----
+# The broker forwards only normalized, fragment-free URLs, but the scraper must
+# not rely on that: a `#<bytes>` tail on a ledgered URL reaches the page's own
+# script via location.hash, and the nav gate (which compares normalized URLs)
+# cannot see it.
+
+_FRAGMENT = "A" * 2000
+
+
+def test_open_and_act_goto_never_hand_a_fragment_to_page_goto():
+    w = _worker()
+    try:
+        sid = w.submit({"op": "open", "url": f"https://shop.test/p#{_FRAGMENT}", "run_id": RUN,
+                        "nav_policy": {"urls": ["https://shop.test/p"]}})["session_id"]
+        page = w._sessions[sid].page
+        w.submit({"op": "act", "session_id": sid, "run_id": RUN,
+                  "nav_policy": {"urls": ["https://shop.test/p"]},
+                  "actions": [{"type": "goto", "url": f"https://shop.test/p?x=1#{_FRAGMENT}"},
+                              {"type": "goto", "url": "https://shop.test/p#"}]})
+        gotos = [c[1] for c in page.calls if c[0] == "goto"]
+        _assert(gotos == ["https://shop.test/p", "https://shop.test/p?x=1",
+                          "https://shop.test/p"], f"gotos: {[g[:40] for g in gotos]}")
+    finally:
+        w.shutdown()
+
+
+def test_every_scraper_goto_strips_the_fragment():
+    # Structural pin for the class: every page.goto in the scraper takes either
+    # a literal or the fragment-free form of the URL, never the raw string.
+    import re as _re
+    for name in ("server.py", "sessions.py"):
+        src = (REPO_ROOT / "scraper" / name).read_text()
+        args = _re.findall(r"\.goto\(\s*([^,)]+)", src)
+        _assert(args, f"no goto in {name}")
+        for arg in args:
+            _assert(arg.startswith(('"', "'", "urlpolicy.without_fragment(")),
+                    f"{name}: page.goto({arg}) forwards a raw URL")
+
+
+# ----- regression: non-ASCII paths make one ledger key, not two (C3) -----
+
+_RAW = "https://sv.wikipedia.org/wiki/Malmö"
+_ENC = "https://sv.wikipedia.org/wiki/Malm%C3%B6"   # what chromium's request.url carries
+
+
+def test_nav_gate_matches_raw_and_percent_encoded_forms_both_ways():
+    from sessions import nav_ledger, nav_predicate
+    for ledgered, navigated in ((_RAW, _ENC), (_ENC, _RAW)):
+        ledger = nav_ledger({"urls": [ledgered]})
+        entry = nav_predicate(ledgered, lambda: nav_ledger(None), lambda: "about:blank")
+        _assert(entry(navigated), f"entry {ledgered} refused {navigated}")
+        cross = nav_predicate("https://shop.test/", lambda: ledger, lambda: "https://shop.test/")
+        _assert(cross(navigated), f"ledger {ledgered} refused {navigated}")
+        _assert(not cross("https://sv.wikipedia.org/wiki/Malm%C3%B5"), "other path allowed")
+
+
+def test_route_handler_admits_the_chromium_encoded_entry_navigation(monkeypatch):
+    """The real installed route handler, fed what chromium sends on open."""
+    import netguard
+    monkeypatch.setattr(netguard, "is_blocked_host", lambda h: False)  # hermetic: no DNS
+    for entry, wire in ((_RAW, _ENC), (_ENC, _ENC)):
+        w = _worker()
+        try:
+            sid = w.submit({"op": "open", "url": entry, "run_id": RUN,
+                            "nav_policy": {"urls": [entry]}})["session_id"]
+            s = w._sessions[sid]
+            s.page.url = "about:blank"   # the moment of the first navigation
+            _pattern, handler = s.context.routed
+
+            class _Frame:
+                parent_frame = None
+
+            class _Req:
+                url, method, frame = wire, "GET", _Frame()
+                def is_navigation_request(self): return True
+
+            class _Route:
+                request = _Req()
+                result = None
+                def fulfill(self, **kw): self.result = ("fulfill", kw)
+                def continue_(self): self.result = ("continue",)
+                def abort(self, *a): self.result = ("abort", a)
+
+            r = _Route()
+            handler(r)
+            _assert(r.result == ("continue",), f"{entry} -> {wire}: {r.result} {s.blocked_navs}")
+        finally:
+            w.shutdown()
+
+
 # ----- regression: submit-after-shutdown hangs -----
 
 def test_submit_after_shutdown_raises_fast():

@@ -563,11 +563,70 @@ def test_typed_text_per_call_rule_per_run_budget_and_press_grammar(env):
         sent += 80
     assert status == 429 and "typed-text budget" in reply["error"]
     assert sent <= budget
-    # Char-by-char through press counts too.
+    # Char-by-char through press counts too: the press that would cross the
+    # budget is refused, and a refused call charges nothing.
     run = env.app.registry.lookup(tok)
+    press = {"type": "press", "target": {"ref": "e1"}, "key": "a"}
+    while budget - run.typed_chars > 19:  # leave 1..19, so left + 1 fits one call
+        before = run.typed_chars
+        assert env.vm(tok, s + "/act", {"actions": [press] * 19})[0] == 200
+        assert run.typed_chars == before + 19
     left = budget - run.typed_chars
-    presses = [{"type": "press", "target": {"ref": "e1"}, "key": "a"}] * (left + 1)
-    assert env.vm(tok, s + "/act", {"actions": presses[:20]})[0] in (200, 429)
+    assert 0 < left < 20
+    status, reply = env.vm(tok, s + "/act", {"actions": [press] * (left + 1)})
+    assert status == 429 and "typed-text budget" in reply["error"]
+    assert run.typed_chars == budget - left
+    assert env.vm(tok, s + "/act", {"actions": [press] * left})[0] == 200
+    assert run.typed_chars == budget
+
+
+def test_press_charges_one_typed_char_per_printable_key(env):
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    run = env.app.registry.lookup(tok)
+    before = run.typed_chars
+    presses = [{"type": "press", "target": {"ref": "e1"}, "key": "a"}] * 5 \
+        + [{"type": "press", "target": {"ref": "e1"}, "key": "Enter"}]
+    assert env.vm(tok, s + "/act", {"actions": presses})[0] == 200
+    assert run.typed_chars - before == 5
+
+
+def test_act_goto_forwards_the_gated_url_never_the_raw_one(env):
+    """C1: the checked form is what travels; a `#<bytes>` tail on a ledgered URL
+    must not ride along to chromium (location.hash), unbudgeted."""
+    tok = env.register(prompt_urls=["https://shop.example/", "https://sv.wikipedia.org/wiki/Malmö"])
+    s = _open(env, tok)
+    env.scraper.requests.clear()
+    payload = "A" * 2000
+    status, _ = env.vm(tok, s + "/act", {"actions": [
+        {"type": "goto", "url": f"HTTPS://Shop.Example:443/#{payload}"},
+        {"type": "click", "target": {"ref": "e1"}},
+        {"type": "goto", "url": "https://sv.wikipedia.org/wiki/Malm%c3%b6#x"}]})
+    assert status == 200
+    path, body, _a = env.scraper.requests[-1]
+    assert path.endswith("/act")
+    assert body["actions"] == [
+        {"type": "goto", "url": "https://shop.example/"},
+        {"type": "click", "target": {"ref": "e1"}},
+        {"type": "goto", "url": "https://sv.wikipedia.org/wiki/Malm%C3%B6"}]
+    assert "#" not in json.dumps(body) and payload not in json.dumps(body)
+    for a in body["actions"]:
+        if a["type"] == "goto":
+            assert a["url"] in body["nav_policy"]["urls"]
+
+
+def test_prompt_url_and_its_encoded_form_share_one_ledger_key(env):
+    """C3 through the broker: the prompt carries `ö`, the page link `%C3%B6`
+    (or the other way round); both fetch, and the scraper gets one form."""
+    for run_id, prompt_url, asked in ((RUN_A, "https://sv.wikipedia.org/wiki/Malmö",
+                                       "https://sv.wikipedia.org/wiki/Malm%C3%B6"),
+                                      (RUN_B, "https://sv.wikipedia.org/wiki/Malm%C3%B6",
+                                       "https://sv.wikipedia.org/wiki/Malmö")):
+        tok = env.register(run_id=run_id, prompt_urls=[prompt_url])
+        env.scraper.replies["/render"] = _page("https://sv.wikipedia.org/wiki/Malm%C3%B6")
+        env.scraper.requests.clear()
+        assert env.vm(tok, "/v1/scraper/render", {"url": asked})[0] == 200
+        assert env.scraper.requests[-1][1]["url"] == "https://sv.wikipedia.org/wiki/Malm%C3%B6"
 
 
 def test_numbers_are_snapped_before_forwarding(env):

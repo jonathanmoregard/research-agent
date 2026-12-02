@@ -29,7 +29,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from urllib.parse import parse_qsl, unquote_plus, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote_plus, urlsplit, urlunsplit
 
 MAX_URL_LEN = 4096
 # Free template query: long enough for any product search, too short to
@@ -47,12 +47,42 @@ _URL_RE = re.compile(r"https?://[^\s<>\"'`)\]]+", re.IGNORECASE)
 _TRAILING_PUNCT = ".,;:!?"
 
 
+# RFC 3986 §2.2 reserved characters: an escaped one means something different
+# from the raw one (`%2F` is not `/`), so neither form is ever rewritten into
+# the other. `%` is kept so existing escapes are not escaped again.
+_GEN_DELIMS = ":/?#[]@"
+_SUB_DELIMS = "!$&'()*+,;="
+_PATH_SAFE = _GEN_DELIMS + _SUB_DELIMS + "%"
+# A browser sends `'` in a query of an http(s) URL as %27 (WHATWG
+# special-query percent-encode set), so the query's canonical form does too.
+_QUERY_SAFE = _PATH_SAFE.replace("'", "")
+_UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
+_PCT_RE = re.compile(r"%([0-9A-Fa-f]{2})")
+
+
+def _pct_canon(m: re.Match) -> str:
+    char = chr(int(m.group(1), 16))
+    return char if char in _UNRESERVED else "%" + m.group(1).upper()
+
+
+def _canon_component(value: str, safe: str) -> str:
+    """RFC 3986 §6.2.2 form of a path or query: every character that may not
+    appear raw is percent-encoded as UTF-8, escapes use uppercase hex, and an
+    escaped unreserved character is decoded. A stray `%` stays as it is."""
+    return _PCT_RE.sub(_pct_canon, quote(value, safe=safe))
+
+
 def normalize(url: str) -> str | None:
     """Canonical form used for ledger keys, or None if not fetchable.
 
     Lowercases scheme and host, IDNA-encodes the host, drops default ports,
     fragments and userinfo-bearing URLs, and gives an empty path "/".
-    The query string is kept byte-for-byte: it is where data would hide.
+    Path and query get the RFC 3986 §6.2.2 canonical encoding
+    (`_canon_component`), so `/wiki/Malmö` (prompt or page text) and
+    `/wiki/Malm%C3%B6` (chromium's request.url) are one key. That re-encoding
+    is equivalence-preserving: no character changes meaning, and an escaped
+    reserved character stays escaped. The query is otherwise kept as sent:
+    it is where data would hide.
     """
     if not isinstance(url, str) or len(url) > MAX_URL_LEN:
         return None
@@ -71,8 +101,25 @@ def normalize(url: str) -> str | None:
     except UnicodeError:
         return None
     netloc = host if port in (None, _DEFAULT_PORTS[scheme]) else f"{host}:{port}"
-    path = parts.path or "/"
-    return urlunsplit((scheme, netloc, path, parts.query, ""))
+    try:
+        path = _canon_component(parts.path or "/", _PATH_SAFE)
+        query = _canon_component(parts.query, _QUERY_SAFE)
+    except UnicodeError:  # a lone surrogate has no UTF-8 form
+        return None
+    out = urlunsplit((scheme, netloc, path, query, ""))
+    return out if len(out) <= MAX_URL_LEN else None
+
+
+def without_fragment(url: str) -> str:
+    """`url` cut at its first `#`: what the scraper hands page.goto.
+
+    A fragment is never sent to the server, but the page's own script reads
+    it (location.hash) and can beacon it out, so a ledgered URL plus
+    `#<bytes>` would carry model-written data past the provenance gate. The
+    broker already forwards only normalized (fragment-free) URLs; this is
+    the scraper's own line for a direct caller (docs/egress-broker.md §3.1).
+    """
+    return url.split("#", 1)[0]
 
 
 def extract_urls(text: str, limit: int = MAX_URLS_PER_TEXT) -> list[str]:

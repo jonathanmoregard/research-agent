@@ -199,6 +199,54 @@ def test_render_withholds_page_redirected_to_private(monkeypatch):
     assert Ctx.routed == "**/*", "request guard must be installed on the context"
 
 
+def test_render_never_hands_a_fragment_to_page_goto(monkeypatch):
+    """C1 defence in depth: chromium never sends a fragment, but the page's
+    own script reads location.hash, so the scraper strips it itself."""
+    seen = []
+
+    class Page:
+        url = f"https://{PUBLIC}/p"
+        def goto(self, url, **kw):
+            seen.append(url)
+            resp = _Resp(url)
+            resp.status = 200
+            return resp
+        def wait_for_load_state(self, *a, **kw):
+            pass
+        def content(self):
+            return ""
+        def title(self):
+            return ""
+        def evaluate(self, *a):
+            return ""
+
+    class Ctx:
+        def route(self, pattern, handler):
+            pass
+        def new_page(self):
+            return Page()
+        def close(self):
+            pass
+
+    class Browser:
+        def new_context(self, **kw):
+            return Ctx()
+        def close(self):
+            pass
+
+    class PW:
+        chromium = types.SimpleNamespace(launch=lambda **kw: Browser())
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(server, "sync_playwright", lambda: PW())
+    monkeypatch.setattr(server, "page_links", lambda page: [])
+    server.render(f"https://{PUBLIC}/p?x=1#{'A' * 2000}", 5000)
+    assert seen == [f"https://{PUBLIC}/p?x=1"]
+
+
 # --- per-request guard ------------------------------------------------------
 
 class _Route:

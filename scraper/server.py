@@ -453,7 +453,8 @@ def intercept(
                 # One budget for navigation AND actions, so the whole call
                 # stays inside timeout_ms (plus browser launch/teardown).
                 deadline = time.monotonic() + timeout_ms / 1000
-                resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                resp = page.goto(urlpolicy.without_fragment(url), wait_until="domcontentloaded",
+                                 timeout=timeout_ms)
                 _refuse_blocked_hop(resp, page.url)
                 for action in actions:
                     _do_action(page, action, timeout_ms, seen_urls, deadline)
@@ -514,7 +515,8 @@ def render(url: str, timeout_ms: int) -> dict:
                 # bounded chance to settle. Waiting for `networkidle` as
                 # the goto condition never finishes on pages that poll
                 # or stream (Amazon), so every such render timed out.
-                resp = page.goto(url, wait_until="load", timeout=timeout_ms)
+                resp = page.goto(urlpolicy.without_fragment(url), wait_until="load",
+                                 timeout=timeout_ms)
                 # Redirect hops bypass the route guard; never return a
                 # page that any hop of the chain placed on a blocked host.
                 _refuse_blocked_hop(resp, page.url)

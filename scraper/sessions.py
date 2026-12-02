@@ -453,7 +453,7 @@ class BrowserWorker(threading.Thread):
                                           lambda: s.page.url),
                 on_blocked_nav=s.blocked_navs.append,
             )
-            resp = page.goto(cmd["url"], wait_until="domcontentloaded",
+            resp = page.goto(urlpolicy.without_fragment(cmd["url"]), wait_until="domcontentloaded",
                              timeout=int(cmd.get("timeout_ms") or 30000))
             _refuse_blocked(page, resp)
             out = self._observe(s)
@@ -514,7 +514,8 @@ class BrowserWorker(threading.Thread):
         t = a["type"]
         page = s.page
         if t == "goto":
-            page.goto(a["url"], wait_until="domcontentloaded", timeout=timeout)
+            page.goto(urlpolicy.without_fragment(a["url"]), wait_until="domcontentloaded",
+                      timeout=timeout)
         elif t == "click":
             loc = self._locator(s, a["target"])
             if loc is not None:

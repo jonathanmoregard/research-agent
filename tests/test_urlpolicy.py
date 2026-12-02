@@ -36,6 +36,59 @@ def test_normalize_canonical_forms(raw, expected):
     assert normalize(raw) == expected
 
 
+# RFC 3986 §6.2.2: one key per resource, whatever form the URL arrives in.
+# Chromium's request.url is percent-encoded UTF-8, while prompt and page text
+# carry the raw characters; both must land on the same ledger key.
+@pytest.mark.parametrize(
+    "forms,expected",
+    [
+        (("https://sv.wikipedia.org/wiki/Malmö", "https://sv.wikipedia.org/wiki/Malm%C3%B6",
+          "https://sv.wikipedia.org/wiki/Malm%c3%b6"),
+         "https://sv.wikipedia.org/wiki/Malm%C3%B6"),
+        (("https://shop.example/s?q=kök soffa", "https://shop.example/s?q=k%C3%B6k%20soffa"),
+         "https://shop.example/s?q=k%C3%B6k%20soffa"),
+        # Percent-encoded unreserved characters decode (§2.3).
+        (("https://example.com/%7Euser/%41-%5F", "https://example.com/~user/A-_"),
+         "https://example.com/~user/A-_"),
+        # Characters that may not appear raw are encoded; `'` in a query the
+        # way a browser sends it (WHATWG special-query set).
+        (('https://example.com/a b"<>|{}^`', "https://example.com/a%20b%22%3C%3E%7C%7B%7D%5E%60"),
+         "https://example.com/a%20b%22%3C%3E%7C%7B%7D%5E%60"),
+        (("https://example.com/it's?q=it's", "https://example.com/it's?q=it%27s"),
+         "https://example.com/it's?q=it%27s"),
+    ],
+)
+def test_normalize_is_rfc3986_canonical(forms, expected):
+    assert {normalize(f) for f in forms} == {expected}
+    assert normalize(expected) == expected
+
+
+@pytest.mark.parametrize(
+    "a,b",
+    [
+        # Reserved characters keep their encoded/raw distinction (§2.2).
+        ("https://example.com/a%2Fb", "https://example.com/a/b"),
+        ("https://example.com/s?q=a%26b=c", "https://example.com/s?q=a&b=c"),
+        ("https://example.com/s?q=a%3Db", "https://example.com/s?q=a=b"),
+        ("https://example.com/a%3Fb", "https://example.com/a?b"),
+        ("https://example.com/%25C3%25B6", "https://example.com/%C3%B6"),
+    ],
+)
+def test_normalize_keeps_reserved_escapes_distinct(a, b):
+    assert normalize(a) != normalize(b)
+    assert normalize(normalize(a)) == normalize(a)
+
+
+def test_raw_and_encoded_forms_share_a_ledger_key_both_ways():
+    raw = "https://sv.wikipedia.org/wiki/Malmö"
+    enc = "https://sv.wikipedia.org/wiki/Malm%C3%B6"
+    for seen, fetched in ((raw, enc), (enc, raw)):
+        ledger = _ledger(f"see {seen} for more")
+        assert check(fetched, ledger).allowed, (seen, fetched)
+        assert len(ledger) == 1
+        assert not check("https://sv.wikipedia.org/wiki/Malm%C3%B5", ledger).allowed
+
+
 @pytest.mark.parametrize(
     "raw",
     [
