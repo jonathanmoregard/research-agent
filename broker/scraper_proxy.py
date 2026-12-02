@@ -82,13 +82,12 @@ class Scraper:
         Unreadable means RouteError 502, never a guess (§12.4)."""
         with self._cap_lock:
             if self._cap is None:
-                cap = None
                 try:
                     with urllib.request.urlopen(  # nosec B310 - fixed http://127.0.0.1 base  # arftl-allow: suppression-marker
                             self.base + "/health", timeout=config.SCRAPER_HEALTH_TIMEOUT_S) as resp:
                         cap = parse_capability(json.loads(resp.read(64 * 1024)))
                 except (urllib.error.URLError, OSError, TimeoutError, ValueError):
-                    pass
+                    cap = None   # unreachable or not JSON: unknown, refused just below
                 if cap is None:
                     log("scraper capability=unknown")
                     raise RouteError(502, "scraper unavailable", "scraper_down")
