@@ -523,7 +523,8 @@ _PWTimeoutError = type("TimeoutError", (Exception,), {})  # playwright's, by nam
 class _StallPage(_FakePage):
     """Navigations go through the installed route handler; a permitted one
     commits (framenavigated). The load-state wait resolves on call number
-    `lifecycle_after`, or never (None), and readyState is `ready`."""
+    `lifecycle_after`, or never (None). The document is never read for its
+    load state."""
     def __init__(self, ctx):
         super().__init__()
         self.ctx = ctx
@@ -531,7 +532,6 @@ class _StallPage(_FakePage):
         self.listeners = []
         self.lifecycle_waits = 0
         self.lifecycle_after = None
-        self.ready = "complete"
         self.inline_nav = "https://evil.test/?k=ONLOAD"   # the document's inline script
     def on(self, event, cb):
         if event == "framenavigated":
@@ -556,7 +556,9 @@ class _StallPage(_FakePage):
         time.sleep(timeout / 1000)
         raise _PWTimeoutError(f"Timeout {timeout}ms exceeded.")
     def evaluate(self, js, *a):
-        return self.ready if js == "document.readyState" else []
+        if js == "document.readyState":
+            raise AssertionError("the load wait read the document")
+        return []
 
 
 class _StallLocator(_FakeLocator):
@@ -598,15 +600,14 @@ def test_a_navigation_refused_during_load_does_not_stall_open_or_act_goto(monkey
                         "actions": [{"type": "goto", "url": "https://shop.test/q"}]})
         _assert(time.monotonic() - t0 < 5, f"act goto stalled {time.monotonic() - t0:.1f}s")
         _assert(out.get("blocked_navigation") == "https://evil.test/?k=ONLOAD", f"{out.keys()}")
-        _assert(s.page.lifecycle_waits >= 2, "the lifecycle wait was skipped, not bounded")
     finally:
         w.shutdown()
 
 
 def test_an_earlier_refusal_does_not_vouch_for_the_act_goto(monkeypatch):
-    # M1: act = [a refused click, goto Y]. Y's deferred scripts keep it at
-    # "interactive" past a slice; the goto must still wait for Y's own
-    # DOMContentLoaded, not take the click's refusal as Y's stall.
+    # M1: act = [a refused click, goto Y]. Y loads slowly (deferred
+    # scripts); the goto must still wait for Y's own DOMContentLoaded, not
+    # take the click's refusal as Y's stall.
     import netguard
     monkeypatch.setattr(netguard, "is_blocked_host", lambda h: False)
     w = BrowserWorker(browser_factory=_StallBrowser, idle_ttl_s=9999)
@@ -616,7 +617,6 @@ def test_an_earlier_refusal_does_not_vouch_for_the_act_goto(monkeypatch):
                         "nav_policy": {"urls": []}, "timeout_ms": 20000})["session_id"]
         s = w._sessions[sid]
         s.page.inline_nav = None              # Y has no inline navigation
-        s.page.ready = "interactive"
         s.page.lifecycle_waits, s.page.lifecycle_after = 0, 3
         out = w.submit({"op": "act", "session_id": sid, "run_id": RUN, "timeout_ms": 20000,
                         "nav_policy": {"urls": ["https://shop.test/y"]},
@@ -627,6 +627,25 @@ def test_an_earlier_refusal_does_not_vouch_for_the_act_goto(monkeypatch):
                 f"goto returned before Y's DOMContentLoaded ({s.page.lifecycle_waits} waits)")
     finally:
         w.shutdown()
+
+
+# ----- a document replaced under a content read is not a failure -----
+# A load wait can end on a refused navigation while the page's own script
+# goes on to a permitted one, so the observation's reads can race its
+# commit. Real chromium-1248, a page navigating every ~3 ms: page.title()
+# never failed (8736 reads), page.evaluate raised "Execution context was
+# destroyed" (377 of 1867). page_links is the only evaluate-based read on
+# the gated paths; it must yield no links, never fail the observation.
+
+def test_a_document_replaced_under_the_links_read_yields_no_links():
+    from sessions import page_links
+
+    class _Page:
+        def evaluate(self, js, *a):
+            raise RuntimeError("Page.evaluate: Execution context was destroyed, "
+                               "most likely because of a navigation")
+
+    _assert(page_links(_Page()) == [], "a racing commit failed the observation")
 
 
 # ----- regression: a fragment never reaches page.goto (C1, defence in depth) -----

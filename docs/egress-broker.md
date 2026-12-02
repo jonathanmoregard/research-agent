@@ -665,10 +665,14 @@ Other reasons use the same frame: `shop search query rejected: contains '://'`,
   error page, and Playwright learns the navigation ended: a click, press or submit that
   triggered it returns at once (a local 204 also kept the page, but chromium dropped that
   navigation without telling Playwright, and the action waited out its timeout). A refusal
-  while the page is still parsing leaves chromium never reporting its DOMContentLoaded, so
-  every gated goto and `wait_for_load_state` waits in short slices and, once something was
-  refused, takes the page's `readyState` as the answer (`netguard.goto`,
-  `netguard.wait_for_load`). The `act` returns the observation of the page as it stands, plus
+  while the page is still parsing leaves chromium never reporting its DOMContentLoaded or
+  load, so every gated goto and `wait_for_load_state` for those states ends at once while the
+  guard's last decision on that page's main frame was a refusal (`netguard.LoadWatch`,
+  `netguard.wait_for_load`). Only the guard feeds that flag: a permitted main-frame navigation
+  it sees start clears it, so a later document or one still in flight is waited for normally.
+  Page events are not used (Playwright fires `framenavigated` for pushState, replaceState and
+  hash changes too), nor is the document read (R15). networkidle is left to Playwright:
+  chromium still reports it for a stalled page. The `act` returns the observation of the page as it stands, plus
   a `blocked_navigation: <url>` note that the broker passes through, so the model knows the
   click did nothing.
 - **POST main-frame navigations stay refused (`38c1e9a`).** Legitimate POST search forms are

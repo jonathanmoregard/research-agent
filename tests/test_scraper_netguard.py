@@ -411,14 +411,13 @@ def test_a_blocked_destination_is_not_mistaken_for_a_refused_navigation():
 # --- a refused navigation must not stall the wait for a load state ----------
 # Real chromium-1248, raw CDP: a navigation refused while the document is
 # still parsing (an inline script setting location) leaves that document
-# with no DOMContentLoaded or load event at all, though readyState reaches
-# "complete"; page.goto(wait_until="domcontentloaded") ran to its timeout.
-# Before the nav gate that navigation was simply followed. readyState may
-# stand in only for THAT document, with nothing in flight (netguard.LoadWatch).
+# with no DOMContentLoaded or load event at all; page.goto(wait_until=
+# "domcontentloaded") ran to its timeout. Before the nav gate that
+# navigation was simply followed. The guard's own decisions say which
+# document is stalled (netguard.LoadWatch); the document is never read.
 
 # Playwright's TimeoutError, which netguard matches by name.
 _PWTimeoutError = type("TimeoutError", (Exception,), {})
-_DESTROYED = "Page.evaluate: Execution context was destroyed, most likely because of a navigation"
 LEDGERED = f"https://{PUBLIC}/ledgered"
 LEDGERED_Y = f"https://{PUBLIC}/y"
 OFF = "https://1.1.1.1/?k=ONLOAD"      # another site, never ledgered
@@ -427,17 +426,17 @@ OFF = "https://1.1.1.1/?k=ONLOAD"      # another site, never ledgered
 class _GatedPage:
     """A page behind the real guard. Navigations go through the installed
     route handler; a permitted goto commits (framenavigated). The load-state
-    wait resolves on call number `lifecycle_after`, or never (None)."""
+    wait resolves on call number `lifecycle_after`, or never (None);
+    `during_wait[n]` runs inside wait call n (an event the page dispatches
+    while the wait blocks)."""
 
-    def __init__(self, ready="complete", lifecycle_after=None):
+    def __init__(self, lifecycle_after=None):
         self.url = "about:blank"
         self.main_frame = types.SimpleNamespace(parent_frame=None, page=self)
-        self.ready = ready
         self.lifecycle_after = lifecycle_after
-        self.evaluate_errors = []
         self.listeners = []
         self.waits = []
-        self.evaluated = 0
+        self.during_wait = {}
         self.gotos = []
         self.handler = None
         self.after_commit = None   # the new document's inline script
@@ -447,6 +446,8 @@ class _GatedPage:
             self.listeners.append(cb)
 
     def commit(self, url, frame=None):
+        """framenavigated, as Playwright fires it: for a new document AND
+        for a same-document navigation (pushState, replaceState, #hash)."""
         self.url = url
         for cb in self.listeners:
             cb(frame or self.main_frame)
@@ -468,18 +469,19 @@ class _GatedPage:
 
     def wait_for_load_state(self, state, timeout):
         self.waits.append((state, timeout))
+        if len(self.waits) in self.during_wait:
+            self.during_wait[len(self.waits)](self)
         if self.lifecycle_after is not None and len(self.waits) >= self.lifecycle_after:
             return
         time.sleep(timeout / 1000)
         raise _PWTimeoutError(f"Timeout {timeout}ms exceeded.")
 
     def evaluate(self, js, *a):
-        if js != "document.readyState":
-            return []
-        self.evaluated += 1
-        if self.evaluate_errors:
-            raise self.evaluate_errors.pop(0)
-        return self.ready
+        if js == "document.readyState":
+            # readyState is no witness: a same-document navigation or a
+            # hanging subresource made it lie both ways (R15 review).
+            raise AssertionError("the load wait read the document")
+        return []
 
 
 def _gate(page, allowed=(LEDGERED, LEDGERED_Y)):
@@ -501,7 +503,7 @@ def _stalled_page(**kw):
     return page, watch
 
 
-def test_a_refusal_stalls_only_the_current_document():
+def test_only_a_permitted_navigation_at_the_guard_ends_a_stall():
     page = _GatedPage()
     watch = _gate(page)
     page.goto(LEDGERED)
@@ -510,7 +512,9 @@ def test_a_refusal_stalls_only_the_current_document():
     assert watch.stalled
     page.commit(LEDGERED, frame=types.SimpleNamespace(parent_frame=object()))   # an iframe
     assert watch.stalled
-    page.commit(LEDGERED)                                                       # a new document
+    page.commit(LEDGERED + "/x")      # history.replaceState: same document, still stalled
+    assert watch.stalled
+    assert page.navigate(LEDGERED_Y) == "continue"                              # a new document
     assert not watch.stalled
 
 
@@ -530,36 +534,54 @@ def test_another_pages_refusal_does_not_stall_this_one(kw):
     assert not watch.stalled
 
 
-def test_a_stalled_document_ends_the_wait_promptly():
-    page, watch = _stalled_page(ready="complete")
+@pytest.mark.parametrize("state", ["domcontentloaded", "load"])
+def test_a_stalled_document_ends_the_wait_at_once(state):
+    # The refusal may land before the wait starts: a click returns ~2 ms
+    # after the self-refusal of the page it opened (real chromium-1248), so
+    # [click, wait_for_load_state] must not wait for an event that never comes.
+    page, watch = _stalled_page()
+    t0 = time.monotonic()
+    netguard.wait_for_load(page, state, 30000, watch)
+    assert time.monotonic() - t0 < 0.05
+    assert page.waits == []
+
+
+def test_a_refusal_during_the_wait_ends_it_within_a_slice():
+    page = _GatedPage()
+    watch = _gate(page)
+    page.goto(LEDGERED)
+    page.during_wait[1] = lambda p: p.navigate(OFF)
     t0 = time.monotonic()
     netguard.wait_for_load(page, "domcontentloaded", 30000, watch)
-    assert time.monotonic() - t0 < 2
-    assert page.evaluated >= 1
+    assert len(page.waits) == 1
+    assert time.monotonic() - t0 < 0.5
+
+
+def test_a_same_document_navigation_does_not_unstall_the_wait():
+    # R15 HIGH: location.href = off-ledger (refused), then replaceState 50 ms
+    # later. Playwright fires framenavigated for it; the document is the same
+    # stalled one, and the open ran to its timeout.
+    page, watch = _stalled_page()
+    page.commit(LEDGERED + "/x")
+    t0 = time.monotonic()
+    netguard.wait_for_load(page, "domcontentloaded", 30000, watch)
+    assert time.monotonic() - t0 < 0.5
 
 
 def test_goto_commits_then_waits_without_stalling_on_a_refusal():
-    page = _GatedPage(ready="complete")
+    page = _GatedPage()
     watch = _gate(page)
     page.after_commit = lambda p: p.navigate(OFF)    # inline script, refused
     t0 = time.monotonic()
     assert netguard.goto(page, LEDGERED, "domcontentloaded", 30000, watch) == "RESP"
-    assert time.monotonic() - t0 < 2
+    assert time.monotonic() - t0 < 0.5
     assert page.gotos == [(LEDGERED, {"wait_until": "commit", "timeout": 30000})]
-    assert page.waits and page.waits[0][0] == "domcontentloaded"
-
-
-def test_interactive_is_not_loaded_even_in_a_stalled_document():
-    # "interactive" comes before deferred scripts and DOMContentLoaded.
-    page, watch = _stalled_page(ready="interactive", lifecycle_after=3)
-    netguard.wait_for_load(page, "domcontentloaded", 30000, watch)
-    assert len(page.waits) == 3
 
 
 def test_an_earlier_refusal_does_not_vouch_for_the_next_document():
-    # M1: act = [a refused click, goto Y]; Y sits at "interactive" for over a
-    # slice (deferred scripts). The goto must wait for Y's DOMContentLoaded.
-    page, watch = _stalled_page(ready="interactive", lifecycle_after=3)
+    # M1: act = [a refused click, goto Y]; Y loads slowly (deferred scripts).
+    # The goto must wait for Y's DOMContentLoaded.
+    page, watch = _stalled_page(lifecycle_after=3)
     netguard.goto(page, LEDGERED_Y, "domcontentloaded", 30000, watch)
     assert page.url == LEDGERED_Y and not watch.stalled
     assert len(page.waits) == 3
@@ -567,72 +589,40 @@ def test_an_earlier_refusal_does_not_vouch_for_the_next_document():
 
 def test_a_permitted_navigation_in_flight_is_waited_for():
     # M2: refusal on A, then a permitted navigation to B starts (slow first
-    # byte); A's readyState "complete" must not end a wait meant for B.
-    page, watch = _stalled_page(ready="complete", lifecycle_after=3)
+    # byte); the wait must follow B's lifecycle.
+    page, watch = _stalled_page(lifecycle_after=3)
     assert page.navigate(LEDGERED_Y) == "continue"   # B requested, not committed
     netguard.wait_for_load(page, "load", 30000, watch)
     assert len(page.waits) == 3
-    assert page.evaluated == 0
 
 
 def test_without_a_refusal_the_lifecycle_alone_decides():
-    page = _GatedPage(ready="complete")
+    page = _GatedPage()
     watch = _gate(page)
     page.goto(LEDGERED)
     with pytest.raises(_PWTimeoutError):
         netguard.wait_for_load(page, "domcontentloaded", 600, watch)
-    assert page.evaluated == 0
 
 
-@pytest.mark.parametrize("state,ready", [
-    ("domcontentloaded", "loading"),
-    ("load", "interactive"),
-    ("networkidle", "complete"),   # no readyState equivalent: no fallback
-])
-def test_a_stall_does_not_cut_a_wait_the_page_has_not_reached(state, ready):
-    page, watch = _stalled_page(ready=ready)
-    t0 = time.monotonic()
-    with pytest.raises(_PWTimeoutError):
-        netguard.wait_for_load(page, state, 600, watch)
-    assert time.monotonic() - t0 >= 0.5
-
-
-def test_a_document_replaced_under_the_probe_means_keep_waiting():
-    # L1: a permitted redirect commits during the readyState probe.
-    page, watch = _stalled_page(ready="complete")
-    page.evaluate_errors = [RuntimeError(_DESTROYED)]
-    netguard.wait_for_load(page, "domcontentloaded", 30000, watch)
-    assert page.evaluated == 2
-
-
-def test_a_commit_dispatched_during_the_probe_voids_its_answer():
-    # The probe may run on the next document: its "complete" vouches for
-    # nothing once a commit has cleared the stall.
-    page, watch = _stalled_page(ready="complete", lifecycle_after=3)
-    probe = page.evaluate
-    def evaluate(js, *a):
-        if page.url != LEDGERED_Y:
-            page.commit(LEDGERED_Y)
-        return probe(js, *a)
-    page.evaluate = evaluate
-    netguard.wait_for_load(page, "load", 30000, watch)
+def test_a_refusal_does_not_cut_a_networkidle_wait():
+    # chromium still reports networkidle for a stalled document (plain
+    # wait_for_load_state("networkidle") returned at 0.51 s, chromium-1248);
+    # cutting it would end an intercept's wait for the page's XHRs.
+    page, watch = _stalled_page(lifecycle_after=3)
+    netguard.wait_for_load(page, "networkidle", 30000, watch)
     assert len(page.waits) == 3
 
 
-def test_any_other_probe_failure_is_raised():
-    page, watch = _stalled_page(ready="complete")
-    page.evaluate_errors = [RuntimeError("Target page, context or browser has been closed")]
-    with pytest.raises(RuntimeError, match="closed"):
-        netguard.wait_for_load(page, "domcontentloaded", 30000, watch)
-
-
 def test_a_wait_failure_that_is_not_a_timeout_is_raised_at_once():
-    page, watch = _stalled_page()
+    page = _GatedPage()
+    watch = _gate(page)
+    page.goto(LEDGERED)
     page.wait_for_load_state = lambda state, timeout: (_ for _ in ()).throw(
         RuntimeError("Target page, context or browser has been closed"))
+    t0 = time.monotonic()
     with pytest.raises(RuntimeError):
         netguard.wait_for_load(page, "domcontentloaded", 30000, watch)
-    assert page.evaluated == 0
+    assert time.monotonic() - t0 < 0.5
 
 
 def test_a_navigation_refused_during_load_does_not_stall_intercept(monkeypatch):
@@ -652,7 +642,7 @@ def test_a_navigation_refused_during_load_does_not_stall_intercept(monkeypatch):
         def route(self, pattern, handler):
             holder["page"].handler = handler
         def new_page(self):
-            holder["page"] = Page(ready="complete")
+            holder["page"] = Page()
             holder["page"].after_commit = lambda p: holder.update(outcome=p.navigate(OFF))
             return holder["page"]
         def close(self):
@@ -675,10 +665,9 @@ def test_a_navigation_refused_during_load_does_not_stall_intercept(monkeypatch):
     t0 = time.monotonic()
     out = server.intercept(start, [{"type": "wait_for_load_state"}], [".*"], 20000,
                            {"urls": []})
-    assert time.monotonic() - t0 < 5
+    assert time.monotonic() - t0 < 2
     assert holder["outcome"] == "refused"
     assert out["blocked_navigation"] == OFF
-    assert len(holder["page"].waits) >= 2   # goto's wait and the action's, each bounded
 
 
 def test_no_predicate_keeps_navigation_ungated(guard):

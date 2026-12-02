@@ -162,28 +162,26 @@ def _frame_of(request):
 
 
 class LoadWatch:
-    """Is `page`'s current document stalled by a refused navigation?
+    """Was the last navigation of `page`'s main frame refused?
 
     A navigation refused while the document is still parsing leaves
-    chromium never sending that document's DOMContentLoaded or load (seen
-    on raw CDP in chromium-1248: no lifecycle event and no
-    domContentEventFired at all, though readyState reaches "complete").
-    `stalled` is set by a refusal of a navigation of `page`'s own main
-    frame and cleared by the next main-frame navigation that starts (the
-    guard sees its request) or commits (framenavigated). So it is tied to
-    one document with nothing in flight, never to a call: an earlier
-    refusal cannot vouch for a later document, and a permitted navigation
-    still loading is waited for like any other.
+    chromium never sending that document's DOMContentLoaded or load (raw
+    CDP, chromium-1248: no lifecycle event, no domContentEventFired).
+    `stalled` is fed by the guard alone: a refused navigation of `page`'s
+    own main frame sets it, a permitted one the guard sees start clears it.
+    A new document only arrives through a navigation the guard sees, so an
+    earlier refusal never vouches for a later document, and a permitted
+    navigation in flight is waited for like any other.
+
+    Page events are deliberately not used: Playwright fires framenavigated
+    for same-document navigations too (pushState, replaceState, #hash), and
+    the stalled document stays stalled through them (R15: an open ran to its
+    timeout). Nor is the document read: readyState is not a lifecycle event.
     """
 
     def __init__(self, page):
         self.page = page
         self.stalled = False
-        page.on("framenavigated", self._committed)
-
-    def _committed(self, frame) -> None:
-        if frame.parent_frame is None:
-            self.stalled = False
 
     def saw(self, request, refused: bool) -> None:
         """The guard decided on a top-level navigation."""
@@ -267,12 +265,15 @@ def install_request_guard(context, nav_allowed=None, on_blocked_nav=None,
     context.route("**/*", handler)
 
 
-# Load states a stalled document can be vouched for by readyState. Only
-# "complete": "interactive" is set BEFORE deferred and module scripts run
-# and before DOMContentLoaded fires (HTML "the end"), so it is not past
-# either. networkidle has no readyState equivalent.
+# The load states a refusal leaves unreported for good. networkidle is not
+# one: chromium still reports it for a stalled document (a plain
+# wait_for_load_state("networkidle") returned at 0.51 s, chromium-1248), and
+# cutting it short would end an intercept's wait for the page's XHRs.
 _STALL_STATES = ("domcontentloaded", "load")
-_LOAD_SLICE_MS = 250
+# Playwright's sync API cannot race a load-state wait against the guard's
+# refusal, so the wait runs in slices and reads the guard's flag between
+# them. A slice is a client-side wait, no round trip to the browser.
+_LOAD_SLICE_MS = 100
 
 
 def _is_timeout(e: Exception) -> bool:
@@ -282,28 +283,20 @@ def _is_timeout(e: Exception) -> bool:
     return type(e).__name__ == "TimeoutError"
 
 
-def _ready_state(page) -> str | None:
-    """document.readyState, or None while a navigation replaces the
-    document under the probe (keep waiting, as the lifecycle wait would)."""
-    try:
-        return page.evaluate("document.readyState")
-    except Exception as e:
-        if "Execution context was destroyed" in str(e):
-            return None
-        raise
-
-
 def wait_for_load(page, state: str, timeout_ms: int, watch: LoadWatch | None) -> None:
     """`page.wait_for_load_state(state)` that a refused navigation cannot stall.
 
-    The wait runs in short slices. Between slices, and only while `watch`
-    says the current document is stalled by a refusal with no navigation
-    since (LoadWatch), readyState "complete" counts as loaded: chromium
-    will send no lifecycle event for that document, and the page's own
-    readyState is the only witness left.
+    Ends at once, without waiting, whenever the guard's last decision on the
+    page's main frame was a refusal (LoadWatch): chromium will send that
+    document no DOMContentLoaded or load. The refusal may predate the call
+    (a click returns ~2 ms after the self-refusal of the page it opened).
+    Otherwise Playwright's lifecycle alone decides, so a permitted
+    navigation in flight is waited for.
     """
     deadline = time.monotonic() + timeout_ms / 1000
     while True:
+        if watch is not None and watch.stalled and state in _STALL_STATES:
+            return
         left = int((deadline - time.monotonic()) * 1000)
         try:
             page.wait_for_load_state(state, timeout=max(1, min(_LOAD_SLICE_MS, left)))
@@ -311,11 +304,6 @@ def wait_for_load(page, state: str, timeout_ms: int, watch: LoadWatch | None) ->
         except Exception as e:
             if not _is_timeout(e) or left <= _LOAD_SLICE_MS:
                 raise
-        if watch is not None and watch.stalled and state in _STALL_STATES:
-            # Re-read after the probe: a commit dispatched during it clears
-            # the stall, and readyState then belongs to a new document.
-            if _ready_state(page) == "complete" and watch.stalled:
-                return
 
 
 def goto(page, url: str, state: str, timeout_ms: int, watch: LoadWatch | None):
