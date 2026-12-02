@@ -451,6 +451,25 @@ def test_intercept_route_hands_legacy_none_and_a_bad_policy_empty():
     _assert(seen == [None, {}, {"urls": ["https://a.test/"]}], f"{seen}")
 
 
+# ---- capability: what the broker sizes against (docs §12.4 skew window) ----
+
+def test_health_advertises_the_nav_gate_cap_and_boot_identity():
+    url = f"http://127.0.0.1:{_srv_port}/health"
+    with urllib.request.urlopen(url) as r:
+        body, header = json.loads(r.read()), r.headers.get("X-Scraper-Boot")
+    _assert(body.get("nav_gate") is True, f"nav_gate: {body}")
+    _assert(body.get("policy_body_max_bytes") == server.MAX_POLICY_REQUEST_BYTES, f"{body}")
+    boot = body.get("boot_id")
+    _assert(isinstance(boot, str) and len(boot) == 32 and int(boot, 16) >= 0, f"boot_id {boot!r}")
+    _assert(header == boot, f"/health header {header!r} != boot_id {boot!r}")
+    # Every reply names the incarnation, so the broker notices a roll.
+    req = urllib.request.Request(f"http://127.0.0.1:{_srv_port}/session/open",
+                                 data=json.dumps({"url": "https://example.com/"}).encode(),
+                                 method="POST", headers={"Authorization": BEARER})
+    with urllib.request.urlopen(req) as r:
+        _assert(r.headers.get("X-Scraper-Boot") == boot, "POST reply lacks the boot header")
+
+
 # ---- the broker's policy fits the scraper's body cap (real client, real Handler) ----
 
 def _shop_link(page: int, i: int) -> str:

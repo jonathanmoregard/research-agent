@@ -95,6 +95,10 @@ SCRAPER_TIMEOUT_S = {
     "save_artifact": 135.0,
     "close": 135.0,
 }
+# Reading the scraper's capability (GET /health, once per scraper
+# incarnation) before an open/act/intercept: it fits inside the shim's
+# margin over the scraper wait (tests/test_broker.py).
+SCRAPER_HEALTH_TIMEOUT_S = 3.0
 # What the shims wait for the broker (mirrored in agent/shims; tested).
 SHIM_SCRAPER_TIMEOUT_S = {
     "render": 115.0,

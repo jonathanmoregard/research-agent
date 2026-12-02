@@ -9,12 +9,16 @@ POST /render
           or {"status": "error", "error": "<short reason>"}
 
 GET /health → {"status": "ok", "code", "code_on_disk", "stale",
-               "open_sessions", "pending_artifacts"}
+               "open_sessions", "pending_artifacts",
+               "boot_id", "nav_gate", "policy_body_max_bytes"}
     Unauthenticated. The drained roll (docs/egress-broker.md §12.3) reads
     it: `code` is the digest of the scraper code this process loaded,
     `code_on_disk` the same digest over the share now, `stale` their
     difference (the scraper checks its own code; root never hashes). It
-    restarts only at 0 open sessions and 0 un-pulled artifacts.
+    restarts only at 0 open sessions and 0 un-pulled artifacts. The broker
+    reads `nav_gate` and `policy_body_max_bytes` (the capability it sizes
+    open/act/intercept against) per `boot_id`, which every reply also
+    carries as the X-Scraper-Boot header.
 
 Per-request isolation: each call launches a fresh chromium process via
 Playwright and tears it down. No shared browser, no shared context. A
@@ -32,6 +36,7 @@ import os
 import re
 import sys
 import time
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -42,6 +47,9 @@ import digest
 # the loaded modules, so the roll restarts us; never the other way round.
 _CHECKOUT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _LOADED_DIGEST = digest.scraper_digest(_CHECKOUT)
+# This process's identity, on /health and as X-Scraper-Boot on every reply:
+# the broker re-reads the capability below when it changes (§12.4).
+_BOOT_ID = uuid.uuid4().hex
 
 from playwright.sync_api import Error as PWError
 from playwright.sync_api import sync_playwright
@@ -575,6 +583,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Scraper-Boot", _BOOT_ID)
         self.end_headers()
         self.wfile.write(data)
 
@@ -890,6 +899,12 @@ class Handler(BaseHTTPRequestHandler):
                 # Neither may boot the browser worker (or Playwright).
                 "open_sessions": open_session_count(),
                 "pending_artifacts": get_artifact_store().pending(),
+                # The capability the broker sizes its requests against. A
+                # scraper without these fields (main) has neither the nav
+                # gate nor the large policy body cap (docs §12.4).
+                "boot_id": _BOOT_ID,
+                "nav_gate": True,
+                "policy_body_max_bytes": MAX_POLICY_REQUEST_BYTES,
             })
             return
         m = _ARTIFACTS_PATH.match(self.path)

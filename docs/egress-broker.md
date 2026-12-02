@@ -2099,8 +2099,31 @@ would have come back "verified" without having been tested. Run T1 before trusti
     The security property is unaffected either way: it is preserved where it bites — on bound
     sessions, which refuse both another run and an unnamed caller — and is absolute under
     `contract`, where there is no route to open an unbound session at all.
-  - the old scraper ignores the new fields, so broker → old scraper works too (minus the nav
-    gate and binding until the scraper roll).
+  - broker → old scraper works too, minus the nav gate and binding until the scraper roll.
+    *Amended 2026-12-02 (R10):* "ignores the new fields" was not enough. Main's scraper caps
+    **every** body at 64 KiB, and a broker sizing `nav_policy` against the new 4 MiB cap broke
+    every open/act/intercept once a run's ledger passed ~300 URLs (400 `bad length`), which is
+    downtime in the skew window between a pin bump and the scraper VM's roll (up to 600 s plus
+    retries, in either order). So the scraper now advertises a closed capability on `/health`:
+    `nav_gate: true`, `policy_body_max_bytes: <int>` and `boot_id` (32 hex), with `boot_id` also
+    sent as `X-Scraper-Boot` on every reply. The broker (`scraper_proxy.Scraper.capability`)
+    reads it once per scraper incarnation, with a 3 s timeout
+    (`config.SCRAPER_HEALTH_TIMEOUT_S`). It reads it again when a reply names another boot, or
+    none, and after a connection failure. Then:
+    - **New scraper:** the policy is sized to the cap the scraper advertises (§4.1).
+    - **Old scraper** (no capability fields): no `nav_policy` and a body of at most 64 KiB, as a
+      legacy client sends. A larger body is refused at the broker as `request too large for the
+      scraper`. Log: `scraper nav-gate=absent`.
+    - **Unknown** (probe failed, or fields malformed): 502 `scraper unavailable`. The broker
+      never guesses: guessing "new" risks a 4 MiB body to a 64 KiB scraper, and guessing "old"
+      risks dropping the gate of a scraper that has one. Log: `scraper capability=unknown`.
+
+    **The skew window therefore works, but with no nav gate.** Closing that gap is an ordering
+    property on the nixos side: roll the scraper before the broker carries broker-token traffic,
+    and let the lane assert `scraper nav-gate=present` before the first broker browse.
+    `broker-only` (nixos-B) requires a rolled scraper: the broker's journal must show
+    `scraper nav-gate=present policy-body-max=<n>` and no `scraper nav-gate=absent` after the
+    flip.
 - **Broker:** only ever talked to by new code.
 
 **Matrix** (S = deployed state; columns are what is running):

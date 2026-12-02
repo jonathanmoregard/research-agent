@@ -46,6 +46,24 @@ class FakeTransport:
         return 404, b"{}"
 
 
+def new_scraper_health(boot: str, policy_max: int = urlpolicy.POLICY_REQUEST_MAX_BYTES) -> dict:
+    """This branch's scraper /health (scraper/server.py), capability fields."""
+    return {"status": "ok", "boot_id": boot, "nav_gate": True,
+            "policy_body_max_bytes": policy_max}
+
+
+# origin/main's scraper, as the broker meets it during the skew window
+# (§12.4): /health is {"status": "ok"} with no capability, no boot header,
+# and every body over 64 KiB is 400 "bad length" (main scraper/server.py
+# MAX_REQUEST_BYTES and _read_body). A faithful stand-in, not main's Handler:
+# the suite cannot import another commit's scraper hermetically.
+MAIN_SCRAPER_BODY_MAX = 64 * 1024
+
+
+def as_main_scraper(fake) -> None:
+    fake.boot, fake.health, fake.body_max = None, {"status": "ok"}, MAIN_SCRAPER_BODY_MAX
+
+
 class FakeScraper(http.server.ThreadingHTTPServer):
     """Scraper stub: records (path, body); replies from self.replies[path]."""
 
@@ -55,11 +73,38 @@ class FakeScraper(http.server.ThreadingHTTPServer):
         # path key -> seconds to stall before replying. Empty by default, so a
         # test that does not ask for a delay behaves exactly as before.
         self.delays: dict[str, float] = {}
+        # The scraper generation it plays. Default: this branch's scraper
+        # (nav gate, 4 MiB policy cap). as_main_scraper() makes it origin/main's.
+        self.boot: str | None = "b007" * 8
+        self.health: dict | None = new_scraper_health(self.boot)
+        self.body_max: int | None = None   # main: 400 "bad length" above it
+        self.health_gets = 0
         stub = self
 
         class H(http.server.BaseHTTPRequestHandler):
+            def _send(self, status, reply):
+                data = json.dumps(reply).encode()
+                self.send_response(status)
+                self.send_header("Content-Length", str(len(data)))
+                if stub.boot is not None:
+                    self.send_header("X-Scraper-Boot", stub.boot)
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self):
+                stub.health_gets += 1
+                if self.path != "/health" or stub.health is None:
+                    self._send(404, {"status": "error", "error": "not found"})
+                    return
+                self._send(200, stub.health)
+
             def do_POST(self):
                 n = int(self.headers.get("Content-Length", "0"))
+                if stub.body_max is not None and n > stub.body_max:
+                    # main's _read_body: refused on the header, body unread.
+                    self.close_connection = True
+                    self._send(400, {"status": "error", "error": "bad length"})
+                    return
                 body = json.loads(self.rfile.read(n) or b"{}")
                 stub.requests.append((self.path, body, self.headers.get("Authorization")))
                 key = self.path
@@ -68,11 +113,7 @@ class FakeScraper(http.server.ThreadingHTTPServer):
                 if key in stub.delays:
                     time.sleep(stub.delays[key])
                 status, reply = stub.replies.get(key, (200, {"status": "ok"}))
-                data = json.dumps(reply).encode()
-                self.send_response(status)
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
+                self._send(status, reply)
 
             def log_message(self, *a):
                 pass
@@ -672,21 +713,141 @@ def test_a_maximal_act_body_plus_a_full_ledger_fits_the_scraper_cap(env):
     assert len(body["nav_policy"]["urls"]) > 1  # still a useful snapshot
 
 
+@pytest.mark.parametrize("cap", [urlpolicy.POLICY_REQUEST_MAX_BYTES, 1024 * 1024])
 @pytest.mark.parametrize("payload", [
     {"run_id": RUN_A},
     {"actions": [{"type": "click", "target": {"selector": "ö" * 130_000}}], "run_id": RUN_A},
 ])
-def test_a_policy_that_uses_its_whole_room_still_fits(payload):
+def test_a_policy_that_uses_its_whole_room_still_fits(payload, cap):
     """By construction: a policy exactly as large as the room it is given,
-    added under its key, still leaves the body within the scraper cap."""
+    added under its key, still leaves the body within the cap the scraper
+    ADVERTISES (not the broker's own constant)."""
     class _Run:
         def nav_policy(self, extra, max_bytes):
             empty = len(json.dumps({"urls": [""], "templates": True}).encode())
             return {"urls": ["x" * (max_bytes - empty)], "templates": True}
 
-    scraper_proxy._with_nav_policy(_Run(), payload, [])
+    class _Scraper:
+        def capability(self):
+            return scraper_proxy.Capability(nav_gate=True, body_max=cap, boot_id="b" * 32)
+
+    scraper_proxy._with_nav_policy(_Scraper(), _Run(), payload, [])
     assert len(json.dumps(payload["nav_policy"]).encode()) > 0
-    assert len(json.dumps(payload).encode()) <= urlpolicy.POLICY_REQUEST_MAX_BYTES
+    assert len(json.dumps(payload).encode()) <= cap
+
+
+# --- the skew window (§12.4): broker on new code, scraper not yet rolled ---------
+
+def _three_policy_calls(env, tok, s):
+    env.scraper.replies["/intercept"] = (200, {"status": "ok", "captured": []})
+    env.scraper.requests.clear()
+    return [env.vm(tok, "/v1/scraper/session/open", {"url": "https://shop.example/"}),
+            env.vm(tok, s + "/act", {"actions": [{"type": "goto", "url": "https://shop.example/"}]}),
+            env.vm(tok, "/v1/scraper/intercept", {"url": "https://shop.example/"})]
+
+
+def test_a_main_scraper_gets_legacy_bodies_within_its_64k_cap(env, capsys):
+    """H: main's scraper 400s every body over 64 KiB, so a run past ~300
+    ledger URLs lost every open/act/intercept until the scraper rolled.
+    Against main, the broker sends what a legacy client sends: no policy."""
+    as_main_scraper(env.scraper)
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    env.app.registry.lookup(tok).harvest([_shop_link(i) for i in range(config.NAV_POLICY_MAX_URLS)])
+    replies = _three_policy_calls(env, tok, s)
+    assert [st for st, _ in replies] == [200, 200, 200], replies
+    assert [p.rsplit("/", 1)[-1] for p, _b, _a in env.scraper.requests] == \
+        ["open", "act", "intercept"]
+    for path, body, _a in env.scraper.requests:
+        assert "nav_policy" not in body, path
+        assert len(json.dumps(body).encode()) <= MAIN_SCRAPER_BODY_MAX, path
+    assert "scraper nav-gate=absent" in capsys.readouterr().err
+
+
+def test_a_body_too_large_for_a_main_scraper_is_refused_before_sending(env):
+    as_main_scraper(env.scraper)
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    env.scraper.requests.clear()
+    status, reply = env.vm(tok, s + "/act", {"actions": [
+        {"type": "click", "target": {"selector": "x" * 70_000}}]})
+    assert status == 400 and "too large" in reply["error"], reply
+    assert env.scraper.requests == []
+
+
+def test_a_new_scraper_is_sized_to_the_cap_it_advertises(env, capsys):
+    """LOW: sized against the deployed scraper's cap, not the broker's constant."""
+    advertised = 1024 * 1024
+    env.scraper.health = new_scraper_health(env.scraper.boot, advertised)
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    env.app.registry.lookup(tok).harvest([_shop_link(i) for i in range(config.NAV_POLICY_MAX_URLS)])
+    replies = _three_policy_calls(env, tok, s)
+    assert [st for st, _ in replies] == [200, 200, 200], replies
+    for path, body, _a in env.scraper.requests:
+        size = len(json.dumps(body).encode())
+        assert size <= advertised < size + 240, (path, size)
+        assert body["nav_policy"]["urls"][0] == "https://shop.example/", path
+    assert f"scraper nav-gate=present policy-body-max={advertised}" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("health", [
+    None,                                                     # /health 404
+    {"status": "ok", "nav_gate": "yes", "policy_body_max_bytes": 4194304, "boot_id": "b" * 32},
+    {"status": "ok", "nav_gate": True, "policy_body_max_bytes": True, "boot_id": "b" * 32},
+    {"status": "ok", "nav_gate": True, "policy_body_max_bytes": 10 ** 12, "boot_id": "b" * 32},
+    {"status": "ok", "nav_gate": True, "policy_body_max_bytes": 4194304},
+    {"status": "starting"},
+    ["not", "a", "dict"],
+])
+def test_an_unknown_scraper_capability_fails_closed(env, capsys, health):
+    """Never guess "new" and send 4 MiB, never guess "main" and drop the gate
+    of a scraper that might have one: an unreadable capability refuses."""
+    env.scraper.health = health
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    env.scraper.requests.clear()
+    status, reply = env.vm(tok, "/v1/scraper/session/open", {"url": "https://shop.example/"})
+    assert status == 502 and reply["error"] == "scraper unavailable", reply
+    assert env.scraper.requests == []
+    assert "scraper capability=unknown" in capsys.readouterr().err
+
+
+def test_the_capability_is_read_once_per_scraper_incarnation(env):
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    for _ in range(3):
+        assert env.vm(tok, s + "/act", {"actions": [{"type": "click", "target": {"ref": "e1"}}]})[0] == 200
+    assert env.scraper.health_gets == 1
+    # The scraper rolls to main (a rollback): its replies stop naming a boot.
+    # The reply that shows it drops the cache; the next call reads again.
+    as_main_scraper(env.scraper)
+    env.vm(tok, "/v1/scraper/render", {"url": "https://shop.example/"})
+    env.scraper.requests.clear()
+    assert env.vm(tok, s + "/act", {"actions": [{"type": "click", "target": {"ref": "e1"}}]})[0] == 200
+    assert env.scraper.health_gets == 2
+    assert "nav_policy" not in env.scraper.requests[-1][1]
+    # ...and rolls forward again: a new boot id, a new read, the gate is back.
+    env.scraper.boot = "c0de" * 8
+    env.scraper.health, env.scraper.body_max = new_scraper_health(env.scraper.boot), None
+    env.vm(tok, "/v1/scraper/render", {"url": "https://shop.example/"})
+    assert env.vm(tok, s + "/act", {"actions": [{"type": "click", "target": {"ref": "e1"}}]})[0] == 200
+    assert env.scraper.health_gets == 3
+    assert "nav_policy" in env.scraper.requests[-1][1]
+
+
+def test_a_connection_failure_drops_the_cached_capability(env):
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    assert env.scraper.health_gets == 1
+    client = env.app.scraper
+    live = client.base
+    with socket.socket() as sock:   # a port nobody listens on
+        sock.bind(("127.0.0.1", 0))
+        client.base = f"http://127.0.0.1:{sock.getsockname()[1]}"
+        assert env.vm(tok, "/v1/scraper/render", {"url": "https://shop.example/"})[0] == 502
+    client.base = live
+    assert env.vm(tok, s + "/act", {"actions": [{"type": "click", "target": {"ref": "e1"}}]})[0] == 200
+    assert env.scraper.health_gets == 2
 
 
 def test_prompt_url_and_its_encoded_form_share_one_ledger_key(env):
@@ -902,3 +1063,11 @@ def test_real_listeners_over_tcp_and_unix(env, tmp_path):
         for s in servers:
             s.shutdown()
             s.server_close()
+
+
+def test_the_capability_read_fits_the_shim_margin():
+    # A cold capability read precedes the scraper call; the shim must still
+    # see the broker's answer, never its own timeout.
+    for route in ("open", "act", "intercept"):
+        assert config.SCRAPER_TIMEOUT_S[route] + config.SCRAPER_HEALTH_TIMEOUT_S \
+            < config.SHIM_SCRAPER_TIMEOUT_S[route], route

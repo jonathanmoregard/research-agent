@@ -13,8 +13,11 @@ passes here first (docs/egress-broker.md §0.1, §3):
 from __future__ import annotations
 
 import json
+import re
+import threading
 import urllib.error
 import urllib.request
+from dataclasses import dataclass
 
 from broker import config
 from broker.runs import RouteError, Run, log
@@ -28,6 +31,41 @@ MAX_ACT_ACTIONS = 20
 _SID_CHARS = set("0123456789abcdef")
 
 
+# origin/main's scraper caps every body at 64 KiB and has no nav gate. The
+# broker meets it between a pin bump and the scraper VM's roll (§12.4).
+MAIN_SCRAPER_BODY_MAX = 64 * 1024
+_BOOT_RE = re.compile(r"[0-9a-f]{32}")
+
+
+@dataclass(frozen=True)
+class Capability:
+    """What the running scraper takes, read from its /health per incarnation.
+
+    nav_gate: it gates navigations against a sent nav_policy.
+    body_max: the largest open/act/intercept body it accepts.
+    boot_id:  its X-Scraper-Boot; "" for a scraper that predates this.
+    """
+
+    nav_gate: bool
+    body_max: int
+    boot_id: str
+
+
+def parse_capability(health) -> Capability | None:
+    """Closed reading of a /health body: this branch's scraper, main's, or
+    None (unknown, so the caller fails closed). Only the named fields count."""
+    if not isinstance(health, dict) or health.get("status") != "ok":
+        return None
+    if "nav_gate" not in health and "policy_body_max_bytes" not in health:
+        return Capability(nav_gate=False, body_max=MAIN_SCRAPER_BODY_MAX, boot_id="")
+    cap, boot = health.get("policy_body_max_bytes"), health.get("boot_id")
+    if health.get("nav_gate") is not True or not isinstance(cap, int) \
+            or not MAIN_SCRAPER_BODY_MAX <= cap <= 64 * 1024 * 1024 \
+            or not isinstance(boot, str) or not _BOOT_RE.fullmatch(boot):
+        return None
+    return Capability(nav_gate=True, body_max=cap, boot_id=boot)
+
+
 class Scraper:
     """HTTP client for the scraper API (host loopback hostfwd)."""
 
@@ -35,6 +73,34 @@ class Scraper:
                  token_file: str = config.SCRAPER_TOKEN_FILE):
         self.base = base
         self.token_file = token_file
+        self._cap: Capability | None = None
+        self._cap_lock = threading.Lock()
+
+    def capability(self) -> Capability:
+        """The scraper's capability, read once per incarnation: dropped when
+        a reply names another boot (or none) and on a connection failure.
+        Unreadable means RouteError 502, never a guess (§12.4)."""
+        with self._cap_lock:
+            if self._cap is None:
+                cap = None
+                try:
+                    with urllib.request.urlopen(  # nosec B310 - fixed http://127.0.0.1 base  # arftl-allow: suppression-marker
+                            self.base + "/health", timeout=config.SCRAPER_HEALTH_TIMEOUT_S) as resp:
+                        cap = parse_capability(json.loads(resp.read(64 * 1024)))
+                except (urllib.error.URLError, OSError, TimeoutError, ValueError):
+                    pass
+                if cap is None:
+                    log("scraper capability=unknown")
+                    raise RouteError(502, "scraper unavailable", "scraper_down")
+                log("scraper nav-gate=absent" if not cap.nav_gate else
+                    f"scraper nav-gate=present policy-body-max={cap.body_max}")
+                self._cap = cap
+            return self._cap
+
+    def _saw(self, boot: str | None) -> None:
+        with self._cap_lock:
+            if self._cap is not None and (boot or "") != self._cap.boot_id:
+                self._cap = None
 
     def _token(self) -> str:
         # Re-read per request: the host rotates it on demand.
@@ -59,9 +125,13 @@ class Scraper:
             # the model never supplies any part of it.
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # nosec B310 - fixed http://127.0.0.1 base  # arftl-allow: suppression-marker
                 status, raw = resp.status, resp.read(MAX_SCRAPER_REPLY_BYTES + 1)
+                self._saw(resp.headers.get("X-Scraper-Boot"))
         except urllib.error.HTTPError as e:
             status, raw = e.code, e.read(4096)
+            self._saw(e.headers.get("X-Scraper-Boot"))
         except (urllib.error.URLError, OSError, TimeoutError):
+            with self._cap_lock:
+                self._cap = None   # it may come back as another incarnation
             raise RouteError(502, "scraper unavailable", "scraper_down") from None
         if len(raw) > MAX_SCRAPER_REPLY_BYTES:
             raise RouteError(502, "scraper response too large", "scraper_error")
@@ -133,14 +203,23 @@ def _typed(run: Run, fills: list[str], keys: list[str]) -> int:
     return sum(len(t) for t in fills) + len(keys)
 
 
-def _with_nav_policy(run: Run, payload: dict, extra: list[str]) -> None:
-    """Add the nav_policy, sized to what `payload` itself leaves of the
-    scraper's body cap. Measured, not a fixed reserve: the broker accepts
-    act/intercept bodies up to MAX_BROWSER_BODY_BYTES, and `post` re-serializes
-    them with ensure_ascii, which can triple non-ASCII text. 64 bytes cover
-    the `, "nav_policy": ` key the policy is added under."""
-    room = urlpolicy.POLICY_REQUEST_MAX_BYTES - len(json.dumps(payload).encode()) - 64
-    payload["nav_policy"] = run.nav_policy(extra, room)
+def _with_nav_policy(scraper: Scraper, run: Run, payload: dict, extra: list[str]) -> None:
+    """Add the nav_policy, sized to what `payload` itself leaves of the body
+    cap the running scraper advertises. Measured, not a fixed reserve: the
+    broker accepts act/intercept bodies up to MAX_BROWSER_BODY_BYTES, and
+    `post` re-serializes them with ensure_ascii, which can triple non-ASCII
+    text. 64 bytes cover the `, "nav_policy": ` key the policy is added under.
+
+    A scraper without the nav gate (main, before its roll) gets what a legacy
+    client sends: no policy, within its 64 KiB cap (§12.4 skew window)."""
+    cap = scraper.capability()
+    size = len(json.dumps(payload).encode())
+    if not cap.nav_gate:
+        if size > cap.body_max:
+            raise RouteError(400, f"request too large for the scraper ({size} bytes, "
+                                  f"max {cap.body_max})", "bad_request")
+        return
+    payload["nav_policy"] = run.nav_policy(extra, cap.body_max - size - 64)
 
 
 def _harvest(run: Run, out: dict, texts: list[str]) -> None:
@@ -201,7 +280,7 @@ def intercept(scraper: Scraper, run: Run, req: dict) -> dict:
     run.spend_browser(len(actions), typed)
     payload = {"url": url, "actions": actions, "capture_patterns": patterns,
                "timeout_ms": timeout_ms, "run_id": run.run_id}
-    _with_nav_policy(run, payload, [url])
+    _with_nav_policy(scraper, run, payload, [url])
     status, out = scraper.post("/intercept", payload, config.SCRAPER_TIMEOUT_S["intercept"])
     out = _ok_or_raise(status, out)
     texts: list[str] = []
@@ -237,7 +316,7 @@ def session_open(scraper: Scraper, run: Run, req: dict) -> dict:
     run.spend_browser(1)
     payload = {"url": url, "viewport": viewport, "timeout_ms": timeout_ms,
                "run_id": run.run_id}
-    _with_nav_policy(run, payload, [url])
+    _with_nav_policy(scraper, run, payload, [url])
     status, out = scraper.post("/session/open", payload, config.SCRAPER_TIMEOUT_S["open"])
     out = _ok_or_raise(status, out)
     sid = out.get("session_id")
@@ -286,7 +365,7 @@ def session_act(scraper: Scraper, run: Run, sid: str, req: dict, owner_of) -> di
     run.spend("browse")
     run.spend_browser(len(actions), typed, drags, xy)
     payload = {"actions": actions, "run_id": run.run_id}
-    _with_nav_policy(run, payload, gotos)
+    _with_nav_policy(scraper, run, payload, gotos)
     status, out = scraper.post(f"/session/{sid}/act", payload, config.SCRAPER_TIMEOUT_S["act"])
     if status == 502 and "unknown or expired session" in str(out.get("error", "")):
         with run.lock:
