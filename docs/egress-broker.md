@@ -2142,10 +2142,15 @@ would have come back "verified" without having been tested. Run T1 before trusti
       never guesses: guessing "new" risks a 4 MiB body to a 64 KiB scraper, and guessing "old"
       risks dropping the gate of a scraper that has one. Log: `scraper capability=unknown`.
 
-    **The skew window therefore works, but with no nav gate.** Closing that gap is an ordering
-    property on the nixos side: roll the scraper before the broker carries broker-token traffic,
-    and let the lane assert `scraper nav-gate=present` before the first broker browse.
-    `broker-only` (nixos-B) requires a rolled scraper: the broker's journal must show
+    **The skew window therefore works, but with no nav gate** (the same exposure as main, which
+    has none). The nixos roll orders the research VM's *roll* after the scraper's, which keeps
+    the window short in the common case, but it does not close it: any other start of the
+    research VM (its healthcheck watchdog, `Restart=always`, an operator restart, a host boot)
+    boots the new guest whatever the scraper runs. The broker tolerates that skew by design, and
+    the nixos-config lane drives it (a watchdog-style restart while the scraper roll is held,
+    322-URL ledgers, zero failed calls, `scraper nav-gate=absent` only inside that window).
+    `broker-only` (nixos-B) requires a rolled scraper: G3 refuses while the scraper's booted code
+    is not current, and the broker's journal must show
     `scraper nav-gate=present policy-body-max=<n>` and no `scraper nav-gate=absent` after the
     flip.
 - **Broker:** only ever talked to by new code.
