@@ -316,7 +316,7 @@ _RESPONSE_POLL_MS = 100
 def _do_action(page, action: dict, default_timeout_ms: int,
                seen_urls: list[str] | None = None,
                deadline: float | None = None,
-               refused: list[str] | None = None) -> None:
+               watch: netguard.LoadWatch | None = None) -> None:
     """Apply one action. Raises Playwright errors on failure — the caller
     catches them and returns a structured error to the API client.
 
@@ -343,8 +343,7 @@ def _do_action(page, action: dict, default_timeout_ms: int,
     elif t == "wait_for_load_state":
         # A navigation refused during the goto can leave the lifecycle
         # event unreported for good (netguard.wait_for_load).
-        netguard.wait_for_load(page, action.get("state", "domcontentloaded"), timeout,
-                               refused if refused is not None else [])
+        netguard.wait_for_load(page, action.get("state", "domcontentloaded"), timeout, watch)
     elif t == "wait_for_timeout_ms":
         page.wait_for_timeout(min(int(action.get("ms", 1000)), timeout))
     elif t == "wait_for_response":
@@ -417,6 +416,7 @@ def intercept(
                 service_workers="block",
             )
             page = ctx.new_page()
+            watch = netguard.LoadWatch(page)
             # Top-level navigations (clicks, submits, JS) are gated against
             # the run's snapshot; see sessions.nav_predicate.
             install_request_guard(
@@ -424,6 +424,7 @@ def intercept(
                 nav_allowed=None if nav_policy is None else nav_predicate(
                     url, lambda: ledger, lambda: page.url),
                 on_blocked_nav=blocked_navs.append,
+                watch=watch,
             )
 
             def on_response(response):
@@ -471,10 +472,10 @@ def intercept(
                 # stays inside timeout_ms (plus browser launch/teardown).
                 deadline = time.monotonic() + timeout_ms / 1000
                 resp = netguard.goto(page, urlpolicy.without_fragment(url), "domcontentloaded",
-                                     timeout_ms, blocked_navs)
+                                     timeout_ms, watch)
                 _refuse_blocked_hop(resp, page.url)
                 for action in actions:
-                    _do_action(page, action, timeout_ms, seen_urls, deadline, blocked_navs)
+                    _do_action(page, action, timeout_ms, seen_urls, deadline, watch)
                 # A click/submit may have navigated (and redirected) too.
                 _refuse_blocked_hop(None, page.url)
                 out = {

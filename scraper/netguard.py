@@ -146,14 +146,56 @@ def _main_frame_navigation(request) -> bool:
     new top-level window."""
     if not request.is_navigation_request():
         return False
-    try:
-        frame = request.frame
-    except Exception:
+    frame = _frame_of(request)
+    if frame is None:
         return request.service_worker is None
     return frame.parent_frame is None
 
 
-def install_request_guard(context, nav_allowed=None, on_blocked_nav=None) -> None:
+def _frame_of(request):
+    """`request.frame`, or None where Playwright has none to give: a
+    service worker's request, or a popup's first navigation."""
+    try:
+        return request.frame
+    except Exception:
+        return None
+
+
+class LoadWatch:
+    """Is `page`'s current document stalled by a refused navigation?
+
+    A navigation refused while the document is still parsing leaves
+    chromium never sending that document's DOMContentLoaded or load (seen
+    on raw CDP in chromium-1248: no lifecycle event and no
+    domContentEventFired at all, though readyState reaches "complete").
+    `stalled` is set by a refusal of a navigation of `page`'s own main
+    frame and cleared by the next main-frame navigation that starts (the
+    guard sees its request) or commits (framenavigated). So it is tied to
+    one document with nothing in flight, never to a call: an earlier
+    refusal cannot vouch for a later document, and a permitted navigation
+    still loading is waited for like any other.
+    """
+
+    def __init__(self, page):
+        self.page = page
+        self.stalled = False
+        page.on("framenavigated", self._committed)
+
+    def _committed(self, frame) -> None:
+        if frame.parent_frame is None:
+            self.stalled = False
+
+    def saw(self, request, refused: bool) -> None:
+        """The guard decided on a top-level navigation."""
+        frame = _frame_of(request)
+        # Frameless (a popup's first navigation) or another page's: not
+        # this document.
+        if frame is not None and frame.page is self.page:
+            self.stalled = refused
+
+
+def install_request_guard(context, nav_allowed=None, on_blocked_nav=None,
+                          watch: LoadWatch | None = None) -> None:
     """Abort every request from `context` whose destination is blocked.
 
     With `nav_allowed` (a URL -> bool predicate, the run's provenance gate),
@@ -180,7 +222,10 @@ def install_request_guard(context, nav_allowed=None, on_blocked_nav=None) -> Non
             route.continue_()
             return
         if nav_allowed is not None and _main_frame_navigation(route.request):
-            if route.request.method != "GET" or not nav_allowed(url):
+            refused = route.request.method != "GET" or not nav_allowed(url)
+            if watch is not None:
+                watch.saw(route.request, refused)
+            if refused:
                 if on_blocked_nav is not None:
                     try:
                         on_blocked_nav(url)
@@ -222,9 +267,11 @@ def install_request_guard(context, nav_allowed=None, on_blocked_nav=None) -> Non
     context.route("**/*", handler)
 
 
-# document.readyState values at or past each load state. networkidle has no
-# readyState equivalent, so it gets no fallback.
-_READY_STATES = {"domcontentloaded": ("interactive", "complete"), "load": ("complete",)}
+# Load states a stalled document can be vouched for by readyState. Only
+# "complete": "interactive" is set BEFORE deferred and module scripts run
+# and before DOMContentLoaded fires (HTML "the end"), so it is not past
+# either. networkidle has no readyState equivalent.
+_STALL_STATES = ("domcontentloaded", "load")
 _LOAD_SLICE_MS = 250
 
 
@@ -235,16 +282,25 @@ def _is_timeout(e: Exception) -> bool:
     return type(e).__name__ == "TimeoutError"
 
 
-def wait_for_load(page, state: str, timeout_ms: int, refused: list) -> None:
+def _ready_state(page) -> str | None:
+    """document.readyState, or None while a navigation replaces the
+    document under the probe (keep waiting, as the lifecycle wait would)."""
+    try:
+        return page.evaluate("document.readyState")
+    except Exception as e:
+        if "Execution context was destroyed" in str(e):
+            return None
+        raise
+
+
+def wait_for_load(page, state: str, timeout_ms: int, watch: LoadWatch | None) -> None:
     """`page.wait_for_load_state(state)` that a refused navigation cannot stall.
 
-    A navigation refused while the page is still parsing (an inline script
-    setting `location`) leaves chromium never reporting that document's
-    DOMContentLoaded or load to Playwright: readyState reaches "complete",
-    the lifecycle event never comes, and a plain wait runs to its timeout
-    (verified in chromium-1248). So the wait runs in short slices, and once
-    anything was refused (`refused`, the guard's on_blocked_nav list) the
-    page's own readyState also counts as loaded.
+    The wait runs in short slices. Between slices, and only while `watch`
+    says the current document is stalled by a refusal with no navigation
+    since (LoadWatch), readyState "complete" counts as loaded: chromium
+    will send no lifecycle event for that document, and the page's own
+    readyState is the only witness left.
     """
     deadline = time.monotonic() + timeout_ms / 1000
     while True:
@@ -255,18 +311,20 @@ def wait_for_load(page, state: str, timeout_ms: int, refused: list) -> None:
         except Exception as e:
             if not _is_timeout(e) or left <= _LOAD_SLICE_MS:
                 raise
-        if refused and state in _READY_STATES:
-            if page.evaluate("document.readyState") in _READY_STATES[state]:
+        if watch is not None and watch.stalled and state in _STALL_STATES:
+            # Re-read after the probe: a commit dispatched during it clears
+            # the stall, and readyState then belongs to a new document.
+            if _ready_state(page) == "complete" and watch.stalled:
                 return
 
 
-def goto(page, url: str, state: str, timeout_ms: int, refused: list):
+def goto(page, url: str, state: str, timeout_ms: int, watch: LoadWatch | None):
     """`page.goto(url, wait_until=state)` that a refused navigation cannot
     stall (see wait_for_load). Returns the navigation's response."""
     start = time.monotonic()
     resp = page.goto(url, wait_until="commit", timeout=timeout_ms)
     left = timeout_ms - int((time.monotonic() - start) * 1000)
-    wait_for_load(page, state, max(1, left), refused)
+    wait_for_load(page, state, max(1, left), watch)
     return resp
 
 

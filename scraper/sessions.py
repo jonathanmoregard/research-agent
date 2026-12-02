@@ -288,7 +288,7 @@ class SessionForbidden(RuntimeError):
 
 class _Session:
     __slots__ = ("browser", "context", "page", "last_used", "snapshot_refs_ok",
-                 "run_id", "viewport", "nav_ledger", "blocked_navs")
+                 "run_id", "viewport", "nav_ledger", "blocked_navs", "load_watch")
 
     def __init__(self, browser, context, page, run_id: str = "",
                  viewport: dict | None = None):
@@ -299,6 +299,7 @@ class _Session:
         self.viewport = viewport or dict(DEFAULT_VIEWPORT)
         self.nav_ledger = urlpolicy.Ledger()
         self.blocked_navs: list[str] = []
+        self.load_watch: netguard.LoadWatch | None = None
 
 
 def _refuse_blocked(page, resp) -> None:
@@ -471,14 +472,16 @@ class BrowserWorker(threading.Thread):
             # Inside the try so a failure here still closes the browser.
             # Gated or not is fixed here, for the session's life: an act
             # without a policy keeps the last snapshot, it cannot ungate.
+            s.load_watch = netguard.LoadWatch(page)
             install_request_guard(
                 context,
                 nav_allowed=None if policy is None else nav_predicate(
                     cmd["url"], lambda: s.nav_ledger, lambda: s.page.url),
                 on_blocked_nav=s.blocked_navs.append,
+                watch=s.load_watch,
             )
             resp = netguard.goto(page, urlpolicy.without_fragment(cmd["url"]), "domcontentloaded",
-                                 int(cmd.get("timeout_ms") or 30000), s.blocked_navs)
+                                 int(cmd.get("timeout_ms") or 30000), s.load_watch)
             _refuse_blocked(page, resp)
             out = self._observe(s)
         except Exception:
@@ -540,7 +543,7 @@ class BrowserWorker(threading.Thread):
         page = s.page
         if t == "goto":
             netguard.goto(page, urlpolicy.without_fragment(a["url"]), "domcontentloaded",
-                          timeout, s.blocked_navs)
+                          timeout, s.load_watch)
         elif t == "click":
             loc = self._locator(s, a["target"])
             if loc is not None:

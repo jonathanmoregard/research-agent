@@ -44,6 +44,7 @@ class _FakePage:
         self.url = "https://x.test/"
     def goto(self, url, **kw): self.calls.append(("goto", url)); self.url = url
     def wait_for_load_state(self, state, **kw): pass
+    def on(self, event, cb): pass
     def title(self): return "fake title"
     def screenshot(self, **kw): self.calls.append(("screenshot", kw)); return b"\x89PNG-fake"
     def click(self, sel, **kw): self.calls.append(("click", sel))
@@ -520,34 +521,68 @@ _PWTimeoutError = type("TimeoutError", (Exception,), {})  # playwright's, by nam
 
 
 class _StallPage(_FakePage):
+    """Navigations go through the installed route handler; a permitted one
+    commits (framenavigated). The load-state wait resolves on call number
+    `lifecycle_after`, or never (None), and readyState is `ready`."""
     def __init__(self, ctx):
         super().__init__()
         self.ctx = ctx
+        self.main_frame = type("_Frame", (), {"parent_frame": None, "page": self})()
+        self.listeners = []
         self.lifecycle_waits = 0
-    def goto(self, url, **kw):
-        super().goto(url, **kw)
-        # The document's inline script navigates off-ledger during parse.
-        r = _nav_route("https://evil.test/?k=ONLOAD")
+        self.lifecycle_after = None
+        self.ready = "complete"
+        self.inline_nav = "https://evil.test/?k=ONLOAD"   # the document's inline script
+    def on(self, event, cb):
+        if event == "framenavigated":
+            self.listeners.append(cb)
+    def navigate(self, url):
+        r = _nav_route(url, page=self)
         self.ctx.routed[1](r)
         self.ctx.refusals.append(r.result)
+        return r.result
+    def goto(self, url, **kw):
+        if self.navigate(url) != ("continue",):
+            raise RuntimeError("net::ERR_ABORTED")
+        super().goto(url, **kw)
+        for cb in self.listeners:
+            cb(self.main_frame)
+        if self.inline_nav:
+            self.navigate(self.inline_nav)
     def wait_for_load_state(self, state, timeout=None, **kw):
         self.lifecycle_waits += 1
+        if self.lifecycle_after is not None and self.lifecycle_waits >= self.lifecycle_after:
+            return
         time.sleep(timeout / 1000)
         raise _PWTimeoutError(f"Timeout {timeout}ms exceeded.")
     def evaluate(self, js, *a):
-        return "complete" if js == "document.readyState" else []
+        return self.ready if js == "document.readyState" else []
+
+
+class _StallLocator(_FakeLocator):
+    def click(self, **kw):
+        super().click(**kw)
+        self.page.navigate("https://evil.test/?k=CLICK")   # refused, page stays
 
 
 class _StallContext(_FakeContext):
     def __init__(self): self.refusals = []
-    def new_page(self): return _StallPage(self)
+    def new_page(self):
+        page = _StallPage(self)
+        page.locator = lambda sel: _StallLocator(page, sel)
+        return page
 
 
 class _StallBrowser(_FakeBrowser):
     def new_context(self, **kw): return _StallContext()
 
 
-def test_a_navigation_refused_during_load_does_not_stall_open_or_act_goto():
+_ABORTED, _CONTINUE = ("abort", ("aborted",)), ("continue",)
+
+
+def test_a_navigation_refused_during_load_does_not_stall_open_or_act_goto(monkeypatch):
+    import netguard
+    monkeypatch.setattr(netguard, "is_blocked_host", lambda h: False)  # hermetic: no DNS
     w = BrowserWorker(browser_factory=_StallBrowser, idle_ttl_s=9999)
     w.start()
     try:
@@ -556,7 +591,7 @@ def test_a_navigation_refused_during_load_does_not_stall_open_or_act_goto():
                         "nav_policy": {"urls": []}, "timeout_ms": 20000})
         _assert(time.monotonic() - t0 < 5, f"open stalled {time.monotonic() - t0:.1f}s")
         s = w._sessions[out["session_id"]]
-        _assert(s.context.refusals == [("abort", ("aborted",))], f"{s.context.refusals}")
+        _assert(s.context.refusals == [_CONTINUE, _ABORTED], f"{s.context.refusals}")
         t0 = time.monotonic()
         out = w.submit({"op": "act", "session_id": out["session_id"], "run_id": RUN,
                         "timeout_ms": 20000, "nav_policy": {"urls": ["https://shop.test/q"]},
@@ -564,6 +599,32 @@ def test_a_navigation_refused_during_load_does_not_stall_open_or_act_goto():
         _assert(time.monotonic() - t0 < 5, f"act goto stalled {time.monotonic() - t0:.1f}s")
         _assert(out.get("blocked_navigation") == "https://evil.test/?k=ONLOAD", f"{out.keys()}")
         _assert(s.page.lifecycle_waits >= 2, "the lifecycle wait was skipped, not bounded")
+    finally:
+        w.shutdown()
+
+
+def test_an_earlier_refusal_does_not_vouch_for_the_act_goto(monkeypatch):
+    # M1: act = [a refused click, goto Y]. Y's deferred scripts keep it at
+    # "interactive" past a slice; the goto must still wait for Y's own
+    # DOMContentLoaded, not take the click's refusal as Y's stall.
+    import netguard
+    monkeypatch.setattr(netguard, "is_blocked_host", lambda h: False)
+    w = BrowserWorker(browser_factory=_StallBrowser, idle_ttl_s=9999)
+    w.start()
+    try:
+        sid = w.submit({"op": "open", "url": "https://shop.test/p", "run_id": RUN,
+                        "nav_policy": {"urls": []}, "timeout_ms": 20000})["session_id"]
+        s = w._sessions[sid]
+        s.page.inline_nav = None              # Y has no inline navigation
+        s.page.ready = "interactive"
+        s.page.lifecycle_waits, s.page.lifecycle_after = 0, 3
+        out = w.submit({"op": "act", "session_id": sid, "run_id": RUN, "timeout_ms": 20000,
+                        "nav_policy": {"urls": ["https://shop.test/y"]},
+                        "actions": [{"type": "click", "target": {"selector": "a"}},
+                                    {"type": "goto", "url": "https://shop.test/y"}]})
+        _assert(out.get("blocked_navigation") == "https://evil.test/?k=CLICK", f"{out.keys()}")
+        _assert(s.page.lifecycle_waits == 3,
+                f"goto returned before Y's DOMContentLoaded ({s.page.lifecycle_waits} waits)")
     finally:
         w.shutdown()
 
@@ -640,6 +701,7 @@ def test_route_handler_admits_the_chromium_encoded_entry_navigation(monkeypatch)
 
             class _Frame:
                 parent_frame = None
+                page = None
 
             class _Req:
                 url, method, frame = wire, "GET", _Frame()
@@ -667,7 +729,7 @@ def test_route_handler_admits_the_chromium_encoded_entry_navigation(monkeypatch)
 _CROSS = "https://other-site.test/article?id=7"
 
 
-def _nav_route(url, method="GET"):
+def _nav_route(url, method="GET", page=None):
     class _Frame:
         parent_frame = None
 
@@ -677,6 +739,7 @@ def _nav_route(url, method="GET"):
 
     req = _Req()
     req.url, req.method = url, method
+    req.frame.page = page
 
     class _Route:
         request = req
