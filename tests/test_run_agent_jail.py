@@ -28,6 +28,7 @@ import os
 import shutil
 import stat
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -594,11 +595,18 @@ def test_every_bind_outside_the_writable_set_is_read_only(jail, provider):
 # codex not installed (8), no Codex auth (9), a failed snapshot or config
 # copy. TMPDIR points at a private dir so every leftover is this run's.
 
-def _private_tmpdir(tmp_path):
-    d = tmp_path / "tmpdir"
-    d.mkdir()
-    assert str(d).startswith("/tmp/"), "run-agent.sh refuses dirs outside /tmp"
-    return d
+@pytest.fixture
+def private_tmpdir():
+    """An empty TMPDIR under /tmp for one run-agent.sh call, so its leftovers
+    can be counted. Made under /tmp explicitly, not under pytest's tmp_path:
+    run-agent.sh refuses per-call dirs outside /tmp (guest disk, never a
+    host-visible share), and tmp_path follows the caller's TMPDIR, which on
+    a GitHub runner is /home/runner/work/_temp."""
+    d = Path(tempfile.mkdtemp(prefix="run-agent-leaks-", dir="/tmp"))
+    yield d
+    for n in os.listdir(d):  # a failed case may leave a read-only tree
+        _make_writable(d / n)
+    shutil.rmtree(d)
 
 
 def _leftovers(d):
@@ -637,8 +645,8 @@ def _agent_without(tmp_path, name):
     "mcp-json-missing", "snapshot-source-missing", "snapshot-copy-fails-midway",
     "normal",
 ])
-def test_no_exit_path_leaves_a_per_call_dir_behind(jail, tmp_path, case):
-    td = _private_tmpdir(tmp_path)
+def test_no_exit_path_leaves_a_per_call_dir_behind(jail, tmp_path, private_tmpdir, case):
+    td = private_tmpdir
     extra = {"TMPDIR": str(td)}
     provider, drop, want_rc = "claude", (), 0
     if case == "codex-not-installed":
