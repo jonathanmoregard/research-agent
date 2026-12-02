@@ -1257,18 +1257,24 @@ def test_the_secret_guard_catches_a_key_built_elsewhere(injected):
 
 # --- a registration is never left behind (round 6) ----------------------------------
 
+class _PayloadBoom(RuntimeError):
+    pass
+
+
+def _payload_boom(*_a, **_k):
+    raise _PayloadBoom("payload-boom detail that must not surface")
+
+
 def test_a_payload_failure_after_registration_deregisters(dial, monkeypatch, tmp_path):
     """The payload is built after the broker issued a token. If building it
-    raises (here: a non-UTF-8 credentials file, which the loader does not
-    catch), the run must still be deregistered — not held at the broker for
-    its TTL — and the error must propagate unchanged."""
-    creds = tmp_path / "credentials.json"
-    creds.write_bytes(b"\xff\xfe not utf-8")
-    monkeypatch.setattr(server, "_CLAUDE_CREDENTIALS_PATH", creds)
+    raises (here: the secret resolver fails unexpectedly), the run must still
+    be deregistered — not held at the broker for its TTL — and the error must
+    propagate unchanged."""
+    monkeypatch.setattr(server, "_resolve_secret", _payload_boom)
     dial.era.write_text("legacy-ok\n")
     b = dial.broker()
     try:
-        with pytest.raises(UnicodeDecodeError):
+        with pytest.raises(_PayloadBoom):
             dial.run()
     finally:
         b.shutdown()
@@ -1316,9 +1322,7 @@ def test_research_reports_a_payload_failure_opaquely_and_deregisters(dial, monke
                                                                     tmp_path):
     """The same failure seen from the tool: the opaque invocation error, no
     exception text, and the broker run already released."""
-    creds = tmp_path / "credentials.json"
-    creds.write_bytes(b"\xff\xfe not utf-8")
-    monkeypatch.setattr(server, "_CLAUDE_CREDENTIALS_PATH", creds)
+    monkeypatch.setattr(server, "_resolve_secret", _payload_boom)
     monkeypatch.setattr(server, "REPORTS_DIR", tmp_path / "reports")
     (tmp_path / "reports").mkdir()
 
@@ -1339,7 +1343,7 @@ def test_research_reports_a_payload_failure_opaquely_and_deregisters(dial, monke
     finally:
         b.shutdown()
     assert out["status"] == "error" and out["error"] == "agent invocation failed", out
-    assert "utf" not in json.dumps(out).lower()
+    assert "payload-boom" not in json.dumps(out).lower()
     posts = [p for m, p, _ in b.requests if m == "POST"]
     deletes = [p for m, p, _ in b.requests if m == "DELETE"]
     assert posts and len(deletes) == len(posts), b.requests

@@ -121,6 +121,24 @@ def test_non_dict_creds_shapes_do_not_raise(fresh_server, tmp_path, monkeypatch,
     assert fresh_server._load_claude_credentials_token() is None
 
 
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'\xff\xfe{"claudeAiOauth": {"accessToken": "t"}}',   # not UTF-8
+        b'{"claudeAiOauth": {"accessToken": "\xc3"}}',          # truncated sequence
+    ],
+)
+def test_undecodable_creds_file_returns_none(fresh_server, tmp_path, monkeypatch, raw):
+    """The docstring promises None on any error: a corrupt file must fall
+    through to the next source, never raise out of _secrets()."""
+    creds = tmp_path / ".credentials.json"
+    creds.write_bytes(raw)
+    creds.chmod(0o600)
+    monkeypatch.setattr(fresh_server, "_CLAUDE_CREDENTIALS_PATH", creds)
+    assert fresh_server._load_claude_credentials_token() is None
+    assert fresh_server._secrets().get("claude-token") is None
+
+
 def test_token_reresolved_per_call_picks_up_login_refresh(fresh_server, tmp_path, monkeypatch):
     creds = tmp_path / ".credentials.json"
     _write_creds(creds, "old-token")

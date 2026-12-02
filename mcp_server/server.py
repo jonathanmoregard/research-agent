@@ -356,6 +356,10 @@ def _load_claude_credentials_token() -> str | None:
         with os.fdopen(fd, "r", encoding="utf-8") as f:
             fd = -1
             data = f.read(16 * 1024 + 1)
+    except (OSError, UnicodeError):
+        # A half-written or corrupt file (not UTF-8), or a read error, is
+        # "no token here": fall through to the next source, never raise.
+        return None
     finally:
         if fd >= 0:
             os.close(fd)
@@ -407,7 +411,7 @@ def _load_codex_auth_json() -> str | None:
         with os.fdopen(fd, "r", encoding="utf-8") as f:
             fd = -1
             raw = f.read(max_bytes + 1)
-    except UnicodeError:
+    except (OSError, UnicodeError):
         return None
     finally:
         if fd >= 0:
