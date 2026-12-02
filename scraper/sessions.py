@@ -21,6 +21,7 @@ import time
 import uuid
 
 import urlpolicy
+import netguard
 from netguard import blocked_hop, install_request_guard
 from urlpolicy import press_key_error, typed_text_error
 
@@ -476,8 +477,8 @@ class BrowserWorker(threading.Thread):
                     cmd["url"], lambda: s.nav_ledger, lambda: s.page.url),
                 on_blocked_nav=s.blocked_navs.append,
             )
-            resp = page.goto(urlpolicy.without_fragment(cmd["url"]), wait_until="domcontentloaded",
-                             timeout=int(cmd.get("timeout_ms") or 30000))
+            resp = netguard.goto(page, urlpolicy.without_fragment(cmd["url"]), "domcontentloaded",
+                                 int(cmd.get("timeout_ms") or 30000), s.blocked_navs)
             _refuse_blocked(page, resp)
             out = self._observe(s)
         except Exception:
@@ -538,8 +539,8 @@ class BrowserWorker(threading.Thread):
         t = a["type"]
         page = s.page
         if t == "goto":
-            page.goto(urlpolicy.without_fragment(a["url"]), wait_until="domcontentloaded",
-                      timeout=timeout)
+            netguard.goto(page, urlpolicy.without_fragment(a["url"]), "domcontentloaded",
+                          timeout, s.blocked_navs)
         elif t == "click":
             loc = self._locator(s, a["target"])
             if loc is not None:

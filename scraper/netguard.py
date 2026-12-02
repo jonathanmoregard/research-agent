@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import ipaddress
 import socket
+import time
 from urllib.parse import urlparse
 
 BLOCKED_NETS = [
@@ -134,13 +135,22 @@ def _browser_internal(url: str) -> bool:
 
 
 def _main_frame_navigation(request) -> bool:
-    try:
-        if not request.is_navigation_request():
-            return False
-        return request.frame.parent_frame is None
-    except Exception:
-        # Service-worker and other frameless requests are not navigations.
+    """True for a top-level navigation, which the nav gate checks.
+
+    Fails closed. `request.frame` raises not only for a service worker's
+    request but also for a navigation issued before its frame's page exists:
+    a popup's first navigation (window.open, noopener, <a target=_blank>,
+    <form target=_blank>, POST included). Reading that as "not a navigation"
+    let every popup past the gate (verified in real chromium), so a frameless
+    navigation that no service worker made counts as top-level: a popup IS a
+    new top-level window."""
+    if not request.is_navigation_request():
         return False
+    try:
+        frame = request.frame
+    except Exception:
+        return request.service_worker is None
+    return frame.parent_frame is None
 
 
 def install_request_guard(context, nav_allowed=None, on_blocked_nav=None) -> None:
@@ -151,7 +161,7 @@ def install_request_guard(context, nav_allowed=None, on_blocked_nav=None) -> Non
     `location` changes, form submits — and only GET navigations pass: a
     form POST would carry whatever the agent typed to the page's server.
     `on_blocked_nav(url)` is told about each refused navigation. A
-    refused navigation is answered locally with 204, so the page stays put.
+    refused navigation is aborted as ERR_ABORTED, so the page stays put.
 
     Subresources and iframes stay ungated. That is NOT because they are
     harmless: once the agent has typed into a page, that page's script can
@@ -175,7 +185,7 @@ def install_request_guard(context, nav_allowed=None, on_blocked_nav=None) -> Non
                     try:
                         on_blocked_nav(url)
                     # Deliberately fail-closed. This swallow sits BEFORE the
-                    # route.fulfill(204) below, so a caller-supplied callback that
+                    # route.abort below, so a caller-supplied callback that
                     # raises cannot stop the block; letting it propagate out of a
                     # Playwright route handler could leave the navigation
                     # unhandled, i.e. fail OPEN. The cost of swallowing is a lost
@@ -184,11 +194,15 @@ def install_request_guard(context, nav_allowed=None, on_blocked_nav=None) -> Non
                     # refusal itself is still recorded upstream.
                     except Exception:  # arftl-allow: swallowed-exception
                         pass
-                # Answered locally with 204 No Content: nothing leaves the
-                # browser, and chromium keeps the current page (an abort
-                # would leave it on chrome-error://). Verified in real
-                # chromium for link clicks, JS location changes and forms.
-                route.fulfill(status=204, body="")
+                # Aborted as ERR_ABORTED: nothing leaves the browser, and
+                # chromium keeps the current page without an error page
+                # (unlike ERR_BLOCKED_BY_CLIENT). Not a local 204: chromium
+                # drops that navigation without telling Playwright, so a
+                # click, a press or a form submit that triggered it waited
+                # for it until the action's timeout. Verified in real
+                # chromium-1248 for link clicks, JS location changes, GET
+                # and POST forms (click and Enter) and popups.
+                route.abort("aborted")
                 return
         try:
             host = (urlparse(url).hostname or "").lower()
@@ -206,6 +220,54 @@ def install_request_guard(context, nav_allowed=None, on_blocked_nav=None) -> Non
             route.continue_()
 
     context.route("**/*", handler)
+
+
+# document.readyState values at or past each load state. networkidle has no
+# readyState equivalent, so it gets no fallback.
+_READY_STATES = {"domcontentloaded": ("interactive", "complete"), "load": ("complete",)}
+_LOAD_SLICE_MS = 250
+
+
+def _is_timeout(e: Exception) -> bool:
+    # Playwright's TimeoutError is not the builtin one, and this module
+    # does not import playwright (hermetic tests load it without a
+    # browser), so it is matched by name.
+    return type(e).__name__ == "TimeoutError"
+
+
+def wait_for_load(page, state: str, timeout_ms: int, refused: list) -> None:
+    """`page.wait_for_load_state(state)` that a refused navigation cannot stall.
+
+    A navigation refused while the page is still parsing (an inline script
+    setting `location`) leaves chromium never reporting that document's
+    DOMContentLoaded or load to Playwright: readyState reaches "complete",
+    the lifecycle event never comes, and a plain wait runs to its timeout
+    (verified in chromium-1248). So the wait runs in short slices, and once
+    anything was refused (`refused`, the guard's on_blocked_nav list) the
+    page's own readyState also counts as loaded.
+    """
+    deadline = time.monotonic() + timeout_ms / 1000
+    while True:
+        left = int((deadline - time.monotonic()) * 1000)
+        try:
+            page.wait_for_load_state(state, timeout=max(1, min(_LOAD_SLICE_MS, left)))
+            return
+        except Exception as e:
+            if not _is_timeout(e) or left <= _LOAD_SLICE_MS:
+                raise
+        if refused and state in _READY_STATES:
+            if page.evaluate("document.readyState") in _READY_STATES[state]:
+                return
+
+
+def goto(page, url: str, state: str, timeout_ms: int, refused: list):
+    """`page.goto(url, wait_until=state)` that a refused navigation cannot
+    stall (see wait_for_load). Returns the navigation's response."""
+    start = time.monotonic()
+    resp = page.goto(url, wait_until="commit", timeout=timeout_ms)
+    left = timeout_ms - int((time.monotonic() - start) * 1000)
+    wait_for_load(page, state, max(1, left), refused)
+    return resp
 
 
 def blocked_hop(response, final_url: str) -> str | None:

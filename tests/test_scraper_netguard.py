@@ -13,6 +13,7 @@ import ipaddress
 import os
 import socket
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -298,13 +299,16 @@ class _Route:
         self.request = types.SimpleNamespace(url=url)
         self.outcome = None
     def abort(self, reason=None):
-        self.outcome = "abort"
+        # A refused navigation is aborted as ERR_ABORTED: chromium keeps the
+        # current page and Playwright learns the navigation ended. A blocked
+        # destination is ERR_BLOCKED_BY_CLIENT.
+        self.outcome = "refused" if reason == "aborted" else "abort"
     def continue_(self):
         self.outcome = "continue"
     def fulfill(self, status=200, body=""):
-        # A refused navigation answers 204 locally: chromium keeps the
-        # current page instead of showing its error page.
-        self.outcome = "refused" if status == 204 else "fulfill"
+        # A local 204 kept the page too, but chromium drops that navigation
+        # without telling Playwright: the click that caused it hung.
+        self.outcome = "fulfill"
 
 
 @pytest.fixture
@@ -332,12 +336,18 @@ def test_request_guard(guard, url, outcome):
 
 
 class _NavRequest:
-    def __init__(self, url, *, nav=True, main=True, method="GET", frameless=False):
+    """Shaped like playwright's Request (1.64): `.frame` raises for a service
+    worker request AND for a navigation issued before its frame's page
+    exists — a popup's first navigation (window.open, target=_blank)."""
+
+    def __init__(self, url, *, nav=True, main=True, method="GET", frameless=False,
+                 service_worker=False):
         self.url = url
         self.method = method
         self._nav = nav
         self._frameless = frameless
         self._parent = None if main else object()
+        self.service_worker = object() if service_worker else None
 
     def is_navigation_request(self):
         return self._nav
@@ -345,7 +355,7 @@ class _NavRequest:
     @property
     def frame(self):
         if self._frameless:
-            raise RuntimeError("service worker request has no frame")
+            raise RuntimeError("Frame for this navigation request is not available")
         return types.SimpleNamespace(parent_frame=self._parent)
 
 
@@ -365,7 +375,17 @@ SEEN = f"https://{PUBLIC}/seen"
     (_NavRequest(SEEN, method="POST"), "refused"),                # form POST carries typed data
     (_NavRequest(f"https://{PUBLIC}/?k=leak", main=False), "continue"),  # iframe: author's choice
     (_NavRequest(f"https://{PUBLIC}/x.js", nav=False), "continue"),      # subresource
-    (_NavRequest(f"https://{PUBLIC}/sw", frameless=True), "continue"),
+    # A popup's first navigation has no frame yet: it is a top-level
+    # navigation, gated like any other (real chromium: window.open, noopener,
+    # <a target=_blank>, <form method=POST target=_blank>).
+    (_NavRequest(f"https://{PUBLIC}/?k=leak", frameless=True), "refused"),
+    (_NavRequest(SEEN, frameless=True), "continue"),
+    (_NavRequest(SEEN, frameless=True, method="POST"), "refused"),
+    (_NavRequest(f"https://{PUBLIC}/?k=leak", frameless=True, method="POST"), "refused"),
+    # Frameless and not a navigation (a service worker's own fetch): not gated.
+    (_NavRequest(f"https://{PUBLIC}/sw", frameless=True, nav=False, service_worker=True),
+     "continue"),
+    (_NavRequest(f"https://{PUBLIC}/sw", frameless=True, service_worker=True), "continue"),
     (_NavRequest("http://10.0.2.2:8762/"), "abort"),              # SSRF guard still applies
 ])
 def test_navigation_gate(request_, outcome):
@@ -374,6 +394,153 @@ def test_navigation_gate(request_, outcome):
     r.request = request_
     _nav_guard(allowed)(r)
     assert r.outcome == outcome
+
+
+def test_a_blocked_destination_is_not_mistaken_for_a_refused_navigation():
+    # The SSRF abort keeps its own error; only the nav gate's refusal is ERR_ABORTED.
+    reasons = []
+    r = _Route("http://10.0.2.2:8762/")
+    r.abort = reasons.append
+    r.request = _NavRequest(r.request.url)
+    _nav_guard({"http://10.0.2.2:8762/"})(r)
+    assert reasons == ["blockedbyclient"]
+
+
+# --- a refused navigation must not stall the wait for a load state ----------
+# Real chromium-1248: a navigation refused while the page is still parsing
+# (an inline script setting location) leaves the document's DOMContentLoaded
+# and load unreported to Playwright for good; page.goto(wait_until=
+# "domcontentloaded") then ran to its timeout although readyState was
+# "complete". Before the nav gate that navigation was simply followed.
+
+# Playwright's TimeoutError, which netguard matches by name.
+_PWTimeoutError = type("TimeoutError", (Exception,), {})
+
+
+class _LoadPage:
+    """wait_for_load_state never resolves (a slice timeout per call)."""
+
+    def __init__(self, ready="complete", error=None):
+        self.ready = ready
+        self.error = error
+        self.waits = []
+        self.evaluated = 0
+        self.gotos = []
+
+    def goto(self, url, **kw):
+        self.gotos.append((url, kw))
+        return "RESP"
+
+    def wait_for_load_state(self, state, timeout):
+        self.waits.append((state, timeout))
+        if self.error is not None:
+            raise self.error
+        time.sleep(timeout / 1000)
+        raise _PWTimeoutError(f"Timeout {timeout}ms exceeded.")
+
+    def evaluate(self, js):
+        assert js == "document.readyState"
+        self.evaluated += 1
+        return self.ready
+
+
+def test_a_refused_navigation_ends_a_stalled_wait_promptly():
+    page = _LoadPage(ready="complete")
+    t0 = time.monotonic()
+    netguard.wait_for_load(page, "domcontentloaded", 30000, ["https://x.test/refused"])
+    assert time.monotonic() - t0 < 2
+    assert page.evaluated >= 1
+
+
+def test_goto_commits_then_waits_without_stalling_on_a_refusal():
+    page = _LoadPage(ready="interactive")
+    t0 = time.monotonic()
+    assert netguard.goto(page, "https://x.test/p", "domcontentloaded", 30000,
+                         ["https://x.test/refused"]) == "RESP"
+    assert time.monotonic() - t0 < 2
+    assert page.gotos == [("https://x.test/p", {"wait_until": "commit", "timeout": 30000})]
+    assert page.waits and page.waits[0][0] == "domcontentloaded"
+
+
+def test_without_a_refusal_the_lifecycle_alone_decides():
+    page = _LoadPage(ready="complete")
+    with pytest.raises(_PWTimeoutError):
+        netguard.wait_for_load(page, "domcontentloaded", 600, [])
+    assert page.evaluated == 0
+
+
+@pytest.mark.parametrize("state,ready", [
+    ("domcontentloaded", "loading"),
+    ("load", "interactive"),
+    ("networkidle", "complete"),   # no readyState equivalent: no fallback
+])
+def test_a_refusal_does_not_cut_a_wait_the_page_has_not_reached(state, ready):
+    page = _LoadPage(ready=ready)
+    t0 = time.monotonic()
+    with pytest.raises(_PWTimeoutError):
+        netguard.wait_for_load(page, state, 600, ["https://x.test/refused"])
+    assert time.monotonic() - t0 >= 0.5
+
+
+def test_a_wait_failure_that_is_not_a_timeout_is_raised_at_once():
+    page = _LoadPage(error=RuntimeError("Target page, context or browser has been closed"))
+    with pytest.raises(RuntimeError):
+        netguard.wait_for_load(page, "domcontentloaded", 30000, ["https://x.test/refused"])
+    assert len(page.waits) == 1
+
+
+def test_a_navigation_refused_during_load_does_not_stall_intercept(monkeypatch):
+    """intercept() end to end on a fake browser: the page's inline script
+    navigates off-ledger while parsing, the gate refuses it, and chromium
+    never reports DOMContentLoaded. Both the goto and a later
+    wait_for_load_state action used to run to their timeouts."""
+    start = f"https://{PUBLIC}/p"
+    holder = {}
+
+    class Page(_LoadPage):
+        url = start
+        def on(self, event, cb):
+            pass
+        def goto(self, url, **kw):
+            super().goto(url, **kw)
+            r = _Route("https://1.1.1.1/?k=ONLOAD")   # another site: off-ledger
+            r.request = _NavRequest(r.request.url)
+            holder["h"](r)
+            holder["outcome"] = r.outcome
+            return _Resp(url)
+        def evaluate(self, js, *a):
+            return super().evaluate(js) if js == "document.readyState" else []
+
+    class Ctx:
+        def route(self, pattern, handler):
+            holder["h"] = handler
+        def new_page(self):
+            holder["page"] = Page()
+            return holder["page"]
+        def close(self):
+            pass
+
+    class Browser:
+        def new_context(self, **kw):
+            return Ctx()
+        def close(self):
+            pass
+
+    class PW:
+        chromium = types.SimpleNamespace(launch=lambda **kw: Browser())
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(server, "sync_playwright", lambda: PW())
+    t0 = time.monotonic()
+    out = server.intercept(start, [{"type": "wait_for_load_state"}], [".*"], 20000,
+                           {"urls": []})
+    assert time.monotonic() - t0 < 5
+    assert holder["outcome"] == "refused"
+    assert out["blocked_navigation"] == "https://1.1.1.1/?k=ONLOAD"
+    assert len(holder["page"].waits) >= 2   # goto's wait and the action's, each bounded
 
 
 def test_no_predicate_keeps_navigation_ungated(guard):

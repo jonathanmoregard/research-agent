@@ -661,13 +661,22 @@ Other reasons use the same frame: `shop search query rejected: contains '://'`,
   - `urlpolicy.check(url, Ledger(snapshot)).allowed`;
   - same host as the current top-level page, ignoring a leading `www.` (§0.4);
   - `url` equals the session's own entry URL.
-- **Refused navigation:** chromium gets `ERR_BLOCKED_BY_CLIENT`. The `act` returns the
-  observation of the page as it stands, plus a `blocked_navigation: <url>` note that the broker
-  passes through, so the model knows the click did nothing.
+- **Refused navigation:** the route aborts it as `ERR_ABORTED`, so the page stays put with no
+  error page, and Playwright learns the navigation ended: a click, press or submit that
+  triggered it returns at once (a local 204 also kept the page, but chromium dropped that
+  navigation without telling Playwright, and the action waited out its timeout). A refusal
+  while the page is still parsing leaves chromium never reporting its DOMContentLoaded, so
+  every gated goto and `wait_for_load_state` waits in short slices and, once something was
+  refused, takes the page's `readyState` as the answer (`netguard.goto`,
+  `netguard.wait_for_load`). The `act` returns the observation of the page as it stands, plus
+  a `blocked_navigation: <url>` note that the broker passes through, so the model knows the
+  click did nothing.
 - **POST main-frame navigations stay refused (`38c1e9a`).** Legitimate POST search forms are
   rare; a refusal shows up in the logs as `blocked_navigation`.
 - **Popups** (`window.open`, `target=_blank`): context-level routes cover every page in the
-  context, and the predicate applies to each page's main frame.
+  context, and the predicate applies to each page's main frame. A popup's first navigation
+  has no frame yet (`request.frame` raises), so a frameless navigation that no service worker
+  made is gated as top-level (R13).
 - **G6:** `service_workers="block"` on every context.
 
 ### 4.2 Form submission

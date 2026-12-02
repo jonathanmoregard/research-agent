@@ -43,6 +43,7 @@ class _FakePage:
         self.calls = []
         self.url = "https://x.test/"
     def goto(self, url, **kw): self.calls.append(("goto", url)); self.url = url
+    def wait_for_load_state(self, state, **kw): pass
     def title(self): return "fake title"
     def screenshot(self, **kw): self.calls.append(("screenshot", kw)); return b"\x89PNG-fake"
     def click(self, sel, **kw): self.calls.append(("click", sel))
@@ -509,6 +510,64 @@ def test_act_reports_blocked_navigation():
         w.shutdown()
 
 
+# ----- regression: a refused navigation does not stall open/act goto (R13) -----
+# Real chromium-1248: an inline script that sets location while the page is
+# still parsing, refused by the nav gate, leaves DOMContentLoaded unreported
+# to Playwright for good; goto(wait_until="domcontentloaded") ran to its
+# timeout. The fake page reproduces that: its load-state wait never resolves.
+
+_PWTimeoutError = type("TimeoutError", (Exception,), {})  # playwright's, by name
+
+
+class _StallPage(_FakePage):
+    def __init__(self, ctx):
+        super().__init__()
+        self.ctx = ctx
+        self.lifecycle_waits = 0
+    def goto(self, url, **kw):
+        super().goto(url, **kw)
+        # The document's inline script navigates off-ledger during parse.
+        r = _nav_route("https://evil.test/?k=ONLOAD")
+        self.ctx.routed[1](r)
+        self.ctx.refusals.append(r.result)
+    def wait_for_load_state(self, state, timeout=None, **kw):
+        self.lifecycle_waits += 1
+        time.sleep(timeout / 1000)
+        raise _PWTimeoutError(f"Timeout {timeout}ms exceeded.")
+    def evaluate(self, js, *a):
+        return "complete" if js == "document.readyState" else []
+
+
+class _StallContext(_FakeContext):
+    def __init__(self): self.refusals = []
+    def new_page(self): return _StallPage(self)
+
+
+class _StallBrowser(_FakeBrowser):
+    def new_context(self, **kw): return _StallContext()
+
+
+def test_a_navigation_refused_during_load_does_not_stall_open_or_act_goto():
+    w = BrowserWorker(browser_factory=_StallBrowser, idle_ttl_s=9999)
+    w.start()
+    try:
+        t0 = time.monotonic()
+        out = w.submit({"op": "open", "url": "https://shop.test/p", "run_id": RUN,
+                        "nav_policy": {"urls": []}, "timeout_ms": 20000})
+        _assert(time.monotonic() - t0 < 5, f"open stalled {time.monotonic() - t0:.1f}s")
+        s = w._sessions[out["session_id"]]
+        _assert(s.context.refusals == [("abort", ("aborted",))], f"{s.context.refusals}")
+        t0 = time.monotonic()
+        out = w.submit({"op": "act", "session_id": out["session_id"], "run_id": RUN,
+                        "timeout_ms": 20000, "nav_policy": {"urls": ["https://shop.test/q"]},
+                        "actions": [{"type": "goto", "url": "https://shop.test/q"}]})
+        _assert(time.monotonic() - t0 < 5, f"act goto stalled {time.monotonic() - t0:.1f}s")
+        _assert(out.get("blocked_navigation") == "https://evil.test/?k=ONLOAD", f"{out.keys()}")
+        _assert(s.page.lifecycle_waits >= 2, "the lifecycle wait was skipped, not bounded")
+    finally:
+        w.shutdown()
+
+
 # ----- regression: a fragment never reaches page.goto (C1, defence in depth) -----
 # The broker forwards only normalized, fragment-free URLs, but the scraper must
 # not rely on that: a `#<bytes>` tail on a ledgered URL reaches the page's own
@@ -541,7 +600,8 @@ def test_every_scraper_goto_strips_the_fragment():
     import re as _re
     for name in ("server.py", "sessions.py"):
         src = (REPO_ROOT / "scraper" / name).read_text()
-        args = _re.findall(r"\.goto\(\s*([^,)]+)", src)
+        # netguard.goto(page, url, ...) is page.goto with a stall-proof wait.
+        args = _re.findall(r"\.goto\(\s*(?:page,\s*)?([^,)]+)", src)
         _assert(args, f"no goto in {name}")
         for arg in args:
             _assert(arg.startswith(('"', "'", "urlpolicy.without_fragment(")),
@@ -662,7 +722,7 @@ def test_a_broker_session_with_a_bad_policy_still_fails_closed(monkeypatch):
     for policy in (None, "nope", [], {}, {"urls": "nope"}):
         verdict = _cross_site_nav_after({"url": "https://shop.test/p", "run_id": RUN,
                                          "nav_policy": policy})
-        _assert(verdict == ("fulfill", 204), f"nav_policy={policy!r}: {verdict}")
+        _assert(verdict == ("abort", ("aborted",)), f"nav_policy={policy!r}: {verdict}")
     # Control: the same navigation, ledgered by the broker on the act.
     verdict = _cross_site_nav_after({"url": "https://shop.test/p", "run_id": RUN,
                                      "nav_policy": {"urls": []}},
@@ -671,7 +731,8 @@ def test_a_broker_session_with_a_bad_policy_still_fails_closed(monkeypatch):
     # An act that drops the key cannot turn a gated session into a legacy one.
     verdict = _cross_site_nav_after({"url": "https://shop.test/p", "run_id": RUN,
                                      "nav_policy": {"urls": []}})
-    _assert(verdict == ("fulfill", 204), f"act without policy ungated the session: {verdict}")
+    _assert(verdict == ("abort", ("aborted",)),
+            f"act without policy ungated the session: {verdict}")
     # ...and it keeps the last snapshot rather than wiping it.
     verdict = _cross_site_nav_after({"url": "https://shop.test/p", "run_id": RUN,
                                      "nav_policy": {"urls": [_CROSS]}})
