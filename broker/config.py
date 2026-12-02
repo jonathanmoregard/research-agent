@@ -57,7 +57,7 @@ ROUTE_BUDGETS: dict[str, dict[str, int]] = {
 # Browser actions per run: each act/intercept action, each open, each
 # screenshot and each saved artifact counts one (§3.6).
 BROWSER_ACTIONS = {"normal": 150, "deep": 300}
-# Characters typed into pages per run (fill text + printable press keys).
+# Characters typed into pages per run (fill text + 1 per press, any key).
 TYPED_CHARS = {"normal": 300, "deep": 600}
 # Raw-coordinate channel caps: refs are preferred; these bound the rest.
 MAX_DRAGS_PER_RUN = 10

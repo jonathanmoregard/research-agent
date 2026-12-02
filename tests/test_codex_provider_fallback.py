@@ -136,6 +136,14 @@ class CodexProviderFallbackTests(unittest.TestCase):
             with patch.object(server, "_CODEX_AUTH_PATH", invalid_utf8):
                 self.assertIsNone(server._load_codex_auth_json())
 
+            # Balanced, 16000 deep, 32 KB: under the cap, and json.loads
+            # raises RecursionError (not a ValueError) on it.
+            too_deep = root / "too-deep.json"
+            too_deep.write_text("[" * 16000 + "]" * 16000, encoding="utf-8")
+            too_deep.chmod(0o600)
+            with patch.object(server, "_CODEX_AUTH_PATH", too_deep):
+                self.assertIsNone(server._load_codex_auth_json())
+
             oversized = root / "oversized.json"
             oversized.write_bytes(b"x" * (64 * 1024 + 1))
             oversized.chmod(0o600)

@@ -57,10 +57,14 @@ _PATH_SAFE = _GEN_DELIMS + _SUB_DELIMS + "%"
 # special-query percent-encode set), so the query's canonical form does too.
 _QUERY_SAFE = _PATH_SAFE.replace("'", "")
 _UNRESERVED = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")
-_PCT_RE = re.compile(r"%([0-9A-Fa-f]{2})")
+# Every `%`: with its two hex digits when it starts a valid escape, alone when
+# it does not.
+_PCT_RE = re.compile(r"%([0-9A-Fa-f]{2})?")
 
 
 def _pct_canon(m: re.Match) -> str:
+    if m.group(1) is None:
+        return "%25"
     char = chr(int(m.group(1), 16))
     return char if char in _UNRESERVED else "%" + m.group(1).upper()
 
@@ -68,7 +72,14 @@ def _pct_canon(m: re.Match) -> str:
 def _canon_component(value: str, safe: str) -> str:
     """RFC 3986 §6.2.2 form of a path or query: every character that may not
     appear raw is percent-encoded as UTF-8, escapes use uppercase hex, and an
-    escaped unreserved character is decoded. A stray `%` stays as it is."""
+    escaped unreserved character is decoded.
+
+    A `%` that starts no valid escape is the literal `%25` (RFC 3986 allows
+    `%` only as an escape). Leaving it raw is not a fixed point: in `%%341`
+    the decoded `%34` -> `4` would complete a new escape `%41` for the next
+    pass. With every `%` either a valid escape or `%25`, and decoding yielding
+    only unreserved characters, one pass reaches the canonical form: the
+    output always equals the output of normalizing it again."""
     return _PCT_RE.sub(_pct_canon, quote(value, safe=safe))
 
 
@@ -236,11 +247,6 @@ def press_key_error(key) -> str | None:
         return ("press key must be a key name such as Enter, Tab, Escape, "
                 "ArrowDown, a single letter/digit, or a Control+/Shift+ chord")
     return None
-
-
-def press_typed_cost(key: str) -> int:
-    """Chars a `press` adds to the typed budget: 1 for a printable key."""
-    return 1 if len(key.rsplit("+", 1)[-1]) == 1 else 0
 
 
 # Search query rule (Exa, Tavily). A provider may crawl a URL-shaped query

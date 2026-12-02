@@ -580,13 +580,16 @@ def test_typed_text_per_call_rule_per_run_budget_and_press_grammar(env):
     assert run.typed_chars == budget
 
 
-def test_press_charges_one_typed_char_per_printable_key(env):
+@pytest.mark.parametrize("key", ["a", "Shift+A", "Space", "Enter", "Tab", "ArrowDown",
+                                 "Control+Shift+F12", "Control+Enter", "Escape"])
+def test_every_press_charges_one_typed_char(env, key):
+    """A keydown listener on a ledgered page reads which key was pressed, so a
+    named key or chord carries as much as a letter: every press costs 1."""
     tok = env.register(prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
     run = env.app.registry.lookup(tok)
     before = run.typed_chars
-    presses = [{"type": "press", "target": {"ref": "e1"}, "key": "a"}] * 5 \
-        + [{"type": "press", "target": {"ref": "e1"}, "key": "Enter"}]
+    presses = [{"type": "press", "target": {"ref": "e1"}, "key": key}] * 5
     assert env.vm(tok, s + "/act", {"actions": presses})[0] == 200
     assert run.typed_chars - before == 5
 

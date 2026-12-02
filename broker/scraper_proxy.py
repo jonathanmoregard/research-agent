@@ -6,7 +6,7 @@ the research VM to the scraper. Everything a model can push into a browser
 passes here first (docs/egress-broker.md §0.1, §3):
   * every model-authored URL (render/intercept/open entry, act goto) is
     checked against the run's ledger, the shop templates and fixed URLs;
-  * typed text (fill, printable press keys) is bounded per call and per run;
+  * typed text (fill text, one per press) is bounded per call and per run;
   * model-chosen numbers are snapped and browser actions are budgeted;
   * outlinks, final URLs and URLs in returned text feed the ledger.
 """
@@ -126,7 +126,11 @@ def _typed(run: Run, fills: list[str], keys: list[str]) -> int:
     if err:
         run.refuse("typed_text")
         raise RouteError(400, err, "typed_text")
-    return sum(len(t) for t in fills) + sum(urlpolicy.press_typed_cost(k) for k in keys)
+    # Every press costs 1, named keys and chords included: a keydown listener
+    # on the page reads which key it was, so `Space` or `Control+Shift+F12`
+    # carries as much as a letter. Enter too: the rule stays one line, and a
+    # search submit costs 1 of a 300-char budget.
+    return sum(len(t) for t in fills) + len(keys)
 
 
 def _harvest(run: Run, out: dict, texts: list[str]) -> None:

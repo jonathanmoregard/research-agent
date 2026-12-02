@@ -513,8 +513,9 @@ The implementer pins this with one recorded Clas Ohlson JSON fixture (a hermetic
   letters and digits; it also refuses `://` (G1).
 - **`press`:** the key must match the Playwright key-name grammar
   (`^(?:(?:Control|Shift|Alt|Meta)\+)*(?:[A-Za-z0-9]|Enter|Tab|Escape|Backspace|Delete|Space|Arrow(?:Up|Down|Left|Right)|Home|End|PageUp|PageDown|F[1-9]|F1[0-2])$`).
-  A single printable character counts 1 toward the typed budget, so typing char-by-char through
-  `press` is counted.
+  Every press counts 1 toward the typed budget, named keys and chords included (a keydown
+  listener on the page reads which key it was, so `Space` or `Control+Shift+F12` carries as much
+  as a letter; Enter is not exempt), so typing key-by-key through `press` is counted.
 - **Per run (broker only; the scraper has no run state worth trusting):** `typed_chars`
   budget, default 300 (normal) / 600 (deep). Exhausted → 429
   `typed-text budget for this run exhausted`.

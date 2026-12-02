@@ -79,6 +79,35 @@ def test_normalize_keeps_reserved_escapes_distinct(a, b):
     assert normalize(normalize(a)) == normalize(a)
 
 
+_PCT_ATOMS = ("%", "%%", "%25", "%2", "%4", "%41", "%7e", "%7E", "%2f", "%2F", "%3d", "%zz",
+              "%c3%b6", "ö", "4", "1", "e", "A", "/", "&", "=", "'", " ", "~", "+")
+
+
+def test_normalize_is_a_fixed_point():
+    """normalize(normalize(u)) == normalize(u): otherwise the broker forwards
+    one resource and the scraper's nav ledger keys another. Every path of
+    three atoms (stray `%`, `%%`, `%25`, mixed-case hex, non-ASCII, reserved
+    escapes, and characters that can complete an escape), and seeded random
+    queries of up to eight atoms."""
+    import itertools
+    rng = random.Random(1729)
+    urls = ["https://h.example/" + "".join(t) for t in itertools.product(_PCT_ATOMS, repeat=3)]
+    urls += ["https://h.example/p?" + "".join(rng.choice(_PCT_ATOMS)
+                                             for _ in range(rng.randint(1, 8)))
+             for _ in range(5000)]
+    for url in urls:
+        once = normalize(url)
+        assert once is not None, url
+        assert normalize(once) == once, (url, once, normalize(once))
+
+
+def test_a_stray_percent_cannot_complete_an_escape():
+    # `%%341`: decoding %34 to `4` used to leave `%41`, which a second pass
+    # read as `A`. A `%` that starts no valid escape is a literal `%25`.
+    assert normalize("https://h.example/%%341") == "https://h.example/%2541"
+    assert normalize("https://h.example/a%zz?q=5%") == "https://h.example/a%25zz?q=5%25"
+
+
 def test_raw_and_encoded_forms_share_a_ledger_key_both_ways():
     raw = "https://sv.wikipedia.org/wiki/Malmö"
     enc = "https://sv.wikipedia.org/wiki/Malm%C3%B6"
@@ -212,7 +241,6 @@ from scraper.urlpolicy import (  # noqa: E402
     FixedURL,
     extract_prompt_urls,
     press_key_error,
-    press_typed_cost,
     relative_paths,
     relative_targets,
     search_query_error,
@@ -247,13 +275,6 @@ def test_g1_typed_text_with_scheme_refused():
 ])
 def test_press_grammar(key, ok):
     assert (press_key_error(key) is None) is ok
-
-
-def test_press_cost_counts_printable_keys():
-    assert press_typed_cost("a") == 1
-    assert press_typed_cost("Shift+A") == 1
-    assert press_typed_cost("Enter") == 0
-    assert press_typed_cost("Control+Enter") == 0
 
 
 @pytest.mark.parametrize("query,ok", [

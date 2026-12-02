@@ -365,7 +365,7 @@ def _load_claude_credentials_token() -> str | None:
             os.close(fd)
     try:
         creds = json.loads(data)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # malformed, or nested past the C stack
         return None
     # Strict-shape walk: each level must be a dict before .get(). A
     # `claudeAiOauth: null` (or list, scalar, etc.) would raise
@@ -420,7 +420,7 @@ def _load_codex_auth_json() -> str | None:
         return None
     try:
         parsed = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeError):
+    except (ValueError, RecursionError):  # malformed, or nested past the C stack
         return None
     if not isinstance(parsed, dict):
         return None

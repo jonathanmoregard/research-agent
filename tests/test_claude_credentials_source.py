@@ -139,6 +139,24 @@ def test_undecodable_creds_file_returns_none(fresh_server, tmp_path, monkeypatch
     assert fresh_server._secrets().get("claude-token") is None
 
 
+def test_too_deeply_nested_creds_file_returns_none(fresh_server, tmp_path, monkeypatch):
+    """json.loads raises RecursionError (not a ValueError) on deep nesting.
+    On this interpreter the 16 KiB cap keeps a real file below the depth
+    that triggers it (8192 balanced levels parse), but the threshold is the
+    C stack's, not ours, so the decoder failure is injected here; the codex
+    loader, with a 64 KiB cap, is tested with a real file."""
+    creds = tmp_path / ".credentials.json"
+    creds.write_text("[" * 4000 + "]" * 4000, encoding="utf-8")
+    creds.chmod(0o600)
+    monkeypatch.setattr(fresh_server, "_CLAUDE_CREDENTIALS_PATH", creds)
+
+    def too_deep(*_a, **_k):
+        raise RecursionError("maximum recursion depth exceeded while decoding a JSON array")
+
+    monkeypatch.setattr(fresh_server.json, "loads", too_deep)
+    assert fresh_server._load_claude_credentials_token() is None
+
+
 def test_token_reresolved_per_call_picks_up_login_refresh(fresh_server, tmp_path, monkeypatch):
     creds = tmp_path / ".credentials.json"
     _write_creds(creds, "old-token")
