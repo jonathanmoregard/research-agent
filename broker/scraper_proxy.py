@@ -202,6 +202,9 @@ def _typed(run: Run, fills: list[str], keys: list[str]) -> int:
     return sum(len(t) for t in fills) + len(keys)
 
 
+_EMPTY_POLICY_BYTES = len(json.dumps({"urls": [], "templates": True}).encode())
+
+
 def _with_nav_policy(scraper: Scraper, run: Run, payload: dict, extra: list[str]) -> None:
     """Add the nav_policy, sized to what `payload` itself leaves of the body
     cap the running scraper advertises. Measured, not a fixed reserve: the
@@ -209,16 +212,18 @@ def _with_nav_policy(scraper: Scraper, run: Run, payload: dict, extra: list[str]
     `post` re-serializes them with ensure_ascii, which can triple non-ASCII
     text. 64 bytes cover the `, "nav_policy": ` key the policy is added under.
 
-    A scraper without the nav gate (main, before its roll) gets what a legacy
-    client sends: no policy, within its 64 KiB cap (§12.4 skew window)."""
+    The key goes on EVERY open/act/intercept, whatever the cached capability:
+    its presence is what tells a gated scraper this is a broker request
+    (sessions.nav_policy_of). Main's scraper (before its roll) ignores it and
+    gets one trimmed to its 64 KiB cap. A cache gone stale by a roll to a new
+    scraper therefore means a smaller snapshot, which fails closed; it never
+    means a request the new scraper reads as legacy and leaves ungated."""
     cap = scraper.capability()
-    size = len(json.dumps(payload).encode())
-    if not cap.nav_gate:
-        if size > cap.body_max:
-            raise RouteError(400, f"request too large for the scraper ({size} bytes, "
-                                  f"max {cap.body_max})", "bad_request")
-        return
-    payload["nav_policy"] = run.nav_policy(extra, cap.body_max - size - 64)
+    room = cap.body_max - len(json.dumps(payload).encode()) - 64
+    if room < _EMPTY_POLICY_BYTES:
+        raise RouteError(400, f"request too large for the scraper (max {cap.body_max} bytes)",
+                         "bad_request")
+    payload["nav_policy"] = run.nav_policy(extra, room)
 
 
 def _harvest(run: Run, out: dict, texts: list[str]) -> None:

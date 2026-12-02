@@ -722,6 +722,7 @@ def test_a_policy_that_uses_its_whole_room_still_fits(payload, cap):
     """By construction: a policy exactly as large as the room it is given,
     added under its key, still leaves the body within the cap the scraper
     ADVERTISES (not the broker's own constant)."""
+    payload = json.loads(json.dumps(payload))  # the parameter is shared across cases
     class _Run:
         def nav_policy(self, extra, max_bytes):
             empty = len(json.dumps({"urls": [""], "templates": True}).encode())
@@ -746,10 +747,11 @@ def _three_policy_calls(env, tok, s):
             env.vm(tok, "/v1/scraper/intercept", {"url": "https://shop.example/"})]
 
 
-def test_a_main_scraper_gets_legacy_bodies_within_its_64k_cap(env, capsys):
+def test_a_main_scraper_gets_bodies_within_its_64k_cap(env, capsys):
     """H: main's scraper 400s every body over 64 KiB, so a run past ~300
     ledger URLs lost every open/act/intercept until the scraper rolled.
-    Against main, the broker sends what a legacy client sends: no policy."""
+    Against main the policy is trimmed so the whole body fits 64 KiB; main
+    ignores the key, and the key is still there (see the stale-cache tests)."""
     as_main_scraper(env.scraper)
     tok = env.register(prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
@@ -759,8 +761,9 @@ def test_a_main_scraper_gets_legacy_bodies_within_its_64k_cap(env, capsys):
     assert [p.rsplit("/", 1)[-1] for p, _b, _a in env.scraper.requests] == \
         ["open", "act", "intercept"]
     for path, body, _a in env.scraper.requests:
-        assert "nav_policy" not in body, path
-        assert len(json.dumps(body).encode()) <= MAIN_SCRAPER_BODY_MAX, path
+        size = len(json.dumps(body).encode())
+        assert size <= MAIN_SCRAPER_BODY_MAX < size + 240, (path, size)
+        assert body["nav_policy"]["urls"][0] == "https://shop.example/", path
     assert "scraper nav-gate=absent" in capsys.readouterr().err
 
 
@@ -812,27 +815,81 @@ def test_an_unknown_scraper_capability_fails_closed(env, capsys, health):
     assert "scraper capability=unknown" in capsys.readouterr().err
 
 
+def _click(env, tok, s):
+    assert env.vm(tok, s + "/act", {"actions": [{"type": "click", "target": {"ref": "e1"}}]})[0] == 200
+    return env.scraper.requests[-1][1]
+
+
 def test_the_capability_is_read_once_per_scraper_incarnation(env):
     tok = env.register(prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
+    env.app.registry.lookup(tok).harvest([_shop_link(i) for i in range(2000)])
     for _ in range(3):
-        assert env.vm(tok, s + "/act", {"actions": [{"type": "click", "target": {"ref": "e1"}}]})[0] == 200
+        _click(env, tok, s)
     assert env.scraper.health_gets == 1
-    # The scraper rolls to main (a rollback): its replies stop naming a boot.
-    # The reply that shows it drops the cache; the next call reads again.
+    # The scraper rolls back to main, with no call in between: the first call
+    # still goes out sized for the new scraper (one 400 at most), and its
+    # reply, naming no boot, drops the cache.
     as_main_scraper(env.scraper)
-    env.vm(tok, "/v1/scraper/render", {"url": "https://shop.example/"})
-    env.scraper.requests.clear()
-    assert env.vm(tok, s + "/act", {"actions": [{"type": "click", "target": {"ref": "e1"}}]})[0] == 200
+    env.vm(tok, s + "/act", {"actions": [{"type": "click", "target": {"ref": "e1"}}]})
+    body = _click(env, tok, s)
     assert env.scraper.health_gets == 2
-    assert "nav_policy" not in env.scraper.requests[-1][1]
-    # ...and rolls forward again: a new boot id, a new read, the gate is back.
-    env.scraper.boot = "c0de" * 8
-    env.scraper.health, env.scraper.body_max = new_scraper_health(env.scraper.boot), None
-    env.vm(tok, "/v1/scraper/render", {"url": "https://shop.example/"})
-    assert env.vm(tok, s + "/act", {"actions": [{"type": "click", "target": {"ref": "e1"}}]})[0] == 200
-    assert env.scraper.health_gets == 3
-    assert "nav_policy" in env.scraper.requests[-1][1]
+    assert len(json.dumps(body).encode()) <= MAIN_SCRAPER_BODY_MAX and "nav_policy" in body
+
+
+def test_a_roll_forward_with_a_stale_cache_still_sends_the_policy(env):
+    """HIGH (R11): cached "main", scraper rolled to new, NO call in between.
+    The first open/intercept/act reaches the new scraper with the stale cache.
+    It must still carry nav_policy, or the new scraper reads it as legacy and
+    the session is ungated for life. Stale means a trimmed policy (fails
+    closed); the reply's boot drops the cache, and the next call is full."""
+    as_main_scraper(env.scraper)
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    env.app.registry.lookup(tok).harvest([_shop_link(i) for i in range(2000)])
+    env.scraper.replies["/intercept"] = (200, {"status": "ok", "captured": []})
+    for route, call in (
+            ("open", lambda: env.vm(tok, "/v1/scraper/session/open", {"url": "https://shop.example/"})),
+            ("intercept", lambda: env.vm(tok, "/v1/scraper/intercept", {"url": "https://shop.example/"})),
+            ("act", lambda: env.vm(tok, s + "/act", {"actions": [
+                {"type": "click", "target": {"ref": "e1"}}]}))):
+        as_main_scraper(env.scraper)
+        # Sized for the new scraper, this one may 400 on main; its reply,
+        # naming no boot, drops the cache, so the next call caches main.
+        env.vm(tok, s + "/act", {"actions": [{"type": "click", "target": {"ref": "e1"}}]})
+        _click(env, tok, s)                   # the cache now says main
+        gets = env.scraper.health_gets
+        env.scraper.boot = "c0de" * 8         # the roll: no render, no call
+        env.scraper.health, env.scraper.body_max = new_scraper_health(env.scraper.boot), None
+        env.scraper.requests.clear()
+        assert call()[0] == 200, route
+        body = env.scraper.requests[-1][1]
+        assert env.scraper.health_gets == gets, route   # stale: not re-read yet
+        assert body["nav_policy"]["urls"], route        # gated, against a trimmed snapshot
+        assert len(json.dumps(body).encode()) <= MAIN_SCRAPER_BODY_MAX, route
+        full = _click(env, tok, s)                      # the reply dropped it
+        assert env.scraper.health_gets == gets + 1, route
+        assert len(json.dumps(full).encode()) > MAIN_SCRAPER_BODY_MAX, route
+
+
+@pytest.mark.parametrize("state", ["new", "main", "stale-main-cache", "stale-new-cache"])
+def test_every_policy_route_sends_the_nav_policy_key_in_every_capability_state(env, state):
+    """The key's presence is what marks a broker request (§4.1): no cached
+    capability may produce a body the scraper would read as legacy."""
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    if state == "main":
+        as_main_scraper(env.scraper)
+    s = _open(env, tok)
+    if state == "stale-main-cache":       # cached main, running new
+        env.app.scraper._cap = scraper_proxy.Capability(False, MAIN_SCRAPER_BODY_MAX, "")
+    if state == "stale-new-cache":        # cached new, running main
+        as_main_scraper(env.scraper)
+    replies = _three_policy_calls(env, tok, s)
+    assert all(st in (200, 400) for st, _ in replies), replies
+    sent = [b for _p, b, _a in env.scraper.requests]
+    assert len(sent) == 3
+    for body in sent:
+        assert isinstance(body.get("nav_policy"), dict) and body["nav_policy"]["urls"], body.keys()
 
 
 def test_a_connection_failure_drops_the_cached_capability(env):

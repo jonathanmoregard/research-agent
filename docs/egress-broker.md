@@ -647,7 +647,8 @@ Other reasons use the same frame: `shop search query rejected: contains '://'`,
     is legacy and gets none, exactly main's behaviour (§12.4). `run_id` is not the marker: a
     current shim on the legacy path sends one too. The key's absence is not forgeable where it
     matters: in the `broker-only` era the guest has neither the scraper bearer nor the `:8123`
-    route, so the broker, which always sends the key, is the scraper's only client. In the
+    route, so the broker, which sends the key on every open/act/intercept whatever it believes
+    about the scraper (§12.4, R11), is the scraper's only client. In the
     `legacy-ok` era a guest can reach the scraper directly with the bearer and omit the key,
     but it can equally call `/render` on any URL there, so the nav gate is not that era's
     boundary (§12.4; `scripts/run-agent.sh` names the same exposure). A session is gated or not
@@ -2111,9 +2112,19 @@ would have come back "verified" without having been tested. Run T1 before trusti
     (`config.SCRAPER_HEALTH_TIMEOUT_S`). It reads it again when a reply names another boot, or
     none, and after a connection failure. Then:
     - **New scraper:** the policy is sized to the cap the scraper advertises (§4.1).
-    - **Old scraper** (no capability fields): no `nav_policy` and a body of at most 64 KiB, as a
-      legacy client sends. A larger body is refused at the broker as `request too large for the
+    - **Old scraper** (no capability fields): a `nav_policy` trimmed so the whole body fits
+      main's 64 KiB, by the same exact-room sizing. Main's real Handler ignores the key on open,
+      act and intercept: all three were checked at 200 with ~65 KB bodies. A body with no room
+      left for even an empty policy is refused at the broker as `request too large for the
       scraper`. Log: `scraper nav-gate=absent`.
+    - *Amended R11:* the key goes on **every** open/act/intercept, whatever capability is cached.
+      An earlier version sent none to an old scraper. When the scraper then rolled forward with
+      no call in between, the cache was still stale, so the first open or intercept reached the
+      NEW scraper without the key. That scraper read it as legacy and left the session ungated
+      for life. The cache is still dropped only when a reply arrives naming another boot, so one
+      call can still go out on a stale capability. Now that call carries a trimmed policy:
+      against the new scraper that is a smaller snapshot, which fails closed. Against main, a
+      stale "new" cache costs one 400 before the reply drops it.
     - **Unknown** (probe failed, or fields malformed): 502 `scraper unavailable`. The broker
       never guesses: guessing "new" risks a 4 MiB body to a 64 KiB scraper, and guessing "old"
       risks dropping the gate of a scraper that has one. Log: `scraper capability=unknown`.

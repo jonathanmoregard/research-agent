@@ -470,6 +470,38 @@ def test_health_advertises_the_nav_gate_cap_and_boot_identity():
         _assert(r.headers.get("X-Scraper-Boot") == boot, "POST reply lacks the boot header")
 
 
+def test_a_stale_main_capability_still_reaches_the_new_scraper_as_a_broker_request():
+    """R11 stale-cap window, hermetic: the broker last saw main's scraper
+    (cached nav-gate=absent), the scraper has rolled to this Handler, and no
+    call happened in between. open and intercept must still arrive carrying
+    nav_policy, so this scraper gates them (sessions.nav_policy_of), never
+    reads them as legacy."""
+    import time as _time
+    from broker import scraper_proxy
+    from broker.runs import Run
+    client = scraper_proxy.Scraper(base=f"http://127.0.0.1:{_srv_port}",
+                                   token_file=str(_TOKEN_FILE))
+    client._cap = scraper_proxy.Capability(False, scraper_proxy.MAIN_SCRAPER_BODY_MAX, "")
+    now = _time.time()
+    run = Run(run_id="d" * 32, token_hash="x", depth="normal", provider="claude",
+              created=now, expires=now + 3600)
+    entry = "https://example.com/start"
+    run.ledger.add_url(entry)
+    _fake.cmds.clear()
+    scraper_proxy.session_open(client, run, {"url": entry})
+    _assert(sessions.nav_policy_of(_fake.cmds[-1]) is not None,
+            f"open reached the new scraper as legacy: {sorted(_fake.cmds[-1])}")
+    client._cap = scraper_proxy.Capability(False, scraper_proxy.MAIN_SCRAPER_BODY_MAX, "")
+    seen = []
+    real = server.intercept
+    server.intercept = lambda *a, **k: (seen.append(a[4]), {"status": "ok", "captured": []})[1]
+    try:
+        scraper_proxy.intercept(client, run, {"url": entry})
+    finally:
+        server.intercept = real
+    _assert(seen and seen[0] is not None, f"intercept reached the new scraper as legacy: {seen}")
+
+
 # ---- the broker's policy fits the scraper's body cap (real client, real Handler) ----
 
 def _shop_link(page: int, i: int) -> str:
