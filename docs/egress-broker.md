@@ -634,8 +634,23 @@ Other reasons use the same frame: `shop search query rejected: contains '://'`,
   `session/open` and `act` request:
   `{"urls": [normalized ledger URLs, newest first, ≤ 20 000], "templates": true}`. Templates
   come from the scraper's own copy of `urlpolicy.SHOP_TEMPLATES` (same module, same checkout),
-  so only the ledger travels. `MAX_REQUEST_BYTES` (`scraper/server.py:55`, 64 KiB) rises to
-  4 MiB for these three endpoints only.
+  so only the ledger travels. The body cap (`urlpolicy.REQUEST_MAX_BYTES`, 64 KiB) rises to
+  4 MiB (`urlpolicy.POLICY_REQUEST_MAX_BYTES`) for these three endpoints only. The broker also
+  caps the serialized policy at `urlpolicy.NAV_POLICY_MAX_BYTES` (the 4 MiB cap less 64 KiB for
+  the rest of the body), keeping the request's own URLs and then the newest ledger URLs: 20 000
+  shop links of ~230 B would otherwise be ~4.6 MB, and every open/act/intercept for the rest of
+  the run would be refused on the header (a connection reset the broker saw as "scraper
+  unavailable"). Dropping the oldest fails closed.
+  - **Which requests are gated:** a request carrying the `nav_policy` key (any value; a
+    malformed one is an empty policy, fail closed) gets the nav gate. A request without the key
+    is legacy and gets none, exactly main's behaviour (§12.4). `run_id` is not the marker: a
+    current shim on the legacy path sends one too. The key's absence is not forgeable where it
+    matters: in the `broker-only` era the guest has neither the scraper bearer nor the `:8123`
+    route, so the broker, which always sends the key, is the scraper's only client. In the
+    `legacy-ok` era a guest can reach the scraper directly with the bearer and omit the key,
+    but it can equally call `/render` on any URL there, so the nav gate is not that era's
+    boundary (§12.4; `scripts/run-agent.sh` names the same exposure). A session is gated or not
+    from its open on; an `act` without the key keeps the last snapshot.
   - The session stores the latest snapshot. Each `act` replaces it before running actions, so
     links harvested from the previous observation are allowed on the next click.
   - The broker cannot be asked: #308 stops the scraper from opening connections to
@@ -2013,8 +2028,9 @@ would have come back "verified" without having been tested. Run T1 before trusti
   Pinned by `tests/test_run_agent_jail.py::test_the_jail_binds_a_per_run_snapshot_of_agent_not_the_live_tree`
   and `::test_each_run_snapshots_the_agent_tree_separately`.
 - **Scraper (new):**
-  - accepts broker requests (with `run_id`, `nav_policy`) and legacy requests (no `nav_policy`:
-    no nav gate, exactly today's behaviour on `/render` and `/intercept`);
+  - accepts broker requests (with `run_id`, `nav_policy`) and legacy requests (no `nav_policy`
+    key: no nav gate, exactly today's behaviour on `/render`, `/intercept` and sessions; the key,
+    not `run_id`, is the marker, see §4.1 `sessions.nav_policy_of`);
   - **`run_id` binds a session when it is given, and is optional on the legacy path until
     PR 4.** `_do_session_open` and `_do_session_op` (`scraper/server.py`) validate it whenever
     it is present — a malformed one, empty string included, is still 400 `bad run_id` — but a

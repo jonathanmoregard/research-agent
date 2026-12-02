@@ -618,6 +618,42 @@ def test_act_goto_forwards_the_gated_url_never_the_raw_one(env):
             assert a["url"] in body["nav_policy"]["urls"]
 
 
+def _shop_link(i: int) -> str:
+    # A typical shop search-result link with tracking params (~230 chars).
+    return (f"https://www.amazon.se/Example-Product-Name-Long-Title-Variant/dp/B0{i:08d}"
+            f"/ref=sr_1_{i}?crid=3QWERTYUIOPAS&dib=eyJ2IjoiMSJ9.abcdefghijklmnop"
+            f"&keywords=vattenkokare+plast&qid=1733140000&sprefix=vattenkok%2Caps%2C120&sr=8-{i}")
+
+
+def test_every_policy_carrying_request_fits_the_scraper_body_cap(env):
+    """20 000 long ledger URLs are ~4.6 MB; the scraper refuses a body over
+    its policy cap. open, act and intercept each send the newest URLs that
+    fit the byte budget (the request's own URLs first), and always a policy:
+    its presence is what marks a request as the broker's (§12.4)."""
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    run = env.app.registry.lookup(tok)
+    run.harvest([_shop_link(i) for i in range(config.NAV_POLICY_MAX_URLS)])
+    env.scraper.replies["/intercept"] = (200, {"status": "ok", "captured": []})
+    env.scraper.requests.clear()
+    assert env.vm(tok, "/v1/scraper/session/open", {"url": "https://shop.example/"})[0] == 200
+    assert env.vm(tok, s + "/act", {"actions": [
+        {"type": "goto", "url": "https://shop.example/"}]})[0] == 200
+    assert env.vm(tok, "/v1/scraper/intercept", {"url": "https://shop.example/"})[0] == 200
+    assert [p.rsplit("/", 1)[-1] for p, _b, _a in env.scraper.requests] == \
+        ["open", "act", "intercept"]
+    for path, body, _a in env.scraper.requests:
+        assert len(json.dumps(body).encode()) <= urlpolicy.POLICY_REQUEST_MAX_BYTES, path
+        policy = body["nav_policy"]
+        assert len(json.dumps(policy).encode()) <= urlpolicy.NAV_POLICY_MAX_BYTES, path
+        urls = policy["urls"]
+        assert urls[0] == "https://shop.example/", path
+        assert urls[1] == _shop_link(config.NAV_POLICY_MAX_URLS - 1), path  # newest
+        assert _shop_link(0) not in urls, path                              # oldest dropped
+        # The budget is used, not just respected: one more URL would not fit.
+        assert len(json.dumps(policy).encode()) + 240 > urlpolicy.NAV_POLICY_MAX_BYTES, path
+
+
 def test_prompt_url_and_its_encoded_form_share_one_ledger_key(env):
     """C3 through the broker: the prompt carries `ö`, the page link `%C3%B6`
     (or the other way round); both fetch, and the scraper gets one form."""

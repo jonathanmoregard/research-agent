@@ -484,7 +484,8 @@ def test_nav_predicate_composition():
     _assert(not pred("https://evil.test/?k=leak"), "unseen URL allowed")
     _assert(not pred("https://seen.test/a?id=2"), "modified URL allowed")
     _assert(not pred("https://www.ikea.com/se/sv/search/?q=https://evil"), "G1 echo allowed")
-    _assert(nav_ledger(None).urls == set(), "missing policy must be empty (fail closed)")
+    # Gated or not is nav_policy_of's call; once gated, garbage is an empty snapshot.
+    _assert(nav_ledger(None).urls == set(), "a null policy must be empty (fail closed)")
     _assert(nav_ledger({"urls": "nope"}).urls == set(), "malformed policy must be empty")
     _assert(urlpolicy.same_site("https://shop.test/", "https://www.shop.test/"), "www")
 
@@ -596,6 +597,95 @@ def test_route_handler_admits_the_chromium_encoded_entry_navigation(monkeypatch)
             _assert(r.result == ("continue",), f"{entry} -> {wire}: {r.result} {s.blocked_navs}")
         finally:
             w.shutdown()
+
+
+# ----- regression: a legacy request gets no nav gate (§12.4), a broker one fails closed -----
+# The discriminator is the `nav_policy` key: the broker sends it on every open,
+# act and intercept (tests/test_broker.py pins that); a legacy shim never does.
+# `run_id` cannot be it: a current shim on the legacy path sends one too.
+
+_CROSS = "https://other-site.test/article?id=7"
+
+
+def _nav_route(url, method="GET"):
+    class _Frame:
+        parent_frame = None
+
+    class _Req:
+        frame = _Frame()
+        def is_navigation_request(self): return True
+
+    req = _Req()
+    req.url, req.method = url, method
+
+    class _Route:
+        request = req
+        result = None
+        def fulfill(self, **kw): self.result = ("fulfill", kw.get("status"))
+        def continue_(self): self.result = ("continue",)
+        def abort(self, *a): self.result = ("abort", a)
+    return _Route()
+
+
+def _cross_site_nav_after(open_cmd, act_extra=None):
+    """Open, act (a click), then feed the installed route handler the
+    main-frame GET to another site; returns the handler's verdict."""
+    w = _worker()
+    try:
+        sid = w.submit(dict(open_cmd, op="open"))["session_id"]
+        s = w._sessions[sid]
+        act = {"op": "act", "session_id": sid, "run_id": open_cmd.get("run_id", ""),
+               "actions": [{"type": "click", "target": {"selector": "a.next"}}]}
+        w.submit(dict(act, **(act_extra or {})))
+        _pattern, handler = s.context.routed
+        r = _nav_route(_CROSS)
+        handler(r)
+        return r.result
+    finally:
+        w.shutdown()
+
+
+def test_a_legacy_session_has_no_nav_gate(monkeypatch):
+    import netguard
+    monkeypatch.setattr(netguard, "is_blocked_host", lambda h: False)  # hermetic: no DNS
+    # An older shim (no run_id) and a current shim on the legacy path (run_id,
+    # still no nav_policy): both get main's behaviour.
+    for open_cmd in ({"url": "https://shop.test/p"},
+                     {"url": "https://shop.test/p", "run_id": RUN}):
+        verdict = _cross_site_nav_after(open_cmd)
+        _assert(verdict == ("continue",), f"legacy {open_cmd} cross-site nav: {verdict}")
+
+
+def test_a_broker_session_with_a_bad_policy_still_fails_closed(monkeypatch):
+    import netguard
+    monkeypatch.setattr(netguard, "is_blocked_host", lambda h: False)
+    for policy in (None, "nope", [], {}, {"urls": "nope"}):
+        verdict = _cross_site_nav_after({"url": "https://shop.test/p", "run_id": RUN,
+                                         "nav_policy": policy})
+        _assert(verdict == ("fulfill", 204), f"nav_policy={policy!r}: {verdict}")
+    # Control: the same navigation, ledgered by the broker on the act.
+    verdict = _cross_site_nav_after({"url": "https://shop.test/p", "run_id": RUN,
+                                     "nav_policy": {"urls": []}},
+                                    {"nav_policy": {"urls": [_CROSS]}})
+    _assert(verdict == ("continue",), f"ledgered nav refused: {verdict}")
+    # An act that drops the key cannot turn a gated session into a legacy one.
+    verdict = _cross_site_nav_after({"url": "https://shop.test/p", "run_id": RUN,
+                                     "nav_policy": {"urls": []}})
+    _assert(verdict == ("fulfill", 204), f"act without policy ungated the session: {verdict}")
+    # ...and it keeps the last snapshot rather than wiping it.
+    verdict = _cross_site_nav_after({"url": "https://shop.test/p", "run_id": RUN,
+                                     "nav_policy": {"urls": [_CROSS]}})
+    _assert(verdict == ("continue",), f"act without policy dropped the snapshot: {verdict}")
+
+
+def test_nav_policy_of_reads_absence_as_legacy_and_garbage_as_empty():
+    from sessions import nav_policy_of
+    _assert(nav_policy_of({}) is None, "absent key must be legacy")
+    _assert(nav_policy_of({"run_id": RUN}) is None, "run_id alone must stay legacy")
+    for bad in (None, "nope", [], 0):
+        _assert(nav_policy_of({"nav_policy": bad}) == {}, f"{bad!r} not read as empty")
+    pol = {"urls": ["https://a.test/"]}
+    _assert(nav_policy_of({"nav_policy": pol}) is pol, "policy not passed through")
 
 
 # ----- regression: submit-after-shutdown hangs -----

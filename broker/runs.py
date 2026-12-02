@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import json
 import secrets
 import threading
 import time
@@ -108,10 +109,22 @@ class Run:
             return urlpolicy.check(url, self.ledger)
 
     def nav_policy(self, extra: list[str] = ()) -> dict:
+        """The snapshot sent with every open/act/intercept: the request's own
+        URLs, then the newest ledger URLs, capped by count and by serialized
+        size (urlpolicy.NAV_POLICY_MAX_BYTES), so the request always fits the
+        scraper's body cap. Dropping the oldest fails closed: a navigation to
+        one of them is refused, never let through."""
         with self.lock:
             urls = [u for u in (urlpolicy.normalize(x) for x in extra) if u]
             urls += self.ledger.recent(config.NAV_POLICY_MAX_URLS - len(urls))
-        return {"urls": urls, "templates": True}
+        policy = {"urls": [], "templates": True}
+        size = len(json.dumps(policy).encode())
+        for url in urls:
+            size += len(json.dumps(url).encode()) + (2 if policy["urls"] else 0)  # ", "
+            if size > urlpolicy.NAV_POLICY_MAX_BYTES:
+                break
+            policy["urls"].append(url)
+        return policy
 
     def refuse(self, reason: str) -> None:
         with self.lock:

@@ -247,6 +247,50 @@ def test_render_never_hands_a_fragment_to_page_goto(monkeypatch):
     assert seen == [f"https://{PUBLIC}/p?x=1"]
 
 
+def _intercept_nav_gate(monkeypatch, nav_policy):
+    """The nav_allowed that intercept() installs for this policy argument."""
+    class Browser:
+        def new_context(self, **kw):
+            return types.SimpleNamespace(new_page=lambda: types.SimpleNamespace(url=""),
+                                         close=lambda: None)
+        def close(self):
+            pass
+
+    class PW:
+        chromium = types.SimpleNamespace(launch=lambda **kw: Browser())
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+
+    class _Stop(Exception):
+        pass
+
+    seen = {}
+
+    def spy(ctx, **kw):
+        seen.update(kw)
+        raise _Stop
+
+    monkeypatch.setattr(server, "sync_playwright", lambda: PW())
+    monkeypatch.setattr(server, "install_request_guard", spy)
+    with pytest.raises(_Stop):
+        server.intercept("https://shop.test/p", [], [".*"], 1000, nav_policy)
+    return seen["nav_allowed"]
+
+
+def test_legacy_intercept_has_no_nav_gate(monkeypatch):
+    # §12.4: a legacy /intercept (no nav_policy) behaves exactly like main.
+    assert _intercept_nav_gate(monkeypatch, None) is None
+
+
+def test_broker_intercept_with_an_empty_policy_fails_closed(monkeypatch):
+    pred = _intercept_nav_gate(monkeypatch, {})
+    assert pred is not None and not pred("https://other-site.test/a")
+    pred = _intercept_nav_gate(monkeypatch, {"urls": ["https://other-site.test/a"]})
+    assert pred("https://other-site.test/a")
+
+
 # --- per-request guard ------------------------------------------------------
 
 class _Route:

@@ -146,11 +146,31 @@ def validate_actions(actions) -> str | None:
     return typed_text_error([a["text"] for a in actions if a["type"] == "fill"])
 
 
+def nav_policy_of(req: dict) -> dict | None:
+    """The request's `nav_policy`, or None for a legacy request.
+
+    The key's presence is what marks a broker request: the broker sends it
+    on every open, act and intercept, and a legacy shim never does. A
+    legacy request gets no nav gate, exactly main's behaviour, so in-flight
+    runs survive the scraper roll (docs/egress-broker.md §12.4). `run_id`
+    cannot be the marker: a current shim on the legacy path sends one too.
+    A present but malformed value is an empty policy (fail closed), never
+    legacy. Which callers can omit the key at all is a network property:
+    only a holder of the scraper bearer reaches this port, which in the
+    `broker-only` era is the broker alone (§12.4, §4.1).
+    """
+    if "nav_policy" not in req:
+        return None
+    policy = req["nav_policy"]
+    return policy if isinstance(policy, dict) else {}
+
+
 def nav_ledger(policy) -> urlpolicy.Ledger:
     """The run's allowed-URL snapshot the broker sends as `nav_policy`.
 
-    Missing or malformed means empty (fail closed: only the entry URL, the
-    current site and the shop templates stay reachable).
+    Malformed means empty (fail closed: only the entry URL, the current
+    site and the shop templates stay reachable). Whether a request is gated
+    at all is `nav_policy_of`'s decision, made before this is called.
     """
     ledger = urlpolicy.Ledger()
     urls = policy.get("urls") if isinstance(policy, dict) else None
@@ -442,15 +462,18 @@ class BrowserWorker(threading.Thread):
         )
         page = context.new_page()
         s = _Session(browser, context, page, run_id=run_id, viewport=viewport)
-        s.nav_ledger = nav_ledger(cmd.get("nav_policy"))
+        policy = nav_policy_of(cmd)
+        s.nav_ledger = nav_ledger(policy)
         sid = uuid.uuid4().hex[:16]
         self._sessions[sid] = s
         try:
             # Inside the try so a failure here still closes the browser.
+            # Gated or not is fixed here, for the session's life: an act
+            # without a policy keeps the last snapshot, it cannot ungate.
             install_request_guard(
                 context,
-                nav_allowed=nav_predicate(cmd["url"], lambda: s.nav_ledger,
-                                          lambda: s.page.url),
+                nav_allowed=None if policy is None else nav_predicate(
+                    cmd["url"], lambda: s.nav_ledger, lambda: s.page.url),
                 on_blocked_nav=s.blocked_navs.append,
             )
             resp = page.goto(urlpolicy.without_fragment(cmd["url"]), wait_until="domcontentloaded",
@@ -473,8 +496,9 @@ class BrowserWorker(threading.Thread):
         req_timeout = int(cmd.get("timeout_ms") or 30000)
         # The broker's latest snapshot: links seen on the previous
         # observation become clickable now.
-        if "nav_policy" in cmd:
-            s.nav_ledger = nav_ledger(cmd.get("nav_policy"))
+        policy = nav_policy_of(cmd)
+        if policy is not None:
+            s.nav_ledger = nav_ledger(policy)
         s.blocked_navs.clear()
         # Defence in depth: the broker already snapped every number.
         actions = urlpolicy.normalize_session_actions(cmd.get("actions") or [], s.viewport)

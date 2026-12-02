@@ -59,6 +59,7 @@ from sessions import (
     get_worker,
     open_session_count,
     nav_ledger,
+    nav_policy_of,
     nav_predicate,
     page_links,
     validate_actions,
@@ -70,10 +71,11 @@ PORT = int(os.environ.get("SCRAPER_PORT", "8000"))
 TOKEN_FILE = os.environ.get("SCRAPER_TOKEN_FILE", "/etc/scraper/token")
 
 MAX_URL_LEN = 4096
-MAX_REQUEST_BYTES = 64 * 1024
+MAX_REQUEST_BYTES = urlpolicy.REQUEST_MAX_BYTES
 # /intercept, /session/open and act carry the run's URL snapshot
-# (`nav_policy`, up to 20 000 URLs), so they get a larger body cap.
-MAX_POLICY_REQUEST_BYTES = 4 * 1024 * 1024
+# (`nav_policy`), so they get a larger body cap; the broker sizes the policy
+# to fit it (urlpolicy.NAV_POLICY_MAX_BYTES).
+MAX_POLICY_REQUEST_BYTES = urlpolicy.POLICY_REQUEST_MAX_BYTES
 MAX_TIMEOUT_MS = 60_000
 DEFAULT_TIMEOUT_MS = 30_000
 # Cap on returned HTML so a malicious target site can't balloon caller
@@ -383,6 +385,7 @@ def intercept(
     compiled = [re.compile(p) for p in capture_patterns]
     # Defence in depth: the broker already snapped every number.
     actions = urlpolicy.normalize_intercept_actions(actions)
+    # None: a legacy request, no nav gate (sessions.nav_policy_of, §12.4).
     ledger = nav_ledger(nav_policy)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
@@ -405,7 +408,8 @@ def intercept(
             # the run's snapshot; see sessions.nav_predicate.
             install_request_guard(
                 ctx,
-                nav_allowed=nav_predicate(url, lambda: ledger, lambda: page.url),
+                nav_allowed=None if nav_policy is None else nav_predicate(
+                    url, lambda: ledger, lambda: page.url),
                 on_blocked_nav=blocked_navs.append,
             )
 
@@ -701,10 +705,11 @@ class Handler(BaseHTTPRequestHandler):
         timeout_ms = _clamp_timeout(req.get("timeout_ms"))
         # Browser launch + goto + observe: wait the goto timeout plus 60 s
         # launch/observe slack so we outlast the worker, never abandon it.
-        self._submit({"op": "open", "url": url, "viewport": viewport,
-                      "timeout_ms": timeout_ms, "run_id": run_id,
-                      "nav_policy": req.get("nav_policy")},
-                     timeout_s=timeout_ms / 1000 + 60)
+        cmd = {"op": "open", "url": url, "viewport": viewport,
+               "timeout_ms": timeout_ms, "run_id": run_id}
+        if "nav_policy" in req:  # absent = legacy, no nav gate (nav_policy_of)
+            cmd["nav_policy"] = req["nav_policy"]
+        self._submit(cmd, timeout_s=timeout_ms / 1000 + 60)
 
     def _do_session_op(self, sid: str, op: str) -> None:
         if not self._check_auth():
@@ -748,8 +753,8 @@ class Handler(BaseHTTPRequestHandler):
             cmd = {"op": "act", "session_id": sid, "actions": actions,
                    "timeout_ms": _clamp_timeout(req.get("timeout_ms")),
                    "run_id": run_id}
-            if "nav_policy" in req:
-                cmd["nav_policy"] = req.get("nav_policy")
+            if "nav_policy" in req:  # absent = legacy (nav_policy_of)
+                cmd["nav_policy"] = req["nav_policy"]
             self._submit(cmd, timeout_s=ACT_BUDGET_MS / 1000 + 30)
             return
         if op == "screenshot":
@@ -854,7 +859,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             out = intercept(url, actions, capture_patterns, timeout_ms,
-                            req.get("nav_policy"))
+                            nav_policy_of(req))
         except BlockedDestination:
             self._json(400, {"status": "error",
                              "error": "host not allowed (redirected)"})

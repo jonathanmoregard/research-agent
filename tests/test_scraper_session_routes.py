@@ -426,6 +426,67 @@ def test_artifacts_get_does_not_start_worker():
             "a real browser worker was started by the artifact pull")
 
 
+# ---- §12.4: the nav_policy key, not run_id, marks a broker request ----
+
+def test_open_forwards_the_policy_key_only_when_the_request_has_one():
+    _fake.cmds.clear()
+    _post("/session/open", {"url": "https://example.com/", "run_id": RUN})
+    _assert("nav_policy" not in _fake.cmds[-1], f"legacy open got a policy: {_fake.cmds[-1]}")
+    _post("/session/open", {"url": "https://example.com/", "run_id": RUN, "nav_policy": None})
+    _assert("nav_policy" in _fake.cmds[-1], f"null policy dropped (would ungate): {_fake.cmds[-1]}")
+
+
+def test_intercept_route_hands_legacy_none_and_a_bad_policy_empty():
+    seen = []
+    real = server.intercept
+    server.intercept = lambda *a, **k: (seen.append(a[4] if len(a) > 4 else k.get("nav_policy"))
+                                        or {"status": "ok", "captured": []})
+    try:
+        base = {"url": "https://example.com/", "actions": [], "capture_patterns": [".*"]}
+        _post("/intercept", base)
+        _post("/intercept", dict(base, nav_policy=None))
+        _post("/intercept", dict(base, nav_policy={"urls": ["https://a.test/"]}))
+    finally:
+        server.intercept = real
+    _assert(seen == [None, {}, {"urls": ["https://a.test/"]}], f"{seen}")
+
+
+# ---- the broker's policy fits the scraper's body cap (real client, real Handler) ----
+
+def _shop_link(page: int, i: int) -> str:
+    # A typical shop search-result link with tracking params (~230 chars).
+    return (f"https://www.amazon.se/Example-Product-Name-Long-Title-Variant/dp/B0{page:03d}{i:05d}"
+            f"/ref=sr_1_{i}?crid=3QWERTYUIOPAS&dib=eyJ2IjoiMSJ9.abcdefghijklmnop"
+            f"&keywords=vattenkokare+plast&qid=1733140000&sprefix=vattenkok%2Caps%2C120&sr=8-{i}")
+
+
+def test_a_full_ledger_still_opens_a_session_through_the_real_scraper():
+    """Ten link-heavy renders put ~4.5 MB of ledger in a 20 000-URL policy;
+    the scraper refuses a body over 4 MiB on the header and resets the
+    connection, which the broker reported as "scraper unavailable" for the
+    rest of the run. The broker now sends the newest URLs that fit."""
+    import time as _time
+    from broker import scraper_proxy
+    from broker.runs import Run
+    client = scraper_proxy.Scraper(base=f"http://127.0.0.1:{_srv_port}",
+                                   token_file=str(_TOKEN_FILE))
+    now = _time.time()
+    run = Run(run_id="c" * 32, token_hash="x", depth="normal", provider="claude",
+              created=now, expires=now + 3600)
+    for page in range(10):
+        scraper_proxy._harvest(run, {"final_url": f"https://www.amazon.se/s?k=v&page={page}",
+                                     "links": [_shop_link(page, i) for i in range(2000)]}, [])
+    entry = "https://example.com/s?k=vattenkokare"  # resolvable under the test guard
+    run.ledger.add_url(entry)
+    _fake.cmds.clear()
+    out = scraper_proxy.session_open(client, run, {"url": entry})
+    _assert(out.get("session_id"), f"open failed: {out}")
+    urls = _fake.cmds[-1]["nav_policy"]["urls"]
+    _assert(urls[0] == entry, "the gated entry URL must lead the policy")
+    _assert(_shop_link(9, 1999) in urls and _shop_link(0, 0) not in urls,
+            "the oldest URLs are the ones dropped")
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
