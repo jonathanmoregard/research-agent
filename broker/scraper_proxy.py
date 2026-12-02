@@ -133,6 +133,16 @@ def _typed(run: Run, fills: list[str], keys: list[str]) -> int:
     return sum(len(t) for t in fills) + len(keys)
 
 
+def _with_nav_policy(run: Run, payload: dict, extra: list[str]) -> None:
+    """Add the nav_policy, sized to what `payload` itself leaves of the
+    scraper's body cap. Measured, not a fixed reserve: the broker accepts
+    act/intercept bodies up to MAX_BROWSER_BODY_BYTES, and `post` re-serializes
+    them with ensure_ascii, which can triple non-ASCII text. 64 bytes cover
+    the `, "nav_policy": ` key the policy is added under."""
+    room = urlpolicy.POLICY_REQUEST_MAX_BYTES - len(json.dumps(payload).encode()) - 64
+    payload["nav_policy"] = run.nav_policy(extra, room)
+
+
 def _harvest(run: Run, out: dict, texts: list[str]) -> None:
     final = out.get("final_url") if isinstance(out.get("final_url"), str) else ""
     urls: list[str] = [final] if final else []
@@ -190,8 +200,8 @@ def intercept(scraper: Scraper, run: Run, req: dict) -> dict:
     run.spend("render")
     run.spend_browser(len(actions), typed)
     payload = {"url": url, "actions": actions, "capture_patterns": patterns,
-               "timeout_ms": timeout_ms, "run_id": run.run_id,
-               "nav_policy": run.nav_policy([url])}
+               "timeout_ms": timeout_ms, "run_id": run.run_id}
+    _with_nav_policy(run, payload, [url])
     status, out = scraper.post("/intercept", payload, config.SCRAPER_TIMEOUT_S["intercept"])
     out = _ok_or_raise(status, out)
     texts: list[str] = []
@@ -226,7 +236,8 @@ def session_open(scraper: Scraper, run: Run, req: dict) -> dict:
     run.spend("browse")
     run.spend_browser(1)
     payload = {"url": url, "viewport": viewport, "timeout_ms": timeout_ms,
-               "run_id": run.run_id, "nav_policy": run.nav_policy([url])}
+               "run_id": run.run_id}
+    _with_nav_policy(run, payload, [url])
     status, out = scraper.post("/session/open", payload, config.SCRAPER_TIMEOUT_S["open"])
     out = _ok_or_raise(status, out)
     sid = out.get("session_id")
@@ -274,8 +285,8 @@ def session_act(scraper: Scraper, run: Run, sid: str, req: dict, owner_of) -> di
     drags, xy = _count_targets(actions)
     run.spend("browse")
     run.spend_browser(len(actions), typed, drags, xy)
-    payload = {"actions": actions, "run_id": run.run_id,
-               "nav_policy": run.nav_policy(gotos)}
+    payload = {"actions": actions, "run_id": run.run_id}
+    _with_nav_policy(run, payload, gotos)
     status, out = scraper.post(f"/session/{sid}/act", payload, config.SCRAPER_TIMEOUT_S["act"])
     if status == 502 and "unknown or expired session" in str(out.get("error", "")):
         with run.lock:

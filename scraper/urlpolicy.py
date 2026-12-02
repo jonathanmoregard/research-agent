@@ -37,9 +37,6 @@ MAX_URL_LEN = 4096
 # carry the run's URL snapshot (`nav_policy`), so they get the larger cap.
 REQUEST_MAX_BYTES = 64 * 1024
 POLICY_REQUEST_MAX_BYTES = 4 * 1024 * 1024
-# What the broker's serialized `nav_policy` may take of that: the cap less an
-# ordinary body's worth for everything else in the request (URL, actions).
-NAV_POLICY_MAX_BYTES = POLICY_REQUEST_MAX_BYTES - REQUEST_MAX_BYTES
 # Free template query: long enough for any product search, too short to
 # smuggle much. Opaque runs (base64/hex/keys) are refused outright.
 MAX_QUERY_LEN = 100

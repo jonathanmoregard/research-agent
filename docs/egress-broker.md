@@ -636,8 +636,9 @@ Other reasons use the same frame: `shop search query rejected: contains '://'`,
   come from the scraper's own copy of `urlpolicy.SHOP_TEMPLATES` (same module, same checkout),
   so only the ledger travels. The body cap (`urlpolicy.REQUEST_MAX_BYTES`, 64 KiB) rises to
   4 MiB (`urlpolicy.POLICY_REQUEST_MAX_BYTES`) for these three endpoints only. The broker also
-  caps the serialized policy at `urlpolicy.NAV_POLICY_MAX_BYTES` (the 4 MiB cap less 64 KiB for
-  the rest of the body), keeping the request's own URLs and then the newest ledger URLs: 20 000
+  caps the serialized policy at what the rest of the forwarded body, measured, leaves of that
+  4 MiB (`scraper_proxy._with_nav_policy`; a fixed reserve would not hold, since an accepted
+  256 KiB act body can triple when re-serialized), keeping the request's own URLs and then the newest ledger URLs: 20 000
   shop links of ~230 B would otherwise be ~4.6 MB, and every open/act/intercept for the rest of
   the run would be refused on the header (a connection reset the broker saw as "scraper
   unavailable"). Dropping the oldest fails closed.

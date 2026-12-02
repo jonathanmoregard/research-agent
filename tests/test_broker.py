@@ -643,15 +643,50 @@ def test_every_policy_carrying_request_fits_the_scraper_body_cap(env):
     assert [p.rsplit("/", 1)[-1] for p, _b, _a in env.scraper.requests] == \
         ["open", "act", "intercept"]
     for path, body, _a in env.scraper.requests:
-        assert len(json.dumps(body).encode()) <= urlpolicy.POLICY_REQUEST_MAX_BYTES, path
-        policy = body["nav_policy"]
-        assert len(json.dumps(policy).encode()) <= urlpolicy.NAV_POLICY_MAX_BYTES, path
-        urls = policy["urls"]
+        size = len(json.dumps(body).encode())
+        assert size <= urlpolicy.POLICY_REQUEST_MAX_BYTES, path
+        urls = body["nav_policy"]["urls"]
         assert urls[0] == "https://shop.example/", path
         assert urls[1] == _shop_link(config.NAV_POLICY_MAX_URLS - 1), path  # newest
         assert _shop_link(0) not in urls, path                              # oldest dropped
         # The budget is used, not just respected: one more URL would not fit.
-        assert len(json.dumps(policy).encode()) + 240 > urlpolicy.NAV_POLICY_MAX_BYTES, path
+        assert size + 240 > urlpolicy.POLICY_REQUEST_MAX_BYTES, path
+
+
+def test_a_maximal_act_body_plus_a_full_ledger_fits_the_scraper_cap(env):
+    """The policy gets what the forwarded body leaves, measured, not a fixed
+    reserve: the broker accepts act bodies up to MAX_BROWSER_BODY_BYTES, and
+    re-serializing them (ensure_ascii) can triple non-ASCII text."""
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    run = env.app.registry.lookup(tok)
+    run.harvest([_shop_link(i) for i in range(config.NAV_POLICY_MAX_URLS)])
+    req = {"actions": [{"type": "click", "target": {"selector": "ö" * 130_000}}]}
+    accepted = len(json.dumps(req, ensure_ascii=False).encode())
+    assert accepted <= config.MAX_BROWSER_BODY_BYTES  # the VM handler takes this body
+    env.scraper.requests.clear()
+    assert env.vm(tok, s + "/act", req)[0] == 200
+    _p, body, _a = env.scraper.requests[-1]
+    assert body["actions"][0]["target"]["selector"] == "ö" * 130_000
+    assert len(json.dumps(body).encode()) <= urlpolicy.POLICY_REQUEST_MAX_BYTES
+    assert len(body["nav_policy"]["urls"]) > 1  # still a useful snapshot
+
+
+@pytest.mark.parametrize("payload", [
+    {"run_id": RUN_A},
+    {"actions": [{"type": "click", "target": {"selector": "ö" * 130_000}}], "run_id": RUN_A},
+])
+def test_a_policy_that_uses_its_whole_room_still_fits(payload):
+    """By construction: a policy exactly as large as the room it is given,
+    added under its key, still leaves the body within the scraper cap."""
+    class _Run:
+        def nav_policy(self, extra, max_bytes):
+            empty = len(json.dumps({"urls": [""], "templates": True}).encode())
+            return {"urls": ["x" * (max_bytes - empty)], "templates": True}
+
+    scraper_proxy._with_nav_policy(_Run(), payload, [])
+    assert len(json.dumps(payload["nav_policy"]).encode()) > 0
+    assert len(json.dumps(payload).encode()) <= urlpolicy.POLICY_REQUEST_MAX_BYTES
 
 
 def test_prompt_url_and_its_encoded_form_share_one_ledger_key(env):

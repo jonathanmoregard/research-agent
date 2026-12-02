@@ -108,12 +108,12 @@ class Run:
         with self.lock:
             return urlpolicy.check(url, self.ledger)
 
-    def nav_policy(self, extra: list[str] = ()) -> dict:
+    def nav_policy(self, extra: list[str], max_bytes: int) -> dict:
         """The snapshot sent with every open/act/intercept: the request's own
         URLs, then the newest ledger URLs, capped by count and by serialized
-        size (urlpolicy.NAV_POLICY_MAX_BYTES), so the request always fits the
-        scraper's body cap. Dropping the oldest fails closed: a navigation to
-        one of them is refused, never let through."""
+        size (`max_bytes`, what the request leaves of the scraper's body cap;
+        see scraper_proxy._with_nav_policy). Dropping the oldest fails closed:
+        a navigation to one of them is refused, never let through."""
         with self.lock:
             urls = [u for u in (urlpolicy.normalize(x) for x in extra) if u]
             urls += self.ledger.recent(config.NAV_POLICY_MAX_URLS - len(urls))
@@ -121,7 +121,7 @@ class Run:
         size = len(json.dumps(policy).encode())
         for url in urls:
             size += len(json.dumps(url).encode()) + (2 if policy["urls"] else 0)  # ", "
-            if size > urlpolicy.NAV_POLICY_MAX_BYTES:
+            if size > max_bytes:
                 break
             policy["urls"].append(url)
         return policy

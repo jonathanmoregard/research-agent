@@ -74,7 +74,7 @@ MAX_URL_LEN = 4096
 MAX_REQUEST_BYTES = urlpolicy.REQUEST_MAX_BYTES
 # /intercept, /session/open and act carry the run's URL snapshot
 # (`nav_policy`), so they get a larger body cap; the broker sizes the policy
-# to fit it (urlpolicy.NAV_POLICY_MAX_BYTES).
+# to fit what the rest of the request leaves (broker/scraper_proxy.py).
 MAX_POLICY_REQUEST_BYTES = urlpolicy.POLICY_REQUEST_MAX_BYTES
 MAX_TIMEOUT_MS = 60_000
 DEFAULT_TIMEOUT_MS = 30_000
