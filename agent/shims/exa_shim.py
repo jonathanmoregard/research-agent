@@ -237,7 +237,7 @@ def _format_answer(name: str, a: object, asked: object = None) -> str:
         and isinstance(a.get("legend"), dict)
         and a["legend"]
         and 0 <= a["score"] <= len(a["legend"]) - 1
-        and set(a["legend"]) <= {str(i) for i in range(len(criteria) if isinstance(criteria, list) else len(a["legend"]))}
+        and set(a["legend"]) == {str(i) for i in range(len(criteria) if isinstance(criteria, list) else len(a["legend"]))}
         and _probs(a.get("probabilities"))
         and set(a["probabilities"]) <= set(a["legend"])
         and _prob(a.get("confidence"))

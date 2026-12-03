@@ -198,6 +198,7 @@ class ExaDecisionsTests(unittest.TestCase):
             {"s": {"type": "score", "score": 1.5, "legend": {"0": "l", "1": "h"}, "probabilities": {"0": 1}, "confidence": 1}},
             {"s": {"type": "score", "score": 2, "legend": {"0": "l", "1": "m", "2": "h"}, "probabilities": {"2": 1}, "confidence": 1}},
             {"s": {"type": "score", "score": 1, "legend": {"0": "l", "1": "h"}, "probabilities": {"7": 1}, "confidence": 1}},
+            {"s": {"type": "score", "score": 0, "legend": {"0": "l"}, "probabilities": {"0": 1}, "confidence": 1}},
         ):
             with self.subTest(answers=answers), patch.object(
                 exa, "_post", return_value={"results": [], "decisions": {"answers": answers}}
