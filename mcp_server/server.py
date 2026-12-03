@@ -1360,9 +1360,11 @@ class _VMBusy(Exception):
 # slots with a backoff that caps at 5 s. A head trying every 0.1 s would win
 # nearly every freed slot against it, so the old waiter ran out its budget.
 # The head therefore tries the slots once on becoming head and then every
-# `_VM_LOCK_HEAD_POLL_SECS` (jittered); a freed slot is then about a coin
-# flip between the head and one old waiter, at ~2.5 s average added to a
-# contended hand-off. Contract step: lower the default to the tick once no
+# `_VM_LOCK_HEAD_POLL_SECS` (jittered), at ~1 s average added to a
+# contended hand-off. 2 s was chosen from a simulated sweep (egress-broker
+# §12.3): 0.1 s starved the old waiter, 5 s overcorrected so that a fast
+# re-arriving old caller took most slots, and 2 s came out near a fair share
+# with nobody busy. Contract step: lower the default to the tick once no
 # pre-queue MCP process can be alive.
 #
 # Remaining limit: a stopped slot HOLDER keeps its slot. That costs one
@@ -1370,7 +1372,7 @@ class _VMBusy(Exception):
 _VM_LOCK_TICK_SECS = 0.1
 _VM_QUEUE_STALE_SECS = 2.0
 _VM_LOCK_HEAD_POLL_SECS = _read_secs(
-    os.environ.get("RESEARCH_LOCK_HEAD_POLL_SECS"), 5.0,
+    os.environ.get("RESEARCH_LOCK_HEAD_POLL_SECS"), 2.0,
     lo=_VM_LOCK_TICK_SECS, hi=60.0, name="RESEARCH_LOCK_HEAD_POLL_SECS")
 _VM_LOCK_RNG = random.Random()
 _QUEUE_ENTRY_LEN = 20

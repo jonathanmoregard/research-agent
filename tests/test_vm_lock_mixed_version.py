@@ -6,9 +6,9 @@ growing x1.5 to 5 s. Against a queue head that polled every 0.1 s it only
 won a freed slot when its poll happened to land first, so behind a
 never-empty queue it mostly ran out its 1800 s budget. The head now tries
 the slots once on becoming head, then about every
-`_VM_LOCK_HEAD_POLL_SECS` (5 s, jittered), which makes a freed slot
-roughly a coin flip between the head and one backed-off old waiter until
-no pre-queue process can be alive (the later contract step).
+`_VM_LOCK_HEAD_POLL_SECS` (2 s, jittered), which gives a backed-off old
+waiter a real chance at a freed slot until no pre-queue process can be
+alive (the later contract step).
 
 Discrete-event simulation on a fake clock, single-threaded:
   * FIFO callers run the REAL `_vm_enqueue` / `_VMTicket.try_admit` /
@@ -173,10 +173,10 @@ def test_an_old_server_waiter_is_admitted_within_budget_against_fifo_callers(one
 def test_an_old_server_gets_a_floor_share_of_the_slot(one_slot, seed):
     """One old-server caller cycling among three FIFO callers (hold ~60 s,
     back after 1 s) over ~3 h of simulated load: its admission share must
-    not collapse. A fair share is 1/4. Measured 2026-12-03: ~0.005 with the
-    0.1 s head poll, 0.56-0.77 with the 5 s default (it now wins MORE than
-    its share when it cycles back this fast; docs/egress-broker.md §12.3
-    has the sweep). The floor guards the starvation the review found."""
+    not collapse. A fair share is 1/4. Measured 2026-12-03 for these seeds:
+    ~0.005 with a 0.1 s head poll, 0.37-0.45 with the 2 s default, and
+    0.56-0.77 with 5 s (docs/egress-broker.md §12.3 has the sweep). The
+    floor guards the starvation the review found."""
     first = {"c0": 0.0, "c1": 0.37, "c2": 0.74, "O": 0.2}
     log = simulate({"O"}, ["c0", "c1", "c2"], 60.0, 1.0, 10000.0, seed, first)
     admitted = [w for w, outcome, _ in log if outcome == "admitted"]

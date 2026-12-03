@@ -20,7 +20,7 @@ each time, which is what live waiters ticking every 0.1 s look like. Not
 waking one while the clock moves is how these tests freeze it.
 
 The queue head tries the slots once on becoming head, then about every
-`_VM_LOCK_HEAD_POLL_SECS` (5 s by default). The schedules therefore move
+`_VM_LOCK_HEAD_POLL_SECS` (2 s by default). The schedules therefore move
 the clock through that interval; the order assertions do not depend on it.
 """
 from __future__ import annotations
@@ -229,7 +229,7 @@ def test_a_waiter_is_not_starved_by_newcomers_that_poll_first(sched):
     and polls before A does. A must be admitted before every newcomer, and
     in particular must not run out its budget."""
     s = sched
-    k = 10  # rounds of 1 s: room for the head's ~5 s slot poll
+    k = 10  # rounds of 1 s: room for the head's jittered slot poll
     assert s.arrive("H") == "admitted"
     assert s.arrive("A", budget=k - 0.5) == "parked"
     newcomers: list[str] = []

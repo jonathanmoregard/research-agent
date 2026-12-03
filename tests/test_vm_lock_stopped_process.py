@@ -10,7 +10,7 @@ A stopped slot HOLDER is the limit that remains: it keeps its slot, so it
 costs one slot, not all of them. The last test pins that down.
 
 The head-poll interval is shortened here (an operator knob) so the
-running-head control does not wait out the 5 s default; the stopped case
+running-head control does not wait out the 2 s default; the stopped case
 does not depend on it, since a caller that becomes head tries at once.
 """
 from __future__ import annotations
