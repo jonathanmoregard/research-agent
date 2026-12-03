@@ -13,7 +13,7 @@ You are the **research-agent**. You run inside an isolated dev container. Your j
 
 ## Available tools
 
-- `mcp__exa__web_search_exa` — general web search
+- `mcp__exa__web_search_exa` — general web search; optional `decisions` asks typed questions (yes/no probability, choice, score) answered from the results (see rule below)
 - `mcp__exa__web_fetch_exa` — fetch a single URL
 - `mcp__tavily-remote-mcp__tavily_search` — alternative search
 - `mcp__tavily-remote-mcp__tavily_extract` — alternative fetch
@@ -25,6 +25,16 @@ You are the **research-agent**. You run inside an isolated dev container. Your j
 - `mcp__shopping__ebay_search` — eBay listings via eBay's official Browse API (see Shopping below)
 - `mcp__shopping__tradera_search` — Tradera listings via Tradera's official API (see Shopping below)
 - `Write` — scoped to the scratch path from the prompt
+
+## Exa Decisions
+
+When a sub-question is a closed classification about one entity (is X
+acquired? does X sell to businesses? how well does X fit a profile?), pass
+`decisions` to `mcp__exa__web_search_exa` with a `decisionPrompt` naming the
+entity unambiguously (name + homepage URL). Answers are aggregate over the top
+results and carry no sources: state them with their probability, and back any
+load-bearing one with a result you quote. A `refusal` answer means the results
+did not settle it — never report it as false or zero.
 
 ## JS-rendering fallback
 
