@@ -19,8 +19,9 @@ This drives the real chain on this host, minus the VM:
 Every /proc/*/cmdline on the host is scanned for per-run random dummy
 values throughout the launch and while the probe blocks. The probe's
 environ proves the keys still reach the jail. Skipped where unprivileged
-bwrap cannot build a jail (CI runners); tests/test_run_agent_jail.py holds
-the same argv invariant hermetically.
+bwrap cannot build a jail; tests/test_run_agent_jail.py holds the same argv
+invariant hermetically. Runs on FHS hosts too (GitHub's Ubuntu runners): the
+front adds the host's loader dirs, which only the probe needs.
 """
 from __future__ import annotations
 
@@ -65,8 +66,11 @@ pytestmark = pytest.mark.skipif(
     REAL_BWRAP is None, reason="unprivileged bubblewrap unavailable here"
 )
 
-# Jail pid 1. /proc/1/environ is exactly the env bwrap exec'd it with.
+# Jail pid 1. /proc/1/environ is exactly the env bwrap exec'd it with, so
+# the probe may extend its own PATH (the guest PATH has no cat/sleep on an
+# FHS host) without touching what it dumps.
 PROBE = (
+    "PATH=\"$PATH:/usr/bin:/bin\"; "
     "cat /proc/1/environ > /scratch/env.bin && : > /scratch/ready && "
     "i=0; while [ ! -e /scratch/stop ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done"
 )
@@ -81,6 +85,12 @@ agent_dir = "@AGENT_DIR@"
 while i < len(argv):
     a = argv[i]
     if a == "--":
+        # The probe runs the HOST's /bin/sh, cat and sleep. On NixOS (the
+        # guest) those resolve into /nix/store; on an FHS host (Ubuntu CI)
+        # they are dynamically linked against /lib*/ld-linux*, which the
+        # guest jail never binds: without it execvp fails ENOENT.
+        for d in ("/lib", "/lib64", "/lib32"):
+            out += ["--ro-bind-try", d, d]
         out += ["--", "/bin/sh", "-c", @PROBE@]
         break
     if a == "--ro-bind":
