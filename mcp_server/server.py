@@ -1332,8 +1332,10 @@ class _VMBusy(Exception):
 #   agent.lock.queue/<seq:020d>  one entry per waiter, flocked LOCK_EX by its
 #                                owner until admission, timeout or death
 #   agent.lock.queue/.mutex      serialises sequence-number assignment
-#   agent.lock.gate              a roll holds it LOCK_EX while it drains;
-#                                the head takes LOCK_SH around its slot try
+#
+# A roll does not queue and needs no extra file: it takes the slot files
+# themselves (slot files are the whole roll protocol), so any roll, old or
+# new, works with any server.
 #
 # Liveness is the kernel's: a dead waiter's entry lock drops with its last
 # fd, and the next caller in line reaps the entry. Prior art: the ZooKeeper
@@ -1353,10 +1355,6 @@ _QUEUE_ENTRY_LEN = 20
 
 def _vm_queue_dir() -> Path:
     return Path(f"{_VM_LOCK_PATH}.queue")
-
-
-def _vm_gate_path() -> Path:
-    return Path(f"{_VM_LOCK_PATH}.gate")
 
 
 def _is_queue_entry(name: str) -> bool:
@@ -1382,9 +1380,8 @@ class _VMTicket:
     own ticket and its own open file descriptions, so concurrent calls in
     one process queue exactly like separate processes do."""
 
-    def __init__(self, slot_fds: list[int], gate_fd: int, entry_fd: int, seq: int):
+    def __init__(self, slot_fds: list[int], entry_fd: int, seq: int):
         self._slot_fds = slot_fds
-        self._gate_fd = gate_fd
         self._entry_fd: int | None = entry_fd
         self.seq = seq
         self._entry_path = _vm_queue_dir() / f"{seq:0{_QUEUE_ENTRY_LEN}d}"
@@ -1427,22 +1424,17 @@ class _VMTicket:
 
     def try_admit(self) -> bool:
         """One admission attempt. Only the head of the queue may try the
-        slots, and only while no roll holds the gate."""
+        slots."""
         if self._held is not None:
             return True
         if not self._is_head():
             return False
-        if not _try_flock(self._gate_fd, fcntl.LOCK_SH):
-            return False  # a roll is draining: no new admissions
-        try:
-            for fd in self._slot_fds:
-                if _try_flock(fd, fcntl.LOCK_EX):
-                    self._held = fd
-                    self._leave_queue()
-                    return True
-            return False
-        finally:
-            fcntl.flock(self._gate_fd, fcntl.LOCK_UN)
+        for fd in self._slot_fds:
+            if _try_flock(fd, fcntl.LOCK_EX):
+                self._held = fd
+                self._leave_queue()
+                return True
+        return False
 
     def close(self) -> None:
         try:
@@ -1452,13 +1444,13 @@ class _VMTicket:
                 with contextlib.suppress(OSError):
                     fcntl.flock(self._held, fcntl.LOCK_UN)
                 self._held = None
-            for fd in (*self._slot_fds, self._gate_fd):
+            for fd in self._slot_fds:
                 os.close(fd)
             self._slot_fds = []
 
 
 def _vm_enqueue() -> _VMTicket:
-    """Open the slots and the gate, then join the queue's tail.
+    """Open the slots, then join the queue's tail.
 
     The entry is created and locked while `.mutex` is held, so no other
     caller ever sees it unlocked: an unlocked entry always means a dead
@@ -1478,8 +1470,6 @@ def _vm_enqueue() -> _VMTicket:
             fds.append(
                 os.open(f"{_VM_LOCK_PATH}.{i}", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
             )
-        gate_fd = os.open(_vm_gate_path(), os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
-        fds.append(gate_fd)
         mutex_fd = os.open(qdir / ".mutex", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
         try:
             # Held for a listdir and a create only; never while waiting.
@@ -1504,7 +1494,7 @@ def _vm_enqueue() -> _VMTicket:
         for fd in fds:
             os.close(fd)
         raise
-    return _VMTicket(fds[:-1], gate_fd, entry_fd, seq)
+    return _VMTicket(fds, entry_fd, seq)
 
 
 @contextlib.contextmanager

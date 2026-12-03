@@ -1296,7 +1296,7 @@ its terminal drain (§12.2), and the protocol choice for a new server meeting an
 | nixos-config deploys itself on merge to `main` (webhook plus poll, `nixos-rebuild switch`). | nixos `modules/nixos/nixos-auto-deploy.nix:166` | A merge is a deploy; the gates sit **between merges**. |
 | ~~research-agent deploys by `git pull --ff-only` every 30 minutes.~~ **Superseded by #432** (first row). | nixos `home/jonathan-linux.nix:801` | ~~Code arrives at an arbitrary moment; everything that runs code must cope with it changing underneath (§12.4).~~ Code now arrives only with a switch, as a new store path. |
 | The host MCP server is a long-lived stdio child of each Claude session. Its `server.py`, including the inline `_GUEST_SCRIPT` and the stdin protocol, is fixed in memory until that session reconnects. | `mcp_server/server.py:1150-1171` | Old `server.py` processes can outlive the code pull by days. The new guest-side code must keep serving them (§12.4). |
-| Research admission is `_VM_SLOTS` (2) cross-process flock slots at `~/.cache/research-agent/agent.lock.<i>`. `research()` polls non-blocking for up to `_VM_LOCK_WAIT_SECS` (1800 s), then returns `research backend busy`. **Since 2026-12-03 (#52) the poll is FIFO:** waiters queue in `agent.lock.queue/`, only the head tries the slots, and a roll can stop new admissions through `agent.lock.gate` (§12.3, "Fair admission"). The slot is held only around `_run_agent`; scanning and the artifact pull happen after release. | `server.py:694-698`, `:793-860`, `:1859-1870`, `:2501-2526` | Holding all slots blocks new runs without failing them, for up to 1800 s. The scraper's in-memory artifacts can still be awaiting a pull after the slot is freed. **The consequence went undrawn until 2026-11-04:** this is exactly why the T2 legacy roll can restart over a finished run's un-pulled artifacts, since the old scraper gives the roll no counter to wait on — see §12.7's legacy-roll row and §12.6 step 2's precondition. A fact can sit in this table, verified, and still have its consequence missed. |
+| Research admission is `_VM_SLOTS` (2) cross-process flock slots at `~/.cache/research-agent/agent.lock.<i>`. `research()` polls non-blocking for up to `_VM_LOCK_WAIT_SECS` (1800 s), then returns `research backend busy`. **Since 2026-12-03 (#52) the poll is FIFO:** waiters queue in `agent.lock.queue/`, only the head tries the slots, and the roll still takes the slot files directly (§12.3, "Fair admission"). The slot is held only around `_run_agent`; scanning and the artifact pull happen after release. | `server.py:694-698`, `:793-860`, `:1859-1870`, `:2501-2526` | Holding all slots blocks new runs without failing them, for up to 1800 s. The scraper's in-memory artifacts can still be awaiting a pull after the slot is freed. **The consequence went undrawn until 2026-11-04:** this is exactly why the T2 legacy roll can restart over a finished run's un-pulled artifacts, since the old scraper gives the roll no counter to wait on — see §12.7's legacy-roll row and §12.6 step 2's precondition. A fact can sit in this table, verified, and still have its consequence missed. |
 | On ssh rc=255, `_dial_agent` re-dials up to 2 times and waits up to 200 s for sshd. | `server.py:524-525`, `:1345-1385` | An undrained VM restart usually costs a full agent re-run, not a failure, but it is not guaranteed (a near-timeout run fails). So the drain is required, not optional. |
 | The research-VM watchdog restarts the VM after 3 failed sshd probes, unless `/run/research-agent/active` is fresh. | nixos `research-agent-microvm-healthcheck.nix:62-110` | A drained restart must look "busy" to the watchdog, or it would fight the roll. |
 | The lane host cannot boot microVMs (no nested KVM). | nixos `tests/microvm.nix:24` | The switchover lane emulates the two VMs as NixOS test nodes (§12.5). |
@@ -1792,18 +1792,17 @@ nightly.
 
 **Fair admission (#52, 2026-12-03).** The old `_vm_lock` polled the slots with a growing backoff
 (0.5 s up to 5 s), so the longest waiter polled slowest and fresh arrivals usually won a freed
-slot: arrival order was inverted (§12.7 row 2). `_vm_lock` now puts a FIFO queue and a drain gate
-in front of the slots. The slot flocks remain the **only** capacity primitive, so a broken queue
-or an old server can cost fairness but can never admit an extra run.
+slot: arrival order was inverted (§12.7 row 2). `_vm_lock` now puts a FIFO queue in front of the
+slots. The slot flocks remain the **only** capacity primitive, so a broken queue or an old server
+can cost fairness but can never admit an extra run.
 
 1. **Enqueue.** Holding `agent.lock.queue/.mutex`, the caller creates
    `agent.lock.queue/<seq:020d>` (`seq` = highest live entry + 1) and flocks it `LOCK_EX`. The
    entry is never visible unlocked, so an unlocked entry always means a dead owner.
 2. **Head test.** For each lower entry, try `LOCK_SH|LOCK_NB`. `EAGAIN` means a live caller is
    ahead. Success means its owner died (the kernel dropped the lock), so the entry is reaped.
-3. **Admit, head only.** `LOCK_SH|LOCK_NB` on `agent.lock.gate`; if that fails a roll is
-   draining and the slots are not touched. Otherwise try the slots with `LOCK_NB`, as before. On a
-   win, unlink the own entry, then drop the gate lock; the next in line becomes head.
+3. **Admit, head only.** Try the slots with `LOCK_NB`, as before. On a win, unlink the own entry;
+   the next in line becomes head.
 4. **Wait.** Fixed 100 ms tick, no backoff. The 1800 s budget, the roll-marker extension and its
    ceiling, and `_VMBusy` are unchanged. A caller that times out unlinks its entry first.
 
@@ -1812,19 +1811,32 @@ blocked worker thread cannot be interrupted, which would break the budget. Prior
 ZooKeeper lock recipe (ephemeral sequential nodes) and an abortable CLH queue, with the kernel
 releasing a dead waiter's lock as the abort signal.
 
-**The roll and the gate.** The roll takes priority through the gate rather than queueing: queued
-behind callers, a deferrable roll capped by `slotWaitSeconds` would always defer. The new roll
-takes a blocking `flock -x` on `agent.lock.gate` (tmpfiles-created, owned by jonathan, opened
-`O_RDONLY` like the slots), then slots `0..N-1` as before, and releases the slots first, then the
-gate. While it holds the gate no new run is admitted, so it waits only for runs already in
-flight; the in-order slot hold alone never gave that property. The server also creates the gate
-itself with `O_CREAT`, like the slot files. Every version pairing is safe:
+**The roll uses the slot files only.** The roll does not join the queue: queued behind callers, a
+deferrable roll capped by `slotWaitSeconds` would always defer. It competes for the slot files
+directly. ~~An earlier draft of this design (2026-12-03) added a drain gate, `agent.lock.gate`,
+that the roll would hold while it waited for in-flight runs, so that the queue head admitted no
+one meanwhile.~~ **Dropped the same day:** a gate stops *every* admission while the roll waits for
+one busy slot. A `deep` run lasts 10-15 min, longer than `slotWaitSeconds` (600 s), so a roll
+would block every new call for that long while the other slot sat free. The new roll lands in
+nixos-config, not here, and works like this:
+
+1. Probe every slot with `flock -n`. If all are free, hold them all and proceed.
+2. If one is busy, release everything and block on **that** busy slot while holding nothing, so
+   capacity stays at N-1 and the other slots keep serving the queue.
+3. Once it wins that slot, take the remaining slots in order.
+
+This supersedes step 2's "holding what you win" walk above, which held slots `0..i-1` while it
+waited for slot `i`.
+
+Slot files are the only protocol between the roll and the server, so every version pairing is
+safe:
 
 | # | Pairing | Behaviour |
 |---|---|---|
-| 1 | New server, old roll | Nobody holds the gate; the roll drains through the slots exactly as before (`tests/test_vm_lock_roll.py`, unmodified) |
-| 2 | Old server, new roll | The old server ignores the gate; the roll still wins the slots |
-| 3 | Old and new servers together | Old servers can jump the queue until their sessions reconnect. No worse than before, and capacity is still N |
+| 1 | New server, old roll | The roll takes the slots exactly as before; the queue only orders callers among themselves (`tests/test_vm_lock_roll.py`, unmodified) |
+| 2 | Old server, new roll | The old server polls the slots directly; the roll still wins them |
+| 3 | New server, new roll | Same slot files. The roll is not in the queue, so it competes with the queue head for each freed slot; the head takes at most the one slot it wins |
+| 4 | Old and new servers together | Old servers can jump the queue until their sessions reconnect. No worse than before, and capacity is still N |
 
 **Why not `ExecStop` drain on the microvm unit:** it would block `nixos-rebuild switch`, and with
 it the auto-deploy service, for up to an agent run (1500 s × up to 3 dials). The deploy's own
@@ -2473,6 +2485,9 @@ than the lane can make. Recorded 2026-11-04 from the lane's own construction:
    have. The 60 s contention probe inside T2c stays regardless: it is the only place either repo
    measures admission *order*, and a green step is not a reason to delete the measurement that
    explains why the step needed a workaround.
+   **Update 2026-12-03:** #52 is fixed here (FIFO admission, §12.3 "Fair admission"), so these
+   workarounds come out of the lane in nixos-config#444. The T2c contention probe stays, as above.
+   From then on it measures the FIFO order rather than the inverted one.
 13. **The lane's "old" code is only as current as a hand-maintained flake pin**, and a stale pin
    produces a *green* run that replays a host nobody is running. Measured 2026-11-05:
    `research-agent-old` sat at `e92646e` while `main` had moved 22 commits to `2cdb188`, across
@@ -2545,8 +2560,8 @@ generations alive at once, plus a roll holding slots — and past the bound a ca
 `research backend busy`. A zero-downtime switchover cannot be claimed on top of an admission
 policy that can starve a caller out. ~~This is a research-agent change, not a switchover PR, and it
 is deliberately not on this branch.~~ **Folded into this branch on 2026-12-03** by the user's
-decision: FIFO admission plus the drain gate (§12.3, "Fair admission"). The roll's side of the
-gate is a nixos-config change. Old MCP processes still poll the slots directly until their sessions
+decision: FIFO admission for callers (§12.3, "Fair admission"). The roll's new slot-only
+acquisition is a nixos-config change. Old MCP processes still poll the slots directly until their sessions
 reconnect, so the precondition is fully met only once every live MCP runs the new code.
 
 **Probe.** `research-switchover-probe` is a host script, run as jonathan. It loops every 120 s

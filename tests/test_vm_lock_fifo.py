@@ -270,7 +270,7 @@ def test_an_old_server_barging_past_the_queue_never_exceeds_capacity(sched, monk
     assert [n for n in sched.order if n in callers] == callers
 
 
-# --- crash, timeout, gate ---------------------------------------------
+# --- crash, timeout ---------------------------------------------------
 
 
 def _entries() -> list[str]:
@@ -331,22 +331,3 @@ def test_a_timed_out_waiter_leaves_the_queue_and_the_next_becomes_head(sched):
     assert _entries() == []
     assert s.order == ["H", "B"]
 
-
-def test_a_draining_roll_on_the_gate_stops_new_admissions(sched):
-    """The new roll holds `agent.lock.gate` exclusively before it takes
-    the slots. While it does, nobody is admitted even with a slot free;
-    once it lets go, the queue proceeds in arrival order."""
-    s = sched
-    gate = os.open(f"{server._VM_LOCK_PATH}.gate", os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        fcntl.flock(gate, fcntl.LOCK_EX)
-        assert s.arrive("A") == "parked"
-        assert s.arrive("B") == "parked"
-        assert s.step("A") == "parked"
-        assert s.step("B") == "parked"
-    finally:
-        os.close(gate)
-    assert s.step("B") == "parked"
-    assert s.step("A") == "admitted"
-    s.drain(prefer=["B", "A"])
-    assert s.order == ["A", "B"]
