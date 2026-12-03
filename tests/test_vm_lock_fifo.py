@@ -514,3 +514,67 @@ def test_without_o_tmpfile_entries_are_linked_from_a_temp_name(sched, monkeypatc
     s.drain(prefer=["B"])
     assert s.order == ["A", "B"]
     assert sorted(os.listdir(_qdir())) == [".tmp.fresh"]
+
+
+# --- the final try at the deadline (review round 2, finding 6) ---------
+#
+# Just before answering busy, a waiter tries the slots once more even if
+# its poll is not due. That final try used to be head-only, so a waiter
+# behind a head whose next poll was still ahead could be refused busy with
+# every slot free. Any waiter now makes it, head or not: a one-time jump
+# ahead of the head, only at the moment it would otherwise give up.
+
+
+def _free_slots() -> list[int]:
+    out = []
+    for i in range(server._VM_SLOTS):
+        fd = os.open(f"{server._VM_LOCK_PATH}.{i}", os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            out.append(i)
+        except BlockingIOError:
+            pass
+        finally:
+            os.close(fd)
+    return out
+
+
+# Budgets under the shortest possible head poll (2 s x 0.75 = 1.5 s), so
+# W1 cannot take a slot before W2's deadline whatever the jitter.
+@pytest.mark.parametrize("budget", [0.3, 1.4])
+def test_a_non_head_waiter_is_not_refused_busy_while_slots_are_free(sched, monkeypatch, budget):
+    monkeypatch.setattr(server, "_VM_SLOTS", 2)
+    monkeypatch.setattr(server, "_VM_LOCK_HEAD_POLL_SECS", 2.0)
+    s = sched
+    assert s.arrive("H0") == "admitted"
+    assert s.arrive("H1") == "admitted"
+    assert s.arrive("W1") == "parked"  # head; its first slot try failed
+    assert s.arrive("W2", budget=budget) == "parked"  # behind W1
+    s.now = 0.1
+    s.free("H0")
+    s.free("H1")  # e.g. a roll releasing both
+    assert _free_slots() == [0, 1]
+    while s.state["W2"] == "parked":
+        s.tick(["W1", "W2"], dt=0.1)
+    assert s.state["W2"] == "admitted", (
+        f"W2 ended {s.state['W2']!r} at t={s.now:.1f}s (budget {budget}s) "
+        f"with slots {_free_slots()} free; W1 is {s.state['W1']!r}"
+    )
+    assert s.state["W1"] == "parked"  # the head was jumped once, not lost
+    s.drain(prefer=["W1"])
+    assert s.order == ["H0", "H1", "W2", "W1"]
+
+
+def test_a_head_gets_its_final_try_too(sched, monkeypatch):
+    monkeypatch.setattr(server, "_VM_SLOTS", 2)
+    monkeypatch.setattr(server, "_VM_LOCK_HEAD_POLL_SECS", 2.0)
+    s = sched
+    assert s.arrive("H0") == "admitted"
+    assert s.arrive("H1") == "admitted"
+    assert s.arrive("W2", budget=0.3) == "parked"
+    s.now = 0.1
+    s.free("H0")
+    s.free("H1")
+    while s.state["W2"] == "parked":
+        s.tick(["W2"], dt=0.1)
+    assert s.state["W2"] == "admitted"

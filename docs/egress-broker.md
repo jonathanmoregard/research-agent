@@ -1815,9 +1815,17 @@ can cost fairness but can never admit an extra run.
      Meanwhile two callers may both act as head; the slot flocks arbitrate, so only order is at
      stake, never capacity.
 4. **Admit, head only.** Try the slots with `LOCK_NB` once on becoming head, then every
-   `_VM_LOCK_HEAD_POLL_SECS` (2 s by default, jittered ±25 %; see "Mixed versions" below), and
-   once more at the deadline, so a call never fails busy while a slot it could take is free. On a
+   `_VM_LOCK_HEAD_POLL_SECS` (2 s by default, jittered ±25 %; see "Mixed versions" below). On a
    win, unlink the own entry; the next in line becomes head.
+   **The one exception, a second bounded inversion next to the stale bypass above:** at its
+   deadline, *any* waiter, head or not, tries the slots once before it answers busy. A call is
+   then never refused while a slot is free. Before round-2 review finding 6 this final try was
+   head-only. A waiter queued behind a head whose next poll was still up to 2.5 s away could then
+   fail `research backend busy` with every slot free, e.g. right after a roll released them all
+   (`test_a_non_head_waiter_is_not_refused_busy_while_slots_are_free`). The inversion is bounded:
+   a waiter jumps the line at most once, only at the moment it would otherwise give up. The slot
+   flocks still bound capacity, and the mixed-version share is unaffected, since an old server's
+   waiter never reaches this code.
 5. **Wait.** Fixed 100 ms tick. The 1800 s budget, the roll-marker extension and its ceiling, and
    `_VMBusy` are unchanged. A caller that times out unlinks its entry first.
 

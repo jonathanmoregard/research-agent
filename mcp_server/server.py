@@ -1345,6 +1345,10 @@ class _VMBusy(Exception):
 #     over but keep it: when it resumes it stamps again and gets its place
 #     back. Briefly two callers may both act as head; the slot flocks
 #     arbitrate, so only order is ever at stake, never capacity.
+# The other bounded inversion: at its deadline any waiter, head or not,
+# tries the slots once before answering busy, so a call is never refused
+# while a slot is free. It can jump the line once, only at the moment it
+# would otherwise give up; capacity is still the slot flocks'.
 # The stamp is written by the same thread that tries the slots, so a fresh
 # stamp proves the wait loop itself is running. CLOCK_MONOTONIC is
 # host-wide, so stamps compare across processes. This is a time-published
@@ -1473,20 +1477,26 @@ class _VMTicket:
         """One tick of the wait: stamp, head test and, if this caller is
         head and its slot poll is due, one try of the slots.
 
-        `final` is the last tick before a busy answer: the head then tries
-        the slots even if its poll is not due, so a call never fails busy
-        while a slot it could have taken is free."""
+        `final` is the last tick before a busy answer: the caller then tries
+        the slots once whether or not it is head and whether or not its poll
+        is due, so a call never fails busy while a slot is free. A non-head
+        that wins this way jumps the line once, only at the moment it would
+        otherwise give up; the slot flocks still bound capacity."""
         if self._held is not None:
             return True
         assert self._entry_fd is not None
         now_ns = time.monotonic_ns()
         _stamp(self._entry_fd, now_ns)
-        if not self._is_head(now_ns):
-            self._next_slot_try_ns = None
-            return False
-        due = self._next_slot_try_ns
-        if not final and due is not None and now_ns < due:
-            return False
+        # The head test also reaps dead predecessors, so it runs every tick,
+        # final or not; only its answer is ignored on the final try.
+        is_head = self._is_head(now_ns)
+        if not final:
+            if not is_head:
+                self._next_slot_try_ns = None
+                return False
+            due = self._next_slot_try_ns
+            if due is not None and now_ns < due:
+                return False
         for fd in self._slot_fds:
             if _try_flock(fd, fcntl.LOCK_EX):
                 self._held = fd
@@ -1624,7 +1634,8 @@ def _vm_lock(wait_secs: float):
     each joins the queue and ticks every `_VM_LOCK_TICK_SECS`; only the
     head tries the slots, on becoming head and then every
     `_VM_LOCK_HEAD_POLL_SECS`, until one frees or `wait_secs` elapses. At
-    the deadline the head tries once more; then the caller leaves the queue
+    the deadline the caller tries once more, head or not (a bounded
+    one-time jump of the line); then it leaves the queue
     and raises `_VMBusy` so it returns a clean busy error. While a drained
     roll is marked (`_ROLL_MARKER_PATH`, §12.7) the wait extends past
     `wait_secs`, up to `_ROLL_WAIT_CEILING_SECS` in total: a roll delays a
