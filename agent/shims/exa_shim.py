@@ -191,26 +191,51 @@ def _fmt_probs(probs: dict) -> str:
     return ", ".join(f"{k}={v}" for k, v in probs.items())
 
 
-def _format_answer(name: str, a: object) -> str:
-    kind = a.get("type") if isinstance(a, dict) else None
-    if kind == "noul":
-        return f"- {name}: noul P(true)={a.get('noul')}"
-    if kind == "choice":
-        return (
-            f"- {name}: choice={a.get('choice')} confidence={a.get('confidence')} "
-            f"[{_fmt_probs(a.get('probabilities') or {})}]"
-        )
-    if kind == "score":
-        legend = a.get("legend") or {}
-        top = str(len(legend) - 1) if legend else "?"
-        return (
-            f"- {name}: score={a.get('score')}/{top} confidence={a.get('confidence')} "
-            f"[{_fmt_probs(a.get('probabilities') or {})}] legend: {_fmt_probs(legend)}"
-        )
-    if kind == "refusal":
-        return f"- {name}: refusal (no answer - not false, not zero)"
+def _prob(v: object) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1
+
+
+def _probs(v: object) -> bool:
+    return isinstance(v, dict) and all(_prob(p) for p in v.values())
+
+
+def _format_answer(name: str, a: object, asked_type: object = None) -> str:
+    """Render one answer; raise ValueError for anything off-contract (wrong
+    type for the question asked, missing or out-of-range values) so the
+    caller dumps it raw instead of passing it off as a normal answer."""
     if a is None:
         return f"- {name}: missing from response (no answer - not false, not zero)"
+    kind = a.get("type") if isinstance(a, dict) else None
+    if kind == "refusal":
+        return f"- {name}: refusal (no answer - not false, not zero)"
+    if asked_type is not None and kind != asked_type:
+        raise ValueError("answer type does not match the question asked")
+    if kind == "noul" and _prob(a.get("noul")):
+        return f"- {name}: noul P(true)={a['noul']}"
+    if (
+        kind == "choice"
+        and isinstance(a.get("choice"), str)
+        and _probs(a.get("probabilities"))
+        and _prob(a.get("confidence"))
+    ):
+        return (
+            f"- {name}: choice={a['choice']} confidence={a['confidence']} "
+            f"[{_fmt_probs(a['probabilities'])}]"
+        )
+    if (
+        kind == "score"
+        and isinstance(a.get("score"), (int, float))
+        and not isinstance(a.get("score"), bool)
+        and isinstance(a.get("legend"), dict)
+        and a["legend"]
+        and _probs(a.get("probabilities"))
+        and _prob(a.get("confidence"))
+    ):
+        legend = a["legend"]
+        return (
+            f"- {name}: score={a['score']}/{len(legend) - 1} confidence={a['confidence']} "
+            f"[{_fmt_probs(a['probabilities'])}] legend: {_fmt_probs(legend)}"
+        )
     raise ValueError("unrecognized answer")
 
 
@@ -234,7 +259,8 @@ def _format_decisions(body: dict, asked: dict) -> str:
     for name in [*asked, *(n for n in answers if n not in asked)]:
         a = answers.get(name)
         try:
-            lines.append(_format_answer(name, a))
+            q = asked.get(name)
+            lines.append(_format_answer(name, a, q.get("type") if isinstance(q, dict) else None))
         except (AttributeError, TypeError, ValueError):
             lines.append(f"- {name}: unrecognized answer {json.dumps(a)[:500]}")
     return "\n".join(lines) + "\n\n---"
@@ -323,7 +349,7 @@ def _handle(msg: dict) -> None:
         except Exception as e:
             _respond(
                 msg_id,
-                result={"content": [{"type": "text", "text": f"ERROR: {e}"}], "isError": True},
+                result={"content": [{"type": "text", "text": "ERROR: " + _UNTRUSTED_TAG.sub("&lt;", str(e))}], "isError": True},
             )
         return
     if msg_id is not None:

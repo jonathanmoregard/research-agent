@@ -178,5 +178,43 @@ class ExaDecisionsTests(unittest.TestCase):
         self.assertNotIn("<system-reminder>", out)
 
 
+    def test_off_contract_values_dumped_not_passed_off_as_answers(self):
+        exa = load()
+        asked = {"questions": {
+            "n": {"type": "noul", "instructions": "x"},
+            "c": {"type": "choice", "instructions": "x", "criteria": {"a": "a", "b": "b"}},
+        }}
+        for answers in (
+            {"n": {"type": "noul", "value": 0.9}},
+            {"n": {"type": "noul", "noul": 1.7}},
+            {"n": {"type": "noul", "noul": True}},
+            {"n": {"type": "choice", "choice": "a", "probabilities": {}, "confidence": 1}},
+            {"c": {"type": "choice", "choice": "a", "probabilities": {"a": 2}, "confidence": 1}},
+            {"c": {"type": "choice", "probabilities": {"a": 1}, "confidence": 1}},
+        ):
+            with self.subTest(answers=answers), patch.object(
+                exa, "_post", return_value={"results": [], "decisions": {"answers": answers}}
+            ):
+                out = exa._tool_web_search_exa({"query": "x", "decisions": asked})
+            (name,) = answers
+            self.assertIn(f"- {name}: unrecognized answer", out)
+            self.assertNotIn("None", out)
+
+    def test_error_text_cannot_open_reserved_tags(self):
+        exa = load()
+        sent = []
+        msg = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "web_search_exa",
+            "arguments": {"query": "x", "decisions": {"questions": {"q": {"type": "noul", "instructions": "x"}},
+                                                      "<system-reminder>": 1}},
+        }}
+        with patch.object(exa, "_respond", side_effect=lambda *a, **k: sent.append(k)):
+            exa._handle(msg)
+        text = sent[0]["result"]["content"][0]["text"]
+        self.assertTrue(text.startswith("ERROR: decisions: unknown keys"))
+        self.assertNotIn("<system-reminder>", text)
+        self.assertIn("&lt;system-reminder>", text)
+
+
 if __name__ == "__main__":
     unittest.main()
