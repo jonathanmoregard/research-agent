@@ -41,6 +41,7 @@ import logging
 import logging.handlers
 import math
 import os
+import random
 import re
 import shlex
 import shutil
@@ -1330,27 +1331,55 @@ class _VMBusy(Exception):
 #
 # Files next to the slots (`<_VM_LOCK_PATH>` = `agent.lock`):
 #   agent.lock.queue/<seq:020d>  one entry per waiter, flocked LOCK_EX by its
-#                                owner until admission, timeout or death
-#   agent.lock.queue/.mutex      serialises sequence-number assignment
+#                                owner until admission, timeout or death,
+#                                and stamped with CLOCK_MONOTONIC every tick
 #
 # A roll does not queue and needs no extra file: it takes the slot files
 # themselves (slot files are the whole roll protocol), so any roll, old or
 # new, works with any server.
 #
-# Liveness is the kernel's: a dead waiter's entry lock drops with its last
-# fd, and the next caller in line reaps the entry. Prior art: the ZooKeeper
-# lock recipe (ephemeral sequential nodes), and an abortable CLH queue
-# where the kernel signals the abort.
+# A lower entry is ahead of us only while its owner is alive AND running:
+#   - unlocked: its owner died (the kernel dropped the lock), so reap it;
+#   - locked, stamp younger than `_VM_QUEUE_STALE_SECS`: alive, wait;
+#   - locked, stamp older: stopped (SIGSTOP / SIGTSTP, a debugger). Pass it
+#     over but keep it: when it resumes it stamps again and gets its place
+#     back. Briefly two callers may both act as head; the slot flocks
+#     arbitrate, so only order is ever at stake, never capacity.
+# The stamp is written by the same thread that tries the slots, so a fresh
+# stamp proves the wait loop itself is running. CLOCK_MONOTONIC is
+# host-wide, so stamps compare across processes. This is a time-published
+# queue lock (He, Scherer and Scott 2005); prior art for the rest is the
+# ZooKeeper lock recipe and an abortable CLH queue.
 #
-# The wait is a short fixed poll, not a blocking flock, on purpose: flock(2)
-# has no timeout and a blocked worker thread cannot be interrupted, which
-# would break the wait budget. Fairness comes from the order, not from
-# blocking. Known limit: a head that is frozen (SIGSTOP) rather than dead
-# keeps its entry lock and blocks everyone behind it until their budgets
-# run out; no flock-based design can tell frozen from slow, and a frozen
-# slot holder has always had the same effect.
+# The wait is a short poll, not a blocking flock, on purpose: flock(2) has
+# no timeout and a blocked worker thread cannot be interrupted, which would
+# break the wait budget. For the same reason enqueueing takes no lock at
+# all (it used to block on a `.mutex` before the budget clock started).
+#
+# Mixed versions: an old (pre-#52) server ignores the queue and polls the
+# slots with a backoff that caps at 5 s. A head trying every 0.1 s would win
+# nearly every freed slot against it, so the old waiter ran out its budget.
+# The head therefore tries the slots once on becoming head and then every
+# `_VM_LOCK_HEAD_POLL_SECS` (jittered); a freed slot is then about a coin
+# flip between the head and one old waiter, at ~2.5 s average added to a
+# contended hand-off. Contract step: lower the default to the tick once no
+# pre-queue MCP process can be alive.
+#
+# Remaining limit: a stopped slot HOLDER keeps its slot. That costs one
+# slot, not all of them, and needs a stop signal to reach the server.
 _VM_LOCK_TICK_SECS = 0.1
+_VM_QUEUE_STALE_SECS = 2.0
+_VM_LOCK_HEAD_POLL_SECS = _read_secs(
+    os.environ.get("RESEARCH_LOCK_HEAD_POLL_SECS"), 5.0,
+    lo=_VM_LOCK_TICK_SECS, hi=60.0, name="RESEARCH_LOCK_HEAD_POLL_SECS")
+_VM_LOCK_RNG = random.Random()
 _QUEUE_ENTRY_LEN = 20
+_QUEUE_STAMP_LEN = 8
+_QUEUE_TMP_PREFIX = ".tmp."
+_QUEUE_TMP_SWEEP_SECS = 60.0
+# 0 where the platform has no O_TMPFILE; `_vm_new_entry` then uses the
+# temp-name fallback.
+_O_TMPFILE = getattr(os, "O_TMPFILE", 0)
 
 
 def _vm_queue_dir() -> Path:
@@ -1372,6 +1401,17 @@ def _try_flock(fd: int, op: int) -> bool:
         raise
 
 
+def _stamp(fd: int, now_ns: int) -> None:
+    os.pwrite(fd, now_ns.to_bytes(_QUEUE_STAMP_LEN, "little"), 0)
+
+
+def _stamp_is_fresh(fd: int, now_ns: int) -> bool:
+    raw = os.pread(fd, _QUEUE_STAMP_LEN, 0)
+    if len(raw) != _QUEUE_STAMP_LEN:
+        return False  # never stamped: not a running waiter
+    return now_ns - int.from_bytes(raw, "little") < _VM_QUEUE_STALE_SECS * 1e9
+
+
 class _VMTicket:
     """One caller's place in the admission queue plus the fds it needs.
 
@@ -1386,14 +1426,16 @@ class _VMTicket:
         self.seq = seq
         self._entry_path = _vm_queue_dir() / f"{seq:0{_QUEUE_ENTRY_LEN}d}"
         self._held: int | None = None
+        # When the head may next try the slots; None = at once (on
+        # becoming head).
+        self._next_slot_try_ns: int | None = None
 
-    def _is_head(self) -> bool:
-        """True if every lower-numbered entry is gone or dead.
+    def _is_head(self, now_ns: int) -> bool:
+        """True if no lower-numbered entry belongs to a live, running waiter.
 
-        A predecessor whose entry we can share-lock has no live owner (its
-        owner held LOCK_EX until it left), so its entry is reaped here. A
-        reaped name is never reused while we wait: new entries are numbered
-        above every live one, ours included."""
+        Dead predecessors are reaped here. A reaped name is never reused
+        while we wait: new entries are numbered above every entry present,
+        ours included. Stopped predecessors are passed over, not reaped."""
         qdir = _vm_queue_dir()
         for name in sorted(n for n in os.listdir(qdir) if _is_queue_entry(n)):
             if int(name) >= self.seq:
@@ -1404,10 +1446,13 @@ class _VMTicket:
             except FileNotFoundError:
                 continue  # admitted or timed out meanwhile
             try:
-                if not _try_flock(fd, fcntl.LOCK_SH):
+                if _try_flock(fd, fcntl.LOCK_SH):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(path)  # dead predecessor
+                    continue
+                if _stamp_is_fresh(fd, now_ns):
                     return False  # a live caller is ahead of us
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(path)  # dead predecessor
+                # Locked but stale: stopped. Skip it; it may resume.
             finally:
                 os.close(fd)
         return True
@@ -1422,18 +1467,31 @@ class _VMTicket:
         os.close(self._entry_fd)
         self._entry_fd = None
 
-    def try_admit(self) -> bool:
-        """One admission attempt. Only the head of the queue may try the
-        slots."""
+    def try_admit(self, final: bool = False) -> bool:
+        """One tick of the wait: stamp, head test and, if this caller is
+        head and its slot poll is due, one try of the slots.
+
+        `final` is the last tick before a busy answer: the head then tries
+        the slots even if its poll is not due, so a call never fails busy
+        while a slot it could have taken is free."""
         if self._held is not None:
             return True
-        if not self._is_head():
+        assert self._entry_fd is not None
+        now_ns = time.monotonic_ns()
+        _stamp(self._entry_fd, now_ns)
+        if not self._is_head(now_ns):
+            self._next_slot_try_ns = None
+            return False
+        due = self._next_slot_try_ns
+        if not final and due is not None and now_ns < due:
             return False
         for fd in self._slot_fds:
             if _try_flock(fd, fcntl.LOCK_EX):
                 self._held = fd
                 self._leave_queue()
                 return True
+        interval = _VM_LOCK_HEAD_POLL_SECS * _VM_LOCK_RNG.uniform(0.75, 1.25)
+        self._next_slot_try_ns = now_ns + int(interval * 1e9)
         return False
 
     def close(self) -> None:
@@ -1449,13 +1507,88 @@ class _VMTicket:
             self._slot_fds = []
 
 
+def _vm_sweep_queue_tmp(qdir: Path) -> None:
+    """Remove temp names a crashed fallback enqueuer left behind. Only an
+    unlocked name at least `_QUEUE_TMP_SWEEP_SECS` old: a fresh one may be
+    a live enqueuer between its create and its flock."""
+    cutoff = time.time() - _QUEUE_TMP_SWEEP_SECS
+    for name in os.listdir(qdir):
+        if not name.startswith(_QUEUE_TMP_PREFIX):
+            continue
+        path = qdir / name
+        try:
+            if os.stat(path).st_mtime > cutoff:
+                continue
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        except FileNotFoundError:
+            continue
+        try:
+            if _try_flock(fd, fcntl.LOCK_SH):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+        finally:
+            os.close(fd)
+
+
+def _vm_new_entry(qdir: Path) -> tuple[int, int]:
+    """Create this caller's queue entry; return (fd, seq).
+
+    The file is created nameless (O_TMPFILE), locked and stamped, and only
+    then linked under the next free number, so an entry appears locked and
+    stamped or not at all, and a crash before the link leaves nothing. Two
+    callers racing for one number: the loser's link fails with EEXIST and
+    it retries with a fresh number. Nothing here blocks.
+
+    Fallback where the filesystem has no O_TMPFILE: a `.tmp.<uuid>` name
+    (readers ignore it) linked the same way, then removed."""
+    fd = -1
+    tmp_path: Path | None = None
+    if _O_TMPFILE:
+        try:
+            fd = os.open(qdir, _O_TMPFILE | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        except OSError as e:
+            if e.errno not in (errno.EOPNOTSUPP, errno.EISDIR, errno.EINVAL):
+                raise
+    if fd < 0:
+        _vm_sweep_queue_tmp(qdir)
+        tmp_path = qdir / f"{_QUEUE_TMP_PREFIX}{uuid.uuid4().hex}"
+        fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    src = str(tmp_path) if tmp_path is not None else f"/proc/self/fd/{fd}"
+    dir_fd = -1
+    try:
+        # A new inode nobody else has opened (or, in the fallback, a fresh
+        # one the sweep leaves alone), so this cannot be contended.
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _stamp(fd, time.monotonic_ns())
+        # Python < 3.13 implements os.link with link(2) unless a dir_fd is
+        # given, and link(2) does not follow the /proc/self/fd magic link
+        # (it fails EXDEV). Passing a dir_fd makes it linkat(2) with
+        # AT_SYMLINK_FOLLOW; both paths are absolute, so the fd is
+        # otherwise unused.
+        dir_fd = os.open(qdir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        while True:
+            seq = 1 + max(
+                (int(n) for n in os.listdir(qdir) if _is_queue_entry(n)), default=0
+            )
+            dst = qdir.absolute() / f"{seq:0{_QUEUE_ENTRY_LEN}d}"
+            try:
+                os.link(src, dst, dst_dir_fd=dir_fd, follow_symlinks=True)
+                return fd, seq
+            except FileExistsError:
+                continue  # another caller took this number first
+    except BaseException:
+        os.close(fd)
+        raise
+    finally:
+        if dir_fd >= 0:
+            os.close(dir_fd)
+        if tmp_path is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_path)
+
+
 def _vm_enqueue() -> _VMTicket:
     """Open the slots, then join the queue's tail.
-
-    The entry is created and locked while `.mutex` is held, so no other
-    caller ever sees it unlocked: an unlocked entry always means a dead
-    owner. A crash between create and lock leaves exactly that, and the
-    next caller in line reaps it like any other dead entry.
 
     Every fd is opened one at a time and closed again if a later step
     raises (EMFILE at ulimit, ENOSPC on the cache tmpfs, a permission
@@ -1470,26 +1603,7 @@ def _vm_enqueue() -> _VMTicket:
             fds.append(
                 os.open(f"{_VM_LOCK_PATH}.{i}", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
             )
-        mutex_fd = os.open(qdir / ".mutex", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
-        try:
-            # Held for a listdir and a create only; never while waiting.
-            fcntl.flock(mutex_fd, fcntl.LOCK_EX)
-            seq = 1 + max(
-                (int(n) for n in os.listdir(qdir) if _is_queue_entry(n)), default=0
-            )
-            entry_path = qdir / f"{seq:0{_QUEUE_ENTRY_LEN}d}"
-            entry_fd = os.open(
-                entry_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC, 0o600
-            )
-            try:
-                fcntl.flock(entry_fd, fcntl.LOCK_EX)
-            except BaseException:
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(entry_path)
-                os.close(entry_fd)
-                raise
-        finally:
-            os.close(mutex_fd)
+        entry_fd, seq = _vm_new_entry(qdir)
     except BaseException:
         for fd in fds:
             os.close(fd)
@@ -1505,15 +1619,16 @@ def _vm_lock(wait_secs: float):
     dial the guest at once. Each slot is its own lock file
     (`<_VM_LOCK_PATH>.<i>`); holding one means holding a flock on it.
     Callers are admitted in arrival order (#52, see the queue notes above):
-    each joins the queue, and only the head tries the slots, every
-    `_VM_LOCK_TICK_SECS`, until one frees or `wait_secs` elapses; on timeout
-    it leaves the queue and raises `_VMBusy` so the caller returns a clean
-    busy error. While a drained roll is marked (`_ROLL_MARKER_PATH`, §12.7)
-    the wait extends past `wait_secs`, up to `_ROLL_WAIT_CEILING_SECS` in
-    total: a roll delays a call, it must not fail it. The slot is always
-    released and every fd closed on exit — a crash inside the `with` body
-    still frees it because flock is tied to the open fd (kernel drops it
-    when the process dies).
+    each joins the queue and ticks every `_VM_LOCK_TICK_SECS`; only the
+    head tries the slots, on becoming head and then every
+    `_VM_LOCK_HEAD_POLL_SECS`, until one frees or `wait_secs` elapses. At
+    the deadline the head tries once more; then the caller leaves the queue
+    and raises `_VMBusy` so it returns a clean busy error. While a drained
+    roll is marked (`_ROLL_MARKER_PATH`, §12.7) the wait extends past
+    `wait_secs`, up to `_ROLL_WAIT_CEILING_SECS` in total: a roll delays a
+    call, it must not fail it. The slot is always released and every fd
+    closed on exit — a crash inside the `with` body still frees it because
+    flock is tied to the open fd (kernel drops it when the process dies).
 
     Slot count is read per-call from the module global so tests (and an
     operator exporting RESEARCH_SLOTS) can change it without reimport. If
@@ -1527,7 +1642,7 @@ def _vm_lock(wait_secs: float):
         deadline = start + wait_secs
         ceiling = start + max(wait_secs, _ROLL_WAIT_CEILING_SECS)
         roll_seen = False
-        while not ticket.try_admit():
+        while True:
             now = time.monotonic()
             if deadline - now <= 0 and _rolling():
                 if not roll_seen:
@@ -1535,6 +1650,8 @@ def _vm_lock(wait_secs: float):
                 roll_seen = True
                 deadline = min(ceiling, now + _ROLL_RELEASE_GRACE_SECS)
             remaining = deadline - now
+            if ticket.try_admit(final=remaining <= 0):
+                break
             if remaining <= 0:
                 raise _VMBusy(during_roll=roll_seen) from None
             time.sleep(min(_VM_LOCK_TICK_SECS, remaining))

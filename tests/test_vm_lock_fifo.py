@@ -9,8 +9,19 @@ wait out its whole budget and fail `research backend busy` (measured: a
 These tests drive the public `_vm_lock` from threads (each call opens its
 own fds, so threads contend exactly like separate processes) and replace
 the module's clock and sleep with a scheduler: every waiter parks on its
-own event when it would sleep, and the test chooses who wakes next. No
-wall clock is involved, so the schedules are deterministic.
+own event when it would sleep, and the test chooses who wakes next and how
+far the clock moves. No wall clock is involved, so the schedules are
+deterministic.
+
+A parked waiter is, to the others, a waiter whose wait loop is not running:
+its queue stamp ages while the clock moves. So `tick()` advances the clock
+in steps shorter than the stale-stamp bound and wakes every parked waiter
+each time, which is what live waiters ticking every 0.1 s look like. Not
+waking one while the clock moves is how these tests freeze it.
+
+The queue head tries the slots once on becoming head, then about every
+`_VM_LOCK_HEAD_POLL_SECS` (5 s by default). The schedules therefore move
+the clock through that interval; the order assertions do not depend on it.
 """
 from __future__ import annotations
 
@@ -20,12 +31,15 @@ import random
 import threading
 import time
 import types
+from pathlib import Path
 
 import pytest
 
 import mcp_server.server as server
 
 SETTLE = 10.0  # real seconds a thread may take to reach its next park
+BIG = 1e6  # a budget no schedule here runs out
+TICK = 1.0  # clock step of tick(): well under the 2 s stale-stamp bound
 
 
 class Sched:
@@ -46,7 +60,12 @@ class Sched:
         self.errors: dict[str, BaseException] = {}
         self.order: list[str] = []
         self.threads: list[threading.Thread] = []
-        self.time = types.SimpleNamespace(sleep=self._sleep, monotonic=lambda: self.now)
+        self.time = types.SimpleNamespace(
+            sleep=self._sleep,
+            monotonic=lambda: self.now,
+            monotonic_ns=lambda: round(self.now * 1e9),
+            time=time.time,  # wall clock: only file mtimes are compared to it
+        )
 
     # --- fake time -----------------------------------------------------
     def _sleep(self, secs: float) -> None:
@@ -94,7 +113,7 @@ class Sched:
         assert st != "error", f"{name} raised {self.errors[name]!r}"
         return st
 
-    def arrive(self, name: str, budget: float = 60.0) -> str:
+    def arrive(self, name: str, budget: float = BIG) -> str:
         self.state[name] = "running"
         self.wake[name] = threading.Event()
         self.release[name] = threading.Event()
@@ -104,12 +123,21 @@ class Sched:
         return self._settle(name)
 
     def step(self, name: str) -> str:
-        """Wake a parked caller for one tick; return where it ends up."""
+        """Wake a parked caller for one loop iteration at the current time;
+        return where it ends up."""
         assert self.state[name] == "parked", (name, self.state[name])
         with self.cv:
             self.state[name] = "running"
         self.wake[name].set()
         return self._settle(name)
+
+    def tick(self, order: list[str] | None = None, dt: float = TICK) -> None:
+        """Advance the clock by `dt`, then wake every parked caller once, in
+        `order` (default: arrival order)."""
+        self.now += dt
+        for n in self.in_state("parked", order):
+            if self.state[n] == "parked":
+                self.step(n)
 
     def free(self, name: str) -> None:
         """An admitted caller leaves its `with` body, releasing its slot."""
@@ -123,18 +151,22 @@ class Sched:
         names = among if among is not None else list(self.state)
         return [n for n in names if self.state[n] == st]
 
+    def run_until(self, name: str, st: str, order: list[str] | None = None) -> None:
+        for _ in range(1000):
+            if self.state[name] == st:
+                return
+            self.tick(order)
+        raise AssertionError(f"{name} never reached {st}: {self.state}")
+
     def drain(self, prefer: list[str]) -> None:
-        """Free whoever is admitted and wake parked callers in `prefer`
+        """Free whoever is admitted and tick parked callers in `prefer`
         order until nobody is left waiting."""
         for _ in range(1000):
             for n in self.in_state("admitted"):
                 self.free(n)
-            parked = self.in_state("parked", prefer)
-            if not parked:
+            if not self.in_state("parked", prefer):
                 return
-            for n in parked:
-                if self.state[n] == "parked":
-                    self.step(n)
+            self.tick(prefer)
         raise AssertionError(f"drain did not finish: {self.state}")
 
     def shutdown(self) -> None:
@@ -146,16 +178,38 @@ class Sched:
             t.join(SETTLE)
 
 
+class _PickRng:
+    """Stand-in for the head-poll jitter source: answers `uniform(lo, hi)`
+    from a script ("lo" / "hi"), then with the midpoint."""
+
+    def __init__(self, picks: list[str]):
+        self.picks = list(picks)
+
+    def uniform(self, lo: float, hi: float) -> float:
+        if not self.picks:
+            return (lo + hi) / 2
+        return lo if self.picks.pop(0) == "lo" else hi
+
+
 @pytest.fixture
 def sched(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_VM_LOCK_PATH", tmp_path / "agent.lock")
     monkeypatch.setattr(server, "_VM_SLOTS", 1)
     # Never read the host's real roll marker.
     monkeypatch.setattr(server, "_ROLL_MARKER_PATH", tmp_path / "rolling")
+    monkeypatch.setattr(server, "_VM_LOCK_RNG", random.Random(0), raising=False)
     s = Sched()
     monkeypatch.setattr(server, "time", s.time)
     yield s
     s.shutdown()
+
+
+def _qdir() -> Path:
+    return Path(f"{server._VM_LOCK_PATH}.queue")
+
+
+def _entries() -> list[str]:
+    return sorted(n for n in os.listdir(_qdir()) if len(n) == 20 and n.isdigit())
 
 
 def test_a_freed_slot_goes_to_the_earliest_waiter_not_the_first_to_wake(sched):
@@ -175,7 +229,7 @@ def test_a_waiter_is_not_starved_by_newcomers_that_poll_first(sched):
     and polls before A does. A must be admitted before every newcomer, and
     in particular must not run out its budget."""
     s = sched
-    k = 5
+    k = 10  # rounds of 1 s: room for the head's ~5 s slot poll
     assert s.arrive("H") == "admitted"
     assert s.arrive("A", budget=k - 0.5) == "parked"
     newcomers: list[str] = []
@@ -202,9 +256,9 @@ def test_a_waiter_is_not_starved_by_newcomers_that_poll_first(sched):
 
 def _random_schedule(s: Sched, rng: random.Random, slots: int, barger: bool = False):
     """Callers arrive over time in a fixed order while the scheduler wakes,
-    frees and (optionally) lets an old-style server barge in at random.
-    Checks the capacity invariant after every action; returns the
-    queue-using callers in arrival order."""
+    ticks the clock, frees and (optionally) lets an old-style server barge
+    in at random. Checks the capacity invariant after every action; returns
+    the queue-using callers in arrival order."""
     holders = [f"H{i}" for i in range(slots)]
     for h in holders:
         assert s.arrive(h) == "admitted"
@@ -221,7 +275,7 @@ def _random_schedule(s: Sched, rng: random.Random, slots: int, barger: bool = Fa
         if admitted:
             actions.append("free")
         if parked:
-            actions.append("step")
+            actions += ["step", "tick"]
         if barger:
             actions.append("barge" if not barged or rng.random() < 0.5 else "unbarge")
         act = rng.choice(actions)
@@ -231,6 +285,8 @@ def _random_schedule(s: Sched, rng: random.Random, slots: int, barger: bool = Fa
             s.free(rng.choice(admitted))
         elif act == "step":
             s.step(rng.choice(parked))
+        elif act == "tick":
+            s.tick(rng.sample(parked, len(parked)))
         elif act == "barge" or (act == "unbarge" and not barged):
             i = rng.randrange(slots)
             fd = os.open(f"{server._VM_LOCK_PATH}.{i}", os.O_CREAT | os.O_RDWR, 0o600)
@@ -273,11 +329,6 @@ def test_an_old_server_barging_past_the_queue_never_exceeds_capacity(sched, monk
 # --- crash, timeout ---------------------------------------------------
 
 
-def _entries() -> list[str]:
-    qdir = f"{server._VM_LOCK_PATH}.queue"
-    return sorted(n for n in os.listdir(qdir) if len(n) == 20 and n.isdigit())
-
-
 def _enqueue_in_child_and_die() -> None:
     """A forked child joins the queue and is killed before it leaves it."""
     pid = os.fork()
@@ -307,9 +358,9 @@ def test_a_waiter_that_died_in_the_queue_is_reaped(sched):
     assert s.arrive("B") == "parked"
     assert len(_entries()) == 3
     s.free("H")
-    assert s.step("A") == "admitted"
+    s.run_until("A", "admitted", ["A", "B"])
     s.free("A")
-    assert s.step("B") == "admitted"
+    s.run_until("B", "admitted", ["B"])  # B reaps the dead entry on its way
     assert _entries() == []
     s.free("B")
     assert s.order == ["H", "A", "B"]
@@ -331,3 +382,135 @@ def test_a_timed_out_waiter_leaves_the_queue_and_the_next_becomes_head(sched):
     assert _entries() == []
     assert s.order == ["H", "B"]
 
+
+# --- frozen and thawed heads (review finding 2) -----------------------
+#
+# A stopped (SIGSTOP / SIGTSTP) waiter keeps its fds, so its entry stays
+# locked: by locks alone it is indistinguishable from a live one, and a
+# stopped HEAD used to hold every later caller off every free slot until
+# their budgets ran out. Each waiter now stamps its entry every tick; a
+# locked entry whose stamp is older than `_VM_QUEUE_STALE_SECS` (2 s) is
+# passed over, but not reaped, since its owner may resume.
+
+
+def test_a_frozen_head_is_passed_over_after_two_seconds_and_not_reaped(sched):
+    s = sched
+    assert s.arrive("H") == "admitted"
+    assert s.arrive("A") == "parked"  # head; frozen from here on
+    assert s.arrive("B") == "parked"
+    s.free("H")  # the slot is free; only A's entry stands in B's way
+    s.now += 1.0
+    assert s.step("B") == "parked"  # A's stamp is 1 s old: still ahead
+    s.now += 1.5
+    assert s.step("B") == "admitted"  # 2.5 s: A is passed over
+    assert len(_entries()) == 1  # A's entry is still there
+    s.free("B")
+    s.drain(prefer=["A"])  # A resumes and still gets in
+    assert s.order == ["H", "B", "A"]
+
+
+def test_a_thawed_head_regains_its_place_ahead_of_later_arrivals(sched, monkeypatch):
+    """B passes over a frozen A and becomes head. When A resumes, B must
+    step back behind it rather than keep polling as a second head. The
+    poll jitter is scripted so that B's next slot poll would come before
+    A's: a B that stayed head would be admitted first."""
+    s = sched
+    monkeypatch.setattr(server, "_VM_LOCK_HEAD_POLL_SECS", 10.0, raising=False)
+    monkeypatch.setattr(server, "_VM_LOCK_RNG", _PickRng(["hi", "lo"]), raising=False)
+    assert s.arrive("H") == "admitted"
+    assert s.arrive("A") == "parked"  # head, polls the slots at t=0 (+12.5 s next)
+    s.now += 3.0  # A frozen for 3 s
+    assert s.arrive("B") == "parked"  # passes A over, polls at t=3 (+7.5 s next)
+    assert s.step("A") == "parked"  # A thaws: fresh stamp
+    assert s.arrive("C") == "parked"
+    assert len(_entries()) == 3
+    s.free("H")
+    s.drain(prefer=["C", "B", "A"])  # later arrivals poll first
+    assert s.order == ["H", "A", "B", "C"]
+
+
+# --- enqueue without a mutex (review finding 3) -----------------------
+#
+# Enqueue used to take a blocking flock on `agent.lock.queue/.mutex` before
+# the budget clock started, so whoever held it (a process stopped inside
+# that critical section) hung every new call with no busy answer. An entry
+# is now an O_TMPFILE that is locked and stamped, then linked under the
+# next free number; a lost race on the number is an EEXIST and a retry.
+
+
+def test_a_held_queue_mutex_cannot_block_a_call_past_its_budget(sched):
+    _qdir().mkdir(mode=0o700)
+    mutex = os.open(_qdir() / ".mutex", os.O_CREAT | os.O_RDWR, 0o600)
+    fcntl.flock(mutex, fcntl.LOCK_EX)  # stand-in for a stopped enqueuer
+    outcome: dict[str, str] = {}
+
+    def call() -> None:
+        try:
+            with server._vm_lock(0):
+                outcome["r"] = "admitted"
+        except server._VMBusy:
+            outcome["r"] = "busy"
+
+    t = threading.Thread(target=call, daemon=True)
+    try:
+        t.start()
+        t.join(3.0)
+        assert not t.is_alive(), "_vm_lock(0) still blocked after 3 s on a held .mutex"
+    finally:
+        os.close(mutex)
+        t.join(SETTLE)
+    assert outcome == {"r": "admitted"}  # the only slot is free
+
+
+def test_enqueue_retries_when_another_caller_takes_its_number(sched, monkeypatch):
+    real_link = os.link
+    raced: list[str] = []
+
+    def link_after_a_racer(src, dst, *a, **kw):
+        if not raced:  # another enqueuer links this number first
+            raced.append(os.path.basename(dst))
+            os.close(os.open(dst, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+        return real_link(src, dst, *a, **kw)
+
+    monkeypatch.setattr(server.os, "link", link_after_a_racer)
+    ticket = server._vm_enqueue()
+    try:
+        assert raced == [f"{1:020d}"]
+        assert ticket.seq == 2
+        assert _entries() == [f"{1:020d}", f"{2:020d}"]
+    finally:
+        ticket.close()
+
+
+def test_an_enqueuer_killed_before_its_link_leaves_nothing_behind(sched):
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            server.os.link = lambda *a, **kw: os._exit(0)  # killed right here
+            server._vm_enqueue()
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0, "child never reached the link"
+    assert os.listdir(_qdir()) == []
+
+
+def test_without_o_tmpfile_entries_are_linked_from_a_temp_name(sched, monkeypatch):
+    """Fallback for filesystems without O_TMPFILE: a `.tmp.<uuid>` name
+    that readers ignore. A crash can leave one behind; the next enqueuer
+    removes it once it is unlocked and a minute old, never a fresh one
+    (that may be a live enqueuer between its create and its flock)."""
+    monkeypatch.setattr(server, "_O_TMPFILE", 0, raising=False)
+    s = sched
+    _qdir().mkdir(mode=0o700)
+    stale, fresh = _qdir() / ".tmp.stale", _qdir() / ".tmp.fresh"
+    stale.touch()
+    fresh.touch()
+    hour_ago = time.time() - 3600
+    os.utime(stale, (hour_ago, hour_ago))
+    assert s.arrive("A") == "admitted"
+    assert s.arrive("B") == "parked"
+    s.drain(prefer=["B"])
+    assert s.order == ["A", "B"]
+    assert sorted(os.listdir(_qdir())) == [".tmp.fresh"]
