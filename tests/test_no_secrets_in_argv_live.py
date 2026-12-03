@@ -66,8 +66,11 @@ pytestmark = pytest.mark.skipif(
     REAL_BWRAP is None, reason="unprivileged bubblewrap unavailable here"
 )
 
-# Jail pid 1. /proc/1/environ is exactly the env bwrap exec'd it with.
+# Jail pid 1. /proc/1/environ is exactly the env bwrap exec'd it with, so
+# the probe may extend its own PATH (the guest PATH has no cat/sleep on an
+# FHS host) without touching what it dumps.
 PROBE = (
+    "PATH=\"$PATH:/usr/bin:/bin\"; "
     "cat /proc/1/environ > /scratch/env.bin && : > /scratch/ready && "
     "i=0; while [ ! -e /scratch/stop ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done"
 )
