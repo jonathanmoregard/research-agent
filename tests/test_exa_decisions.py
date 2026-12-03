@@ -183,6 +183,7 @@ class ExaDecisionsTests(unittest.TestCase):
         asked = {"questions": {
             "n": {"type": "noul", "instructions": "x"},
             "c": {"type": "choice", "instructions": "x", "criteria": {"a": "a", "b": "b"}},
+            "s": {"type": "score", "instructions": "x", "criteria": ["l", "h"]},
         }}
         for answers in (
             {"n": {"type": "noul", "value": 0.9}},
@@ -191,6 +192,12 @@ class ExaDecisionsTests(unittest.TestCase):
             {"n": {"type": "choice", "choice": "a", "probabilities": {}, "confidence": 1}},
             {"c": {"type": "choice", "choice": "a", "probabilities": {"a": 2}, "confidence": 1}},
             {"c": {"type": "choice", "probabilities": {"a": 1}, "confidence": 1}},
+            {"c": {"type": "choice", "choice": "unlisted", "probabilities": {"a": 1, "b": 0}, "confidence": 1}},
+            {"c": {"type": "choice", "choice": "a", "probabilities": {"a": 1, "zz": 0}, "confidence": 1}},
+            {"s": {"type": "score", "score": -1, "legend": {"0": "l", "1": "h"}, "probabilities": {"0": 1}, "confidence": 1}},
+            {"s": {"type": "score", "score": 1.5, "legend": {"0": "l", "1": "h"}, "probabilities": {"0": 1}, "confidence": 1}},
+            {"s": {"type": "score", "score": 2, "legend": {"0": "l", "1": "m", "2": "h"}, "probabilities": {"2": 1}, "confidence": 1}},
+            {"s": {"type": "score", "score": 1, "legend": {"0": "l", "1": "h"}, "probabilities": {"7": 1}, "confidence": 1}},
         ):
             with self.subTest(answers=answers), patch.object(
                 exa, "_post", return_value={"results": [], "decisions": {"answers": answers}}

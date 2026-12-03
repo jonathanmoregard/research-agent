@@ -199,17 +199,21 @@ def _probs(v: object) -> bool:
     return isinstance(v, dict) and all(_prob(p) for p in v.values())
 
 
-def _format_answer(name: str, a: object, asked_type: object = None) -> str:
+def _format_answer(name: str, a: object, asked: object = None) -> str:
     """Render one answer; raise ValueError for anything off-contract (wrong
-    type for the question asked, missing or out-of-range values) so the
-    caller dumps it raw instead of passing it off as a normal answer."""
+    type for the question asked, an option or level the question does not
+    have, missing or out-of-range values) so the caller dumps it raw instead
+    of passing it off as a normal answer. `asked` is the question as sent;
+    None for a name Exa returned that was never asked."""
     if a is None:
         return f"- {name}: missing from response (no answer - not false, not zero)"
     kind = a.get("type") if isinstance(a, dict) else None
     if kind == "refusal":
         return f"- {name}: refusal (no answer - not false, not zero)"
-    if asked_type is not None and kind != asked_type:
+    q = asked if isinstance(asked, dict) else {}
+    if q and kind != q.get("type"):
         raise ValueError("answer type does not match the question asked")
+    criteria = q.get("criteria")
     if kind == "noul" and _prob(a.get("noul")):
         return f"- {name}: noul P(true)={a['noul']}"
     if (
@@ -217,6 +221,10 @@ def _format_answer(name: str, a: object, asked_type: object = None) -> str:
         and isinstance(a.get("choice"), str)
         and _probs(a.get("probabilities"))
         and _prob(a.get("confidence"))
+        and (
+            not isinstance(criteria, dict)
+            or (a["choice"] in criteria and set(a["probabilities"]) <= set(criteria))
+        )
     ):
         return (
             f"- {name}: choice={a['choice']} confidence={a['confidence']} "
@@ -228,7 +236,10 @@ def _format_answer(name: str, a: object, asked_type: object = None) -> str:
         and not isinstance(a.get("score"), bool)
         and isinstance(a.get("legend"), dict)
         and a["legend"]
+        and 0 <= a["score"] <= len(a["legend"]) - 1
+        and set(a["legend"]) <= {str(i) for i in range(len(criteria) if isinstance(criteria, list) else len(a["legend"]))}
         and _probs(a.get("probabilities"))
+        and set(a["probabilities"]) <= set(a["legend"])
         and _prob(a.get("confidence"))
     ):
         legend = a["legend"]
@@ -259,8 +270,7 @@ def _format_decisions(body: dict, asked: dict) -> str:
     for name in [*asked, *(n for n in answers if n not in asked)]:
         a = answers.get(name)
         try:
-            q = asked.get(name)
-            lines.append(_format_answer(name, a, q.get("type") if isinstance(q, dict) else None))
+            lines.append(_format_answer(name, a, asked.get(name)))
         except (AttributeError, TypeError, ValueError):
             lines.append(f"- {name}: unrecognized answer {json.dumps(a)[:500]}")
     return "\n".join(lines) + "\n\n---"
