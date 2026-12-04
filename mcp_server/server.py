@@ -3421,6 +3421,28 @@ def _write_retry_state(quarantine: Path, report_id: str, infra: bool, content_re
         print(f"research-agent: retry-state write failed for {report_id}: {e}", file=sys.stderr)
 
 
+@contextlib.contextmanager
+def _retry_lock(quarantine: Path):
+    """Serialises a retry's claim with a reject's write-back of the held copy
+    and its retry state, so a claim sees both or neither. A copy without its
+    state reads as never retried: a free scanner draw. Yields False when the
+    lock file cannot be opened; callers then fail closed."""
+    try:
+        fd = os.open(
+            quarantine / ".retry.lock",
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+        )
+    except OSError:
+        yield False
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield True
+    finally:
+        os.close(fd)
+
+
 def _read_retry_state(quarantine: Path, report_id: str) -> tuple[bool, int]:
     """(infra, content_retries). Missing/unreadable state = an unclassified
     reject that has never been retried: treated as content-derived, which is
@@ -3501,26 +3523,35 @@ def _scan_and_deliver(
         # audit-row text field to a fixed ceiling so repeated oversized
         # rejects can't fill the disk.
         if not oversized:
-            q_path = quarantine / f"{report_id}.md"
-            try:
-                q_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            try:
-                _atomic_write_excl(q_path, content)
-            except OSError as e:
-                print(
-                    f"research-agent: quarantine write failed for {report_id}: {e}",
-                    file=sys.stderr,
-                )
+            # The copy and its retry state land together under the retry
+            # lock (see _retry_lock). Without the lock nothing is kept: a
+            # retry could not claim the copy anyway.
+            with _retry_lock(quarantine) as locked:
+                if locked:
+                    q_path = quarantine / f"{report_id}.md"
+                    try:
+                        q_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    try:
+                        _atomic_write_excl(q_path, content)
+                    except OSError as e:
+                        print(
+                            f"research-agent: quarantine write failed for {report_id}: {e}",
+                            file=sys.stderr,
+                        )
+                    _write_retry_state(
+                        quarantine, report_id, _retry_is_free(verdict.reason), content_retries
+                    )
+                else:
+                    print(
+                        f"research-agent: retry lock unavailable for {report_id}; copy not kept",
+                        file=sys.stderr,
+                    )
             audit_content = content
         else:
             audit_content = f"<oversized:{content_len} bytes, not stored>"
         _write_quarantine_audit(report_id, prompt, verdict, audit_content)
-        if not oversized:
-            _write_retry_state(
-                quarantine, report_id, _retry_is_free(verdict.reason), content_retries
-            )
         from mcp_server.artifact_gate import discard_artifacts
         discard_artifacts(report_id)
         return _reject_response(
@@ -3633,22 +3664,14 @@ def retry_research(report_id: str, inline_full: bool = False) -> dict:
     if not quarantine.is_dir() or not src.exists():
         return {"status": "error", "error": "report_id not found in quarantine"}
 
-    # Claim the quarantined copy under an exclusive lock, so two concurrent
+    # Claim the quarantined copy under the retry lock, so two concurrent
     # retries of one report cannot both read an unspent budget and each get
-    # an independent scanner draw: the loser finds the copy already gone.
-    try:
-        lock_fd = os.open(
-            quarantine / ".retry.lock",
-            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o600,
-        )
-    except OSError:
-        return {"status": "error", "error": "report_id not found in quarantine"}
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    # an independent scanner draw: the loser finds the copy already gone, or
+    # back with its spent budget (the write-back takes the same lock).
+    with _retry_lock(quarantine) as locked:
+        if not locked:
+            return {"status": "error", "error": "report_id not found in quarantine"}
         claimed = _claim_quarantined(quarantine, src, report_id)
-    finally:
-        os.close(lock_fd)
     if isinstance(claimed, dict):
         return claimed
     content, content_retries = claimed
