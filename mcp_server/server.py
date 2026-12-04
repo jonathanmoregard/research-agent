@@ -1705,16 +1705,15 @@ def _vm_lock(wait_secs: float):
         roll_seen = False
         while True:
             now = time.monotonic()
-            # Once a roll has extended the wait, every tick that still sees
-            # the marker pushes the deadline: the release grace then runs
-            # from the last sighting of the marker, not from whichever
-            # deadline happened to come next (step 6 removes the marker,
-            # then releases the slots).
-            if (roll_seen or deadline - now <= 0) and _rolling():
+            # Every tick looks for the marker, so a roll that unmarks before
+            # the first deadline still counts. The release grace runs from the
+            # last sighting (step 6 removes the marker, then releases the
+            # slots) and only ever lengthens the wait, up to the ceiling.
+            if _rolling():
                 if not roll_seen:
                     _LOG.info("VM lock wait extended: a microVM roll holds the slots")
                 roll_seen = True
-                deadline = min(ceiling, now + _ROLL_RELEASE_GRACE_SECS)
+                deadline = max(deadline, min(ceiling, now + _ROLL_RELEASE_GRACE_SECS))
             remaining = deadline - now
             if ticket.try_admit(final=remaining <= 0):
                 break

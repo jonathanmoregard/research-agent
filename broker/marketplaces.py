@@ -11,12 +11,11 @@ from __future__ import annotations
 
 import base64
 import json
-import math
 import re
 import urllib.parse
 
 from broker import config, upstream
-from broker.runs import RouteError
+from broker.runs import RouteError, finite
 
 MAX_ITEMS = 50
 DEFAULT_ITEMS = 20
@@ -45,7 +44,7 @@ def _price_arg(args: dict, key: str):
     v = args.get(key)
     if v is None:
         return None
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not finite(v) or v < 0:
         raise ValueError(f"{key} must be a non-negative number")
     return v
 

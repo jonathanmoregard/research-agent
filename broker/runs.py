@@ -10,6 +10,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import secrets
 import threading
 import time
@@ -18,6 +19,15 @@ from dataclasses import dataclass, field
 
 from broker import config
 from scraper import urlpolicy
+
+
+def finite(v) -> bool:
+    """A real float value: NaN, +/-Infinity and an integer beyond float
+    range (JSON accepts 10**400; math.isfinite raises on it) are not."""
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
 
 
 class RouteError(Exception):

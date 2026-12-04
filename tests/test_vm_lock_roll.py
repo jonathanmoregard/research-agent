@@ -82,6 +82,19 @@ def test_the_slot_release_after_the_marker_goes_gets_the_whole_grace(roll):
     assert unmark < waited < unmark + GRACE, waited
 
 
+def test_a_roll_that_unmarks_before_the_first_deadline_still_gets_the_grace(roll):
+    """The marker goes before the call's own deadline (BASE) and the slots
+    are released after it: the call saw the roll while it waited, so the
+    grace from that sighting covers the release."""
+    unmark = BASE - 0.1
+    t, _ = _roll_holds_slots(roll, unmark_at=unmark, release_at=unmark + GRACE / 2)
+    t0 = time.monotonic()
+    with server._vm_lock(BASE):
+        waited = time.monotonic() - t0
+    t.join(5)
+    assert BASE < waited < unmark + GRACE, waited
+
+
 def test_a_stuck_roll_still_hits_the_ceiling_with_a_clear_reason(roll):
     t, done = _roll_holds_slots(roll)  # step 7: marker and slots stay
     t0 = time.monotonic()

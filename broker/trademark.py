@@ -148,7 +148,7 @@ def euipo_search(ctx: upstream.Ctx, args: dict) -> dict:
     try:
         size = args.get("size") or 25
         if isinstance(size, bool) or not isinstance(size, (int, float)) \
-                or not math.isfinite(size):
+                or isinstance(size, float) and not math.isfinite(size):  # big ints clamp
             raise ValueError("size must be an integer")
         size = max(1, min(int(size), MAX_HITS))
         nice = args.get("nice_classes")

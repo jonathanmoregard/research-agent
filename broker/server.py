@@ -74,7 +74,7 @@ import time  # noqa: E402
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
 
 from broker import config, marketplaces, scraper_proxy, search, trademark, upstream  # noqa: E402
-from broker.runs import Registry, RouteError, Run, log  # noqa: E402
+from broker.runs import Registry, RouteError, Run, finite, log  # noqa: E402
 from scraper import urlpolicy  # noqa: E402
 
 KEYED_ROUTES = {
@@ -260,7 +260,7 @@ class Broker:
         if depth not in config.DEPTHS or provider not in ("claude", "codex"):
             return 400, {"status": "error", "error": "bad depth or provider"}
         if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) \
-                or not math.isfinite(ttl) or ttl <= 0:
+                or not finite(ttl) or ttl <= 0:
             return 400, {"status": "error", "error": "bad ttl_s"}
         if not isinstance(urls, list) or len(urls) > MAX_PROMPT_URLS \
                 or not all(isinstance(u, str) for u in urls):

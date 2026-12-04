@@ -32,7 +32,7 @@ def _int(req: dict, key: str, default: int, lo: int, hi: int) -> int:
     v = req.get(key, default)
     if v is None:
         v = default
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+    if isinstance(v, bool) or not (isinstance(v, int) or isinstance(v, float) and math.isfinite(v)):
         raise RouteError(400, f"{key} must be an integer", "bad_request")
     return max(lo, min(int(v), hi))
 

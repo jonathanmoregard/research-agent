@@ -1168,6 +1168,45 @@ def test_a_non_finite_number_is_a_400_on_every_keyed_route(env, value):
     assert len(env.transport.calls) == n, "a refused request still went upstream"
 
 
+HUGE = 10**400  # a JSON integer beyond float range: math.isfinite() raises on it
+
+
+@pytest.mark.parametrize("route,key,url,hi", [
+    ("/v1/exa/search", "numResults", "https://api.exa.ai/search", 100),
+    ("/v1/tavily/search", "max_results", "https://api.tavily.com/search", 20)])
+def test_a_huge_integer_count_is_clamped(env, route, key, url, hi):
+    tok = env.register()
+    _all_routes(env, tok)
+    status, reply = env.vm(tok, route, {"query": "x", key: HUGE})
+    assert status == 200, reply
+    assert json.loads(env.transport.calls[-1]["body"])[key] == hi
+
+
+def test_a_huge_integer_page_size_is_clamped(env):
+    tok = env.register()
+    _all_routes(env, tok)
+    status, reply = env.vm(tok, "/v1/euipo/search", {"name": "acme", "size": HUGE})
+    assert status == 200, reply
+    assert f"size={trademark.MAX_HITS}&" in env.transport.calls[-1]["url"]
+
+
+@pytest.mark.parametrize("key", ["min_price", "max_price"])
+def test_a_price_beyond_float_range_is_a_400(env, key):
+    tok = env.register()
+    _all_routes(env, tok)
+    n = len(env.transport.calls)
+    status, reply = env.vm(tok, "/v1/ebay/search", {"query": "x", key: HUGE, "currency": "EUR"})
+    assert status == 400, reply
+    assert len(env.transport.calls) == n
+
+
+def test_a_ttl_beyond_float_range_publishes_no_run(env):
+    status, reply = env.app.handle_admin("POST", "/admin/runs", {
+        "run_id": RUN_A, "depth": "normal", "prompt_urls": [], "ttl_s": HUGE})
+    assert status == 400 and reply["error"] == "bad ttl_s"
+    assert env.app.registry.active() == 0
+
+
 @pytest.mark.parametrize("value", [3.7, True, "nine", None])
 def test_a_nice_class_must_be_an_integer(env, value):
     tok = env.register()
