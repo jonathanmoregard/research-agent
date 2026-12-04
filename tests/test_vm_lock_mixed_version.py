@@ -101,9 +101,13 @@ def simulate(
     back T later. Returns (who, 'admitted'|'busy', waited) per attempt."""
     rng = random.Random(seed)
     clock = {"now": 0.0}
+    saved_wall_time = server.time.time
     fake_time = types.SimpleNamespace(
         monotonic=lambda: clock["now"],
         monotonic_ns=lambda: round(clock["now"] * 1e9),
+        # Wall clock stays real: the no-O_TMPFILE fallback sweeps `.tmp.*`
+        # leftovers by comparing their real mtimes against time.time().
+        time=saved_wall_time,
     )
     saved_time = server.time
     server.time = fake_time
@@ -149,8 +153,12 @@ def simulate(
         server.time = saved_time
 
 
-@pytest.fixture
-def one_slot(tmp_path, monkeypatch):
+@pytest.fixture(params=["o_tmpfile", "tmp_name_fallback"])
+def one_slot(request, tmp_path, monkeypatch):
+    # Run on both enqueue paths: the fallback is what a filesystem without
+    # O_TMPFILE takes (round-3 review finding).
+    if request.param == "tmp_name_fallback":
+        monkeypatch.setattr(server, "_O_TMPFILE", 0)
     monkeypatch.setattr(server, "_VM_LOCK_PATH", tmp_path / "agent.lock")
     monkeypatch.setattr(server, "_VM_SLOTS", 1)
     monkeypatch.setattr(server, "_ROLL_MARKER_PATH", tmp_path / "rolling")
