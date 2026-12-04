@@ -187,66 +187,58 @@ def _validate_decisions(decisions: object) -> dict:
     return decisions
 
 
-def _fmt_probs(probs: dict) -> str:
-    return ", ".join(f"{k}={v}" for k, v in probs.items())
-
-
 def _prob(v: object) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1
 
 
-def _probs(v: object) -> bool:
-    return isinstance(v, dict) and all(_prob(p) for p in v.values())
+def _probs_over(v: object, keys: list[str]) -> dict | None:
+    """Exa's per-option probabilities, re-keyed in our own option order; None
+    if any key is not ours or any value is not a probability."""
+    if not isinstance(v, dict) or not set(v) <= set(keys) or not all(_prob(p) for p in v.values()):
+        return None
+    return {k: v[k] for k in keys if k in v}
 
 
 def _format_answer(name: str, a: object, asked: object = None) -> str:
-    """Render one answer; raise ValueError for anything off-contract (wrong
-    type for the question asked, an option or level the question does not
-    have, missing or out-of-range values) so the caller dumps it raw instead
-    of passing it off as a normal answer. `asked` is the question as sent;
-    None for a name Exa returned that was never asked."""
+    """Render one answer from the question WE sent: option names and level
+    texts come from `asked`; from Exa only the numbers are taken, each checked
+    against our options/levels. Exa's echoed text (its `choice` must name one
+    of our options; its `legend` is never shown) cannot reach the agent as a
+    normal answer. Anything off-contract, including an answer to a question
+    never asked, raises ValueError so the caller dumps it raw."""
     if a is None:
         return f"- {name}: missing from response (no answer - not false, not zero)"
     kind = a.get("type") if isinstance(a, dict) else None
     if kind == "refusal":
         return f"- {name}: refusal (no answer - not false, not zero)"
-    q = asked if isinstance(asked, dict) else {}
-    if q and kind != q.get("type"):
-        raise ValueError("answer type does not match the question asked")
-    criteria = q.get("criteria")
+    if not isinstance(asked, dict) or kind != asked.get("type"):
+        raise ValueError("answer does not match a question asked")
     if kind == "noul" and _prob(a.get("noul")):
         return f"- {name}: noul P(true)={a['noul']}"
-    if (
-        kind == "choice"
-        and isinstance(a.get("choice"), str)
-        and _probs(a.get("probabilities"))
-        and _prob(a.get("confidence"))
-        and (
-            not isinstance(criteria, dict)
-            or (a["choice"] in criteria and set(a["probabilities"]) <= set(criteria))
-        )
-    ):
-        return (
-            f"- {name}: choice={a['choice']} confidence={a['confidence']} "
-            f"[{_fmt_probs(a['probabilities'])}]"
-        )
-    if (
-        kind == "score"
-        and isinstance(a.get("score"), (int, float))
-        and not isinstance(a.get("score"), bool)
-        and isinstance(a.get("legend"), dict)
-        and a["legend"]
-        and 0 <= a["score"] <= len(a["legend"]) - 1
-        and set(a["legend"]) == {str(i) for i in range(len(criteria) if isinstance(criteria, list) else len(a["legend"]))}
-        and _probs(a.get("probabilities"))
-        and set(a["probabilities"]) <= set(a["legend"])
-        and _prob(a.get("confidence"))
-    ):
-        legend = a["legend"]
-        return (
-            f"- {name}: score={a['score']}/{len(legend) - 1} confidence={a['confidence']} "
-            f"[{_fmt_probs(a['probabilities'])}] legend: {_fmt_probs(legend)}"
-        )
+    if kind == "choice":
+        options = list(asked["criteria"])
+        probs = _probs_over(a.get("probabilities"), options)
+        if a.get("choice") in options and probs is not None and _prob(a.get("confidence")):
+            return (
+                f"- {name}: choice={a['choice']} confidence={a['confidence']} "
+                f"[{', '.join(f'{k}={v}' for k, v in probs.items())}]"
+            )
+    if kind == "score":
+        levels = asked["criteria"]
+        score = a.get("score")
+        probs = _probs_over(a.get("probabilities"), [str(i) for i in range(len(levels))])
+        if (
+            isinstance(score, (int, float))
+            and not isinstance(score, bool)
+            and 0 <= score <= len(levels) - 1
+            and probs is not None
+            and _prob(a.get("confidence"))
+        ):
+            return (
+                f"- {name}: score={score}/{len(levels) - 1} confidence={a['confidence']} "
+                f"[{', '.join(f'{k}={v}' for k, v in probs.items())}] "
+                f"levels: {', '.join(f'{i}={t}' for i, t in enumerate(levels))}"
+            )
     raise ValueError("unrecognized answer")
 
 

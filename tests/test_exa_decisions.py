@@ -198,7 +198,6 @@ class ExaDecisionsTests(unittest.TestCase):
             {"s": {"type": "score", "score": 1.5, "legend": {"0": "l", "1": "h"}, "probabilities": {"0": 1}, "confidence": 1}},
             {"s": {"type": "score", "score": 2, "legend": {"0": "l", "1": "m", "2": "h"}, "probabilities": {"2": 1}, "confidence": 1}},
             {"s": {"type": "score", "score": 1, "legend": {"0": "l", "1": "h"}, "probabilities": {"7": 1}, "confidence": 1}},
-            {"s": {"type": "score", "score": 0, "legend": {"0": "l"}, "probabilities": {"0": 1}, "confidence": 1}},
         ):
             with self.subTest(answers=answers), patch.object(
                 exa, "_post", return_value={"results": [], "decisions": {"answers": answers}}
@@ -222,6 +221,26 @@ class ExaDecisionsTests(unittest.TestCase):
         self.assertTrue(text.startswith("ERROR: decisions: unknown keys"))
         self.assertNotIn("<system-reminder>", text)
         self.assertIn("&lt;system-reminder>", text)
+
+
+    def test_labels_come_from_the_question_not_exa(self):
+        exa = load()
+        asked = {"questions": {"s": {"type": "score", "instructions": "x", "criteria": ["none", "some", "full"]}}}
+        answer = {"type": "score", "score": 2, "legend": {"0": "none", "1": "some", "2": "INJECTED LABEL"},
+                  "probabilities": {"2": 1}, "confidence": 1}
+        with patch.object(exa, "_post", return_value={"results": [], "decisions": {"answers": {"s": answer}}}):
+            out = exa._tool_web_search_exa({"query": "x", "decisions": asked})
+        self.assertIn("- s: score=2/2 confidence=1 [2=1] levels: 0=none, 1=some, 2=full", out)
+        self.assertNotIn("INJECTED LABEL", out)
+
+    def test_answer_to_unasked_question_dumped_raw(self):
+        exa = load()
+        asked = {"questions": {"n": {"type": "noul", "instructions": "x"}}}
+        answers = {"n": {"type": "noul", "noul": 0.5}, "extra": {"type": "noul", "noul": 0.99}}
+        with patch.object(exa, "_post", return_value={"results": [], "decisions": {"answers": answers}}):
+            out = exa._tool_web_search_exa({"query": "x", "decisions": asked})
+        self.assertIn("- n: noul P(true)=0.5", out)
+        self.assertIn("- extra: unrecognized answer", out)
 
 
 if __name__ == "__main__":
