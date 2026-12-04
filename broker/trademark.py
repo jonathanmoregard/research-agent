@@ -11,6 +11,7 @@ so the first live call reveals the real schema.
 from __future__ import annotations
 
 import json
+import math
 import urllib.parse
 
 from broker import config, upstream
@@ -37,6 +38,14 @@ def rsql_quote(value: str) -> str:
     return value.replace("\\", "\\\\").replace('"', '\\"')
 
 
+def _nice_class(c) -> int:
+    """A Nice class number: an integer, or its decimal digits as a string."""
+    if isinstance(c, bool) or not isinstance(c, (int, float, str)) \
+            or (isinstance(c, float) and not (math.isfinite(c) and c.is_integer())):
+        raise ValueError(f"nice class must be an integer: {c!r}")
+    return int(c)
+
+
 def build_filter(name: str, nice_classes: list[int] | None = None,
                  status: str | None = None, exact: bool = False) -> str:
     """The RSQL `filter=` expression. `;` = AND in RSQL."""
@@ -49,7 +58,7 @@ def build_filter(name: str, nice_classes: list[int] | None = None,
     if nice_classes:
         nums = []
         for c in nice_classes:
-            n = int(c)
+            n = _nice_class(c)
             if not (1 <= n <= 45):
                 raise ValueError(f"nice class out of range: {n}")
             nums.append(str(n))
@@ -138,7 +147,8 @@ def _mint(ctx: upstream.Ctx) -> tuple[str, float]:
 def euipo_search(ctx: upstream.Ctx, args: dict) -> dict:
     try:
         size = args.get("size") or 25
-        if isinstance(size, bool) or not isinstance(size, (int, float)):
+        if isinstance(size, bool) or not isinstance(size, (int, float)) \
+                or not math.isfinite(size):
             raise ValueError("size must be an integer")
         size = max(1, min(int(size), MAX_HITS))
         nice = args.get("nice_classes")

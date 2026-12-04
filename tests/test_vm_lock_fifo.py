@@ -482,7 +482,12 @@ def test_enqueue_retries_when_another_caller_takes_its_number(sched, monkeypatch
         ticket.close()
 
 
-def test_an_enqueuer_killed_before_its_link_leaves_nothing_behind(sched):
+@pytest.mark.parametrize("o_tmpfile", [True, False], ids=["o_tmpfile", "tmp_name_fallback"])
+def test_an_enqueuer_killed_before_its_link_leaves_nothing_behind(sched, monkeypatch, o_tmpfile):
+    """No entry on either path. The fallback's crash leaves its unlocked
+    `.tmp.*` name, which readers ignore and the next enqueuer sweeps."""
+    if not o_tmpfile:
+        monkeypatch.setattr(server, "_O_TMPFILE", 0, raising=False)
     pid = os.fork()
     if pid == 0:
         code = 1
@@ -493,7 +498,32 @@ def test_an_enqueuer_killed_before_its_link_leaves_nothing_behind(sched):
             os._exit(code)
     _, status = os.waitpid(pid, 0)
     assert os.waitstatus_to_exitcode(status) == 0, "child never reached the link"
-    assert os.listdir(_qdir()) == []
+    left = os.listdir(_qdir())
+    assert _entries() == []
+    if o_tmpfile:
+        assert left == []
+    else:
+        assert all(n.startswith(server._QUEUE_TMP_PREFIX) for n in left), left
+
+
+def test_a_failed_unlink_still_closes_the_queue_entry(sched, monkeypatch):
+    """The MCP server is long-lived: an entry fd left open on an unlink
+    error (EACCES, EROFS, EIO) leaks one fd per call and keeps the entry
+    locked, so successors can never reap it."""
+    ticket = server._vm_enqueue()
+    entry_fd = ticket._entry_fd
+    real_unlink = os.unlink
+
+    def failing_unlink(path, *a, **kw):
+        if str(path).startswith(str(_qdir())):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_unlink(path, *a, **kw)
+
+    monkeypatch.setattr(server.os, "unlink", failing_unlink)
+    with pytest.raises(PermissionError):
+        ticket.close()
+    with pytest.raises(OSError):
+        os.fstat(entry_fd)
 
 
 def test_without_o_tmpfile_entries_are_linked_from_a_temp_name(sched, monkeypatch):

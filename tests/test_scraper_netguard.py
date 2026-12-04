@@ -557,6 +557,20 @@ def test_a_refusal_during_the_wait_ends_it_within_a_slice():
     assert time.monotonic() - t0 < 0.5
 
 
+@pytest.mark.parametrize("timeout_ms", [80, 150])
+def test_a_refusal_during_the_last_slice_ends_the_wait_not_a_timeout(timeout_ms):
+    """The refusal lands while the final slice runs (one slice for 80 ms,
+    the second of two for 150 ms): the wait ends as a stall, never as a
+    timeout the stall rule exists to prevent."""
+    page = _GatedPage()
+    watch = _gate(page)
+    page.goto(LEDGERED)
+    last = 1 if timeout_ms <= netguard._LOAD_SLICE_MS else 2
+    page.during_wait[last] = lambda p: p.navigate(OFF)
+    netguard.wait_for_load(page, "domcontentloaded", timeout_ms, watch)
+    assert len(page.waits) == last
+
+
 def test_a_same_document_navigation_does_not_unstall_the_wait():
     # R15 HIGH: location.href = off-ledger (refused), then replaceState 50 ms
     # later. Playwright fires framenavigated for it; the document is the same

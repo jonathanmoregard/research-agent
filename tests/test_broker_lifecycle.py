@@ -161,8 +161,13 @@ class Rig:
         assert status == 200, reply
         return reply["token"]
 
-    def post(self, path, body, token):
+    def connect(self):
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        c.connect()
+        return c
+
+    def post(self, path, body, token, conn=None):
+        c = conn or http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
         c.request("POST", path, json.dumps(body), {"Authorization": f"Bearer {token}",
                                                    "Content-Type": "application/json"})
         r = c.getresponse()
@@ -224,9 +229,13 @@ def test_socket_activation_reload_hands_over_to_the_next_process(rig):
     rig.change_code()
     p1.send_signal(signal.SIGHUP)  # mid-flight
     time.sleep(0.2)
-    # Made during the drain: queues on the held socket.
+    # Made during the drain, here, before the first request finishes and
+    # p1 exits: it queues on the held socket.
+    conn = rig.connect()
+    assert t.is_alive() and p1.poll() is None, "the drain ended before the connection was made"
     t2 = threading.Thread(target=lambda: results.update(
-        queued=rig.post("/v1/scraper/render", {"url": "https://next.example/page"}, token)))
+        queued=rig.post("/v1/scraper/render", {"url": "https://next.example/page"}, token,
+                        conn=conn)))
     t2.start()
     t.join(10)
     assert results["first"][0] == 200, results
@@ -234,6 +243,7 @@ def test_socket_activation_reload_hands_over_to_the_next_process(rig):
     err1 = p1.stderr.read()
     assert "draining" in err1 and "state saved: 1 run(s)" in err1, err1
     assert (state / "runs.json").exists()
+    assert t2.is_alive() and "queued" not in results, "the queued request was answered by p1"
 
     p2 = rig.start()  # what socket activation does on the queued connection
     t2.join(15)

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import re
 import urllib.parse
 
@@ -44,25 +45,43 @@ def _price_arg(args: dict, key: str):
     v = args.get(key)
     if v is None:
         return None
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0:
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
         raise ValueError(f"{key} must be a non-negative number")
     return v
 
 
-def etiquette(ctx: upstream.Ctx, market: str, name: str) -> None:
-    run = ctx.run
-    with run.lock:
-        reason = run.market_closed.get(market)
+def _refuse_if_closed(ctx: upstream.Ctx, market: str, name: str) -> None:
+    with ctx.run.lock:
+        reason = ctx.run.market_closed.get(market)
     if reason:
         raise RouteError(429, f"{name}: no further requests this run ({reason}). "
                               "Do not retry.", "market_closed")
-    run.spend(market)
+
+
+def admit(ctx: upstream.Ctx, market: str, name: str) -> None:
+    """A closed marketplace refuses; otherwise the call is charged."""
+    _refuse_if_closed(ctx, market, name)
+    ctx.run.spend(market)
+
+
+def pace(ctx: upstream.Ctx, market: str, name: str) -> None:
+    """Reserve this call's send time, MARKETPLACE_MIN_INTERVAL_S after the
+    last reservation, and wait for it. Called right before the send, so
+    nothing the route does first (an OAuth mint) eats into the interval. A
+    refusal that closed the marketplace during the wait still stops it."""
+    run = ctx.run
     with run.lock:
         last = run.market_last.get(market)
         wait = 0.0 if last is None else config.MARKETPLACE_MIN_INTERVAL_S - (ctx.clock() - last)
         run.market_last[market] = ctx.clock() + max(0.0, wait)
     if wait > 0:
         ctx.sleep(wait)
+        _refuse_if_closed(ctx, market, name)
+
+
+def etiquette(ctx: upstream.Ctx, market: str, name: str) -> None:
+    admit(ctx, market, name)
+    pace(ctx, market, name)
 
 
 def close_on_refusal(ctx: upstream.Ctx, market: str, status: int) -> None:
@@ -295,8 +314,9 @@ def ebay_search(ctx: upstream.Ctx, args: dict) -> dict:
         raise RouteError(503, "eBay search is not configured (no eBay keyset on the "
                               "broker). Report eBay as not searched; do not substitute "
                               "a scraped eBay page.", "not_configured")
-    etiquette(ctx, "ebay", "eBay")
+    admit(ctx, "ebay", "eBay")
     token = EBAY_TOKEN.get(lambda: _ebay_mint(ctx))
+    pace(ctx, "ebay", "eBay")
     status, data = upstream.call(ctx, "eBay", "GET", url,
                                  dict(headers, Authorization=f"Bearer {token}"))
     if status == 401:

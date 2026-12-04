@@ -416,8 +416,10 @@ def test_save_artifact_keys_by_session_run():
     try:
         sid = w.submit({"op": "open", "url": "https://x.test/", "run_id": RUN})["session_id"]
         w.submit({"op": "save_artifact", "session_id": sid, "run_id": RUN, "name": "shot"})
-        _assert(len(store.take(RUN)) == 1, "artifact not stored under the session's run")
+        # The other run's bucket first: a take that drained every bucket
+        # would empty it before it was read.
         _assert(store.take(OTHER_RUN) == [], "artifact leaked to another run")
+        _assert(len(store.take(RUN)) == 1, "artifact not stored under the session's run")
     finally:
         w.shutdown()
 
@@ -495,7 +497,8 @@ def test_nav_predicate_composition():
 def test_act_reports_blocked_navigation():
     w = _worker()
     try:
-        sid = w.submit({"op": "open", "url": "https://x.test/", "run_id": RUN})["session_id"]
+        sid = w.submit({"op": "open", "url": "https://x.test/", "run_id": RUN,
+                        "nav_policy": {"urls": ["https://old.test/"]}})["session_id"]
         s = w._sessions[sid]
         orig = w._do
         def _nav_refused(sess, a, timeout):
@@ -506,7 +509,9 @@ def test_act_reports_blocked_navigation():
                         "nav_policy": {"urls": ["https://new.test/"]},
                         "actions": [{"type": "click", "target": {"ref": "e2"}}]})
         _assert(out.get("blocked_navigation") == "https://evil.test/?k=1", f"{out.keys()}")
-        _assert("https://new.test/" in s.nav_ledger.urls, "act did not replace the snapshot")
+        _assert("https://new.test/" in s.nav_ledger.urls, "act did not take the new snapshot")
+        _assert("https://old.test/" not in s.nav_ledger.urls,
+                "act merged the new snapshot into the old one instead of replacing it")
     finally:
         w.shutdown()
 
@@ -541,7 +546,7 @@ class _StallPage(_FakePage):
         self.ctx.routed[1](r)
         self.ctx.refusals.append(r.result)
         return r.result
-    def goto(self, url, **kw):
+    def goto(self, url, wait_until="load", timeout=30000, **kw):
         if self.navigate(url) != ("continue",):
             raise RuntimeError("net::ERR_ABORTED")
         super().goto(url, **kw)
@@ -549,6 +554,10 @@ class _StallPage(_FakePage):
             cb(self.main_frame)
         if self.inline_nav:
             self.navigate(self.inline_nav)
+        if wait_until != "commit":
+            # Playwright's own lifecycle wait: it sees no event for a
+            # document whose inline navigation was refused (R13).
+            self.wait_for_load_state(wait_until, timeout=timeout)
     def wait_for_load_state(self, state, timeout=None, **kw):
         self.lifecycle_waits += 1
         if self.lifecycle_after is not None and self.lifecycle_waits >= self.lifecycle_after:
@@ -592,6 +601,8 @@ def test_a_navigation_refused_during_load_does_not_stall_open_or_act_goto(monkey
         out = w.submit({"op": "open", "url": "https://shop.test/p", "run_id": RUN,
                         "nav_policy": {"urls": []}, "timeout_ms": 20000})
         _assert(time.monotonic() - t0 < 5, f"open stalled {time.monotonic() - t0:.1f}s")
+        _assert(out.get("blocked_navigation") == "https://evil.test/?k=ONLOAD",
+                f"open did not report the refused navigation: {out.keys()}")
         s = w._sessions[out["session_id"]]
         _assert(s.context.refusals == [_CONTINUE, _ABORTED], f"{s.context.refusals}")
         t0 = time.monotonic()
@@ -636,6 +647,26 @@ def test_an_earlier_refusal_does_not_vouch_for_the_act_goto(monkeypatch):
 # never failed (8736 reads), page.evaluate raised "Execution context was
 # destroyed" (377 of 1867). page_links is the only evaluate-based read on
 # the gated paths; it must yield no links, never fail the observation.
+
+def test_harvested_links_are_bounded_in_bytes_not_only_in_count():
+    """MAX_LINKS hrefs of unbounded length would make one observation larger
+    than the broker reads (MAX_SCRAPER_REPLY_BYTES) and fail it whole. A link
+    over the URL cap could never enter a ledger anyway (urlpolicy.normalize)."""
+    import urlpolicy
+    from sessions import MAX_LINKS, page_links
+    seen = {}
+
+    class _Page:
+        def evaluate(self, js, arg):
+            seen["arg"] = arg
+            return ["https://long.test/" + "x" * 10_000] * MAX_LINKS + ["https://ok.test/"]
+
+    links = page_links(_Page())
+    _assert(links == ["https://ok.test/"], f"{len(links)} links, longest "
+            f"{max((len(u) for u in links), default=0)}")
+    _assert(seen["arg"] == [MAX_LINKS, urlpolicy.MAX_URL_LEN],
+            f"the page script is not told the length bound: {seen['arg']!r}")
+
 
 def test_a_document_replaced_under_the_links_read_yields_no_links():
     from sessions import page_links
@@ -686,6 +717,8 @@ def test_every_scraper_goto_strips_the_fragment():
         for arg in args:
             _assert(arg.startswith(('"', "'", "urlpolicy.without_fragment(")),
                     f"{name}: page.goto({arg}) forwards a raw URL")
+            _assert(not (arg.startswith(('"', "'")) and "#" in arg),
+                    f"{name}: page.goto({arg}) hands a literal fragment to the page")
 
 
 # ----- regression: non-ASCII paths make one ledger key, not two (C3) -----
@@ -712,8 +745,9 @@ def test_route_handler_admits_the_chromium_encoded_entry_navigation(monkeypatch)
     for entry, wire in ((_RAW, _ENC), (_ENC, _ENC)):
         w = _worker()
         try:
+            # An empty ledger: only the entry rule can admit this navigation.
             sid = w.submit({"op": "open", "url": entry, "run_id": RUN,
-                            "nav_policy": {"urls": [entry]}})["session_id"]
+                            "nav_policy": {"urls": []}})["session_id"]
             s = w._sessions[sid]
             s.page.url = "about:blank"   # the moment of the first navigation
             _pattern, handler = s.context.routed

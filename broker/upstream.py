@@ -78,11 +78,19 @@ class TokenCache:
 
     Never returned to the VM; a refresh-token field in the mint response is
     ignored (client_credentials grants should not carry one).
+
+    `secrets()` is what the broker scrubs from replies and logs: the live
+    token and the last few it dropped. A route clears the token on a 401
+    before its reply is written, and that 401's body is the one most likely
+    to echo it.
     """
 
     token: str = ""
     exp: float = 0.0
+    retired: list[str] = field(default_factory=list, repr=False)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+
+    RETIRED_KEPT = 4
 
     def get(self, mint: Callable[[], tuple[str, float]], clock=time.time) -> str:
         with self.lock:
@@ -90,13 +98,23 @@ class TokenCache:
             if self.token and now < self.exp:
                 return self.token
             token, ttl = mint()
+            self._retire()
             self.token = token
             self.exp = now + max(30.0, ttl - 60.0)
             return token
 
     def clear(self) -> None:
         with self.lock:
+            self._retire()
             self.token, self.exp = "", 0.0
+
+    def _retire(self) -> None:
+        if self.token:
+            self.retired = [self.token, *self.retired][:self.RETIRED_KEPT]
+
+    def secrets(self) -> list[str]:
+        with self.lock:
+            return [t for t in (self.token, *self.retired) if t]
 
 
 @dataclass

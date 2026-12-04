@@ -62,6 +62,7 @@ from broker.digest import code_digest  # noqa: E402
 BOOT_DIGEST = code_digest(_ROOT)
 
 import json  # noqa: E402
+import math  # noqa: E402
 import re  # noqa: E402
 import select  # noqa: E402
 import signal  # noqa: E402
@@ -117,17 +118,20 @@ class Broker:
         # Set once a terminal stop (SIGTERM, see `serve`) has begun: the
         # broker keeps serving the runs it has, and takes no new ones, so the
         # drain's wait for an empty registry cannot be extended indefinitely
-        # by arrivals. Plain bool, written by the signal loop and read by
-        # request threads: a torn read is impossible and a stale read costs
-        # one extra registration.
+        # by arrivals. Set and read under `_admission`, which a registration
+        # holds from its `stopping` check to its insert: once `stop_admitting`
+        # returns, every registration is either refused or in the registry
+        # the serve-out counts, never published after the count.
         self.stopping = False
+        self._admission = threading.Lock()
         self._sems = {name: threading.BoundedSemaphore(config.UPSTREAM_CONCURRENCY)
                       for name in list(config.ROUTE_BUDGETS)}
 
     # --- secrets never leave ------------------------------------------------
     def scrub(self, text: str) -> str:
-        secrets = [v for v in self.creds.values() if v and len(v) >= 6]
-        secrets += [c.token for c in (marketplaces.EBAY_TOKEN, trademark.EUIPO_TOKEN) if c.token]
+        tokens = [t for c in (marketplaces.EBAY_TOKEN, trademark.EUIPO_TOKEN)
+                  for t in c.secrets()]
+        secrets = [v for v in (*self.creds.values(), *tokens) if v and len(v) >= 6]
         for s in secrets:
             if s in text:
                 text = text.replace(s, "[redacted]")
@@ -235,8 +239,17 @@ class Broker:
         # where code⁻¹ runs, it takes legacy for that attempt; in
         # `broker-only` it waits the restart grace for a successor, then
         # fails closed.
-        if self.stopping:
-            return 503, {"status": "error", "error": "stopping"}
+        with self._admission:
+            if self.stopping:
+                return 503, {"status": "error", "error": "stopping"}
+            return self._register_admitted(body)
+
+    def stop_admitting(self) -> None:
+        """Refuse new registrations from now on (terminal stop, §12.2)."""
+        with self._admission:
+            self.stopping = True
+
+    def _register_admitted(self, body: dict | None) -> tuple[int, dict]:
         if not isinstance(body, dict):
             return 400, {"status": "error", "error": "bad json"}
         run_id, depth = body.get("run_id"), body.get("depth")
@@ -246,7 +259,8 @@ class Broker:
             return 400, {"status": "error", "error": "bad run_id"}
         if depth not in config.DEPTHS or provider not in ("claude", "codex"):
             return 400, {"status": "error", "error": "bad depth or provider"}
-        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0:
+        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) \
+                or not math.isfinite(ttl) or ttl <= 0:
             return 400, {"status": "error", "error": "bad ttl_s"}
         if not isinstance(urls, list) or len(urls) > MAX_PROMPT_URLS \
                 or not all(isinstance(u, str) for u in urls):
@@ -257,26 +271,31 @@ class Broker:
         return 200, {"status": "ok", "token": token}
 
     def deregister(self, run_id: str) -> list[dict]:
-        out = []
-        for run in self.registry.by_run_id(run_id):
-            self.registry.remove(run)
-            scraper_proxy.close_all(self.scraper, run)
-            summary = run.summary()
-            log("run summary " + json.dumps(summary, sort_keys=True))
-            out.append(summary)
-        return out
+        return [self._retire(run) for run in self.registry.by_run_id(run_id)]
+
+    def _retire(self, run: Run) -> dict:
+        self.registry.remove(run)
+        scraper_proxy.close_all(self.scraper, run)
+        summary = run.summary()
+        log("run summary " + json.dumps(summary, sort_keys=True))
+        return summary
 
     def sweep(self) -> None:
+        # Only the registration that reached its TTL: the MCP can register a
+        # run id again (a retried attempt), and that one is still live.
         for run in self.registry.expired():
             log(f"run={run.run_id} expired (TTL)")
-            self.deregister(run.run_id)
+            self._retire(run)
 
     # --- restart-safe state -----------------------------------------------------
     def save_state(self) -> None:
         if not self.state_dir:
             return
         runs = []
+        mono = time.monotonic()
         for run in self.registry.all():
+            # Copies, all of them: the file is written after the lock is
+            # released, while request threads go on changing the run.
             with run.lock:
                 runs.append({
                     "run_id": run.run_id, "token_hash": run.token_hash, "depth": run.depth,
@@ -285,8 +304,12 @@ class Broker:
                     "ledger_full": run.ledger.full, "budgets": dict(run.budgets),
                     "typed_chars": run.typed_chars, "browser_actions": run.browser_actions,
                     "drags": run.drags, "xy_targets": run.xy_targets,
-                    "sessions": run.sessions, "refusals": dict(run.refusals),
-                    "market_closed": run.market_closed,
+                    "sessions": {sid: dict(vp) for sid, vp in run.sessions.items()},
+                    "refusals": dict(run.refusals),
+                    "market_closed": dict(run.market_closed),
+                    # Pacing reservations (time.monotonic) as ages, so the
+                    # successor rebuilds them on its own clock reading.
+                    "market_last_age": {m: mono - t for m, t in run.market_last.items()},
                 })
         fd, tmp = tempfile.mkstemp(dir=self.state_dir, prefix=".runs.")  # 0600
         with os.fdopen(fd, "w", encoding="utf-8") as f:
@@ -334,6 +357,10 @@ class Broker:
                                 if isinstance(v, dict)}
                 run.refusals.update(r.get("refusals") or {})
                 run.market_closed = dict(r.get("market_closed") or {})
+                mono = time.monotonic()
+                run.market_last = {str(m): mono - float(age)
+                                   for m, age in (r.get("market_last_age") or {}).items()
+                                   if math.isfinite(float(age))}
             except (KeyError, TypeError, ValueError):
                 continue
             self.registry.adopt(run)
@@ -678,7 +705,7 @@ def _save(app: Broker) -> None:
 def _serve_runs_out(app: Broker) -> None:
     """A terminal stop's wait: keep serving until the registry empties,
     bounded by DRAIN_RUNS_BUDGET_S, and say which way it ended."""
-    app.stopping = True
+    app.stop_admitting()
     deadline = time.monotonic() + config.DRAIN_RUNS_BUDGET_S
     left = app.registry.active()
     if left:

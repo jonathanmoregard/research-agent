@@ -47,11 +47,14 @@ MAX_ARTIFACT_TOTAL_BYTES = 64 * 1024 * 1024
 ARTIFACT_TTL_S = 30 * 60.0
 DEFAULT_VIEWPORT = dict(urlpolicy.DEFAULT_VIEWPORT)
 # Cap on harvested outlinks per observation; the broker feeds them to the
-# run's URL ledger and does not show them to the model.
+# run's URL ledger and does not show them to the model. Bounded in length
+# too (urlpolicy.MAX_URL_LEN, which no longer URL could enter a ledger
+# under anyway), so MAX_LINKS of them stay well inside the reply the broker
+# reads.
 MAX_LINKS = urlpolicy.MAX_URLS_PER_TEXT
 # Exact DOM-resolved hrefs of navigable links (docs/egress-broker.md §3.4).
 LINKS_JS = r"""
-(max) => {
+([max, maxLen]) => {
   const out = [];
   const seen = new Set();
   const sel = 'a[href], area[href], link[rel~="canonical"][href], ' +
@@ -62,7 +65,7 @@ LINKS_JS = r"""
       // SVG <a>: href is an SVGAnimatedString.
       try { h = new URL(h.baseVal, document.baseURI).href; } catch (e) { continue; }
     }
-    if (typeof h !== "string" || !/^https?:/i.test(h) || seen.has(h)) continue;
+    if (typeof h !== "string" || h.length > maxLen || !/^https?:/i.test(h) || seen.has(h)) continue;
     seen.add(h);
     out.push(h);
     if (out.length >= max) break;
@@ -210,10 +213,13 @@ def nav_predicate(entry_url: str, ledger_ref, current_url):
 
 def page_links(page) -> list[str]:
     try:
-        links = page.evaluate(LINKS_JS, MAX_LINKS)
+        links = page.evaluate(LINKS_JS, [MAX_LINKS, urlpolicy.MAX_URL_LEN])
     except Exception:
         return []
-    return [u for u in links if isinstance(u, str)][:MAX_LINKS] if isinstance(links, list) else []
+    if not isinstance(links, list):
+        return []
+    return [u for u in links
+            if isinstance(u, str) and len(u) <= urlpolicy.MAX_URL_LEN][:MAX_LINKS]
 
 
 class ArtifactStore:
@@ -488,6 +494,8 @@ class BrowserWorker(threading.Thread):
             self._close(sid)
             raise
         out["session_id"] = sid
+        if s.blocked_navs:  # as act and intercept report it
+            out["blocked_navigation"] = s.blocked_navs[0][:300]
         return out
 
     def _act(self, s: _Session, cmd: dict) -> dict:

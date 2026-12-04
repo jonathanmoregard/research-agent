@@ -324,13 +324,26 @@ def test_no_request_field_changes_host_path_or_method(env):
     hostile = {"url": "https://evil.example/x", "host": "evil.example", "method": "DELETE",
                "path": "/../../admin", "marketplace": "EBAY_DE",
                "query": "kettle", "name": "acme", "headers": {"Host": "evil.example"}}
+    # Each route's own upstream calls, exactly: a route that reached another
+    # route's fixed host would still pass a check against FIXED_HOSTS alone.
+    own = {
+        "/v1/exa/search": {("POST", "api.exa.ai", "/search")},
+        "/v1/tavily/search": {("POST", "api.tavily.com", "/search")},
+        "/v1/ebay/search": {("GET", "api.ebay.com", "/buy/browse/v1/item_summary/search")},
+        "/v1/tradera/search": {("GET", "api.tradera.com", "/v4/search")},
+        "/v1/euipo/search": {("GET", "api-sandbox.euipo.europa.eu",
+                              "/trademark-search/trademarks")},
+    }
+    assert set(own) == set(server.KEYED_ROUTES)
     for route in server.KEYED_ROUTES:
+        env.transport.calls.clear()
         env.vm(tok, route, dict(hostile))
-    for c in env.transport.calls:
-        parts = urllib.parse.urlsplit(c["url"])
-        assert parts.scheme == "https" and parts.hostname in FIXED_HOSTS, c["url"]
-        assert c["method"] in ("GET", "POST")
-        assert "evil" not in json.dumps(c["headers"])
+        assert env.transport.calls, route
+        for c in env.transport.calls:
+            parts = urllib.parse.urlsplit(c["url"])
+            assert parts.scheme == "https", c["url"]
+            assert (c["method"], parts.hostname, parts.path) in own[route], (route, c["url"])
+            assert "evil" not in json.dumps(c["headers"])
 
 
 def test_upstream_urls_are_code_constants():
@@ -1128,3 +1141,292 @@ def test_the_capability_read_fits_the_shim_margin():
     for route in ("open", "act", "intercept"):
         assert config.SCRAPER_TIMEOUT_S[route] + config.SCRAPER_HEALTH_TIMEOUT_S \
             < config.SHIM_SCRAPER_TIMEOUT_S[route], route
+
+
+# --- review round 1 (PR 54): numbers, upstream shapes, pacing, run lifecycle -----
+
+NON_FINITE = (float("inf"), float("-inf"), float("nan"))
+
+
+@pytest.mark.parametrize("value", NON_FINITE)
+def test_a_non_finite_number_is_a_400_on_every_keyed_route(env, value):
+    """JSON accepts NaN and Infinity (and 1e400 parses to inf). Each must be
+    refused as a bad request, never reach a filter as `nan`/`inf`, and never
+    escape the route as an OverflowError/ValueError the handler cannot answer."""
+    tok = env.register()
+    _all_routes(env, tok)
+    n = len(env.transport.calls)
+    for route, body in (
+            ("/v1/ebay/search", {"query": "x", "min_price": value, "currency": "EUR"}),
+            ("/v1/ebay/search", {"query": "x", "max_price": value, "currency": "EUR"}),
+            ("/v1/exa/search", {"query": "x", "numResults": value}),
+            ("/v1/tavily/search", {"query": "x", "max_results": value}),
+            ("/v1/euipo/search", {"name": "acme", "size": value}),
+            ("/v1/euipo/search", {"name": "acme", "nice_classes": [value]})):
+        status, reply = env.vm(tok, route, body)
+        assert status == 400, (route, body, reply)
+    assert len(env.transport.calls) == n, "a refused request still went upstream"
+
+
+@pytest.mark.parametrize("value", [3.7, True, "nine", None])
+def test_a_nice_class_must_be_an_integer(env, value):
+    tok = env.register()
+    status, reply = env.vm(tok, "/v1/euipo/search", {"name": "acme", "nice_classes": [value]})
+    assert status == 400, reply
+
+
+@pytest.mark.parametrize("value", NON_FINITE)
+def test_a_non_finite_ttl_publishes_no_run(env, value):
+    status, reply = env.app.handle_admin("POST", "/admin/runs", {
+        "run_id": RUN_A, "depth": "normal", "prompt_urls": [], "ttl_s": value})
+    assert status == 400 and reply["error"] == "bad ttl_s"
+    assert env.app.registry.active() == 0
+
+
+@pytest.mark.parametrize("route,url", [("/v1/exa/search", "https://api.exa.ai/search"),
+                                       ("/v1/tavily/search", "https://api.tavily.com/search")])
+@pytest.mark.parametrize("results", [7, 1.5, True])
+def test_a_non_list_results_field_is_no_results(env, route, url, results):
+    tok = env.register()
+    env.transport.answers[url] = (200, {"results": results})
+    status, reply = env.vm(tok, route, {"query": "x"})
+    assert status == 200 and reply["results"] == [], reply
+
+
+def test_the_ebay_rate_is_paced_from_the_search_not_the_token_mint(env):
+    """Two searches on a cold token cache: the first mints (5 s on this
+    clock) and the second rides the token. The interval is between the two
+    SEARCHES, so the mint must not count towards it."""
+    clock = {"t": 1000.0}
+    sends = []
+
+    def transport(method, url, headers, body, timeout, impersonate):
+        if url == marketplaces.EBAY_TOKEN_URL:
+            clock["t"] += 5.0
+            return 200, json.dumps({"access_token": "AT", "expires_in": 7200}).encode()
+        sends.append(clock["t"])
+        return 200, b'{"itemSummaries": []}'
+
+    tok = env.register()
+    run = env.app.registry.lookup(tok)
+    for q in ("a", "b"):
+        ctx = server.upstream.Ctx(run=run, creds=dict(CREDS), transport=transport, deadline=1e18,
+                                  sleep=lambda s: clock.__setitem__("t", clock["t"] + s),
+                                  clock=lambda: clock["t"])
+        marketplaces.ebay_search(ctx, {"query": q})
+    assert sends[1] - sends[0] >= config.MARKETPLACE_MIN_INTERVAL_S, sends
+
+
+def test_a_marketplace_closed_during_the_pacing_wait_sends_nothing(env):
+    """A 429 to one request closes the marketplace for the run; another
+    request already waiting out its interval must not go ahead regardless."""
+    tok = env.register()
+    run = env.app.registry.lookup(tok)
+    env.transport.answers[marketplaces.TRADERA_SEARCH_URL] = (200, {"items": []})
+    clock = {"t": 0.0}
+
+    def sleep(s):  # while this request waits, another one is refused
+        with run.lock:
+            run.market_closed["tradera"] = "API answered HTTP 429"
+        clock["t"] += s
+
+    def ctx():
+        return server.upstream.Ctx(run=run, creds=dict(CREDS), transport=env.transport,
+                                   deadline=1e18, sleep=sleep, clock=lambda: clock["t"])
+
+    marketplaces.tradera_search(ctx(), {"query": "a"})
+    n = len(env.transport.calls)
+    with pytest.raises(server.RouteError) as e:
+        marketplaces.tradera_search(ctx(), {"query": "b"})
+    assert e.value.status == 429 and e.value.reason == "market_closed"
+    assert len(env.transport.calls) == n
+
+
+def test_marketplace_pacing_survives_a_handover(env):
+    tok = env.register()
+    run = env.app.registry.lookup(tok)
+    run.market_last["ebay"] = time.monotonic() + 1.0  # a reservation one second out
+    env.app.save_state()
+    fresh = server.Broker(dict(CREDS), transport=env.transport, scraper=env.app.scraper,
+                          registry=Registry(), state_dir=str(env.tmp))
+    fresh.load_state()
+    last = fresh.registry.lookup(tok).market_last.get("ebay")
+    assert last is not None and last >= time.monotonic() + 0.5, last
+
+
+def test_the_sweep_expires_only_the_registration_that_reached_its_ttl(env):
+    """The MCP may register one run id again (a retried attempt): the stale
+    registration expiring must not take the live one with it."""
+    old = env.register()
+    env.app.registry.lookup(old).expires = time.time() - 1
+    new = env.register()
+    env.app.sweep()
+    assert env.app.registry.lookup(new) is not None
+    assert env.app.registry.active() == 1
+
+
+def test_save_state_snapshots_run_state_under_the_run_lock(env, monkeypatch):
+    """The state file is written after `run.lock` is released; a request
+    thread opening a session meanwhile must not break the write, which runs
+    on the signal loop where an exception ends the drain."""
+    tok = env.register()
+    run = env.app.registry.lookup(tok)
+    for i in range(3):
+        run.sessions[f"{i:016x}"] = {"width": 1280, "height": 800}
+    run.market_closed["ebay"] = "API answered HTTP 429"
+    real_fdopen = os.fdopen
+
+    def fdopen(fd, *a, **kw):
+        f = real_fdopen(fd, *a, **kw)
+        write = f.write
+
+        def racing_write(s):
+            with run.lock:
+                run.sessions[f"{len(run.sessions) + 100:016x}"] = {"width": 1, "height": 1}
+                run.market_closed[f"m{len(run.market_closed)}"] = "x"
+            return write(s)
+        f.write = racing_write
+        return f
+
+    monkeypatch.setattr(server.os, "fdopen", fdopen)
+    env.app.save_state()
+    saved = json.loads((env.tmp / server.STATE_FILE).read_text())["runs"][0]
+    assert len(saved["sessions"]) == 3 and saved["market_closed"] == {"ebay": "API answered HTTP 429"}
+
+
+def test_a_registration_cannot_land_after_the_terminal_drain_saw_none(env, monkeypatch):
+    """A registration that passed the `stopping` check must be counted by
+    the serve-out, or it is handed a token by a broker about to exit."""
+    entered, release = threading.Event(), threading.Event()
+    real = env.app.registry.register
+
+    def slow_register(*a, **kw):
+        entered.set()
+        release.wait(5)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(env.app.registry, "register", slow_register)
+    monkeypatch.setattr(config, "DRAIN_RUNS_BUDGET_S", 0.5)
+    lines: list[str] = []
+    monkeypatch.setattr(server, "log", lines.append)
+    out = {}
+    t = threading.Thread(target=lambda: out.update(reg=env.app.handle_admin(
+        "POST", "/admin/runs", {"run_id": RUN_A, "depth": "normal", "prompt_urls": [],
+                                "ttl_s": 600})))
+    t.start()
+    assert entered.wait(5)
+    drain = threading.Thread(target=server._serve_runs_out, args=(env.app,))
+    drain.start()
+    time.sleep(0.2)
+    release.set()
+    t.join(5)
+    drain.join(5)
+    end = [line for line in lines if line.startswith("terminal stop: ")][-1]
+    assert out["reg"][0] == 503 or "DROPPING 1 run(s)" in end, (out["reg"], end)
+
+
+# --- review round 1 (PR 54): scraper proxy ------------------------------------------
+
+def _open_session(env, tok, sid="ab" * 8, url="https://x.example/"):
+    env.scraper.replies["/session/open"] = (200, {"status": "ok", "session_id": sid,
+                                                  "final_url": url, "snapshot": "",
+                                                  "links": []})
+    assert env.vm(tok, "/v1/scraper/session/open", {"url": url})[0] == 200
+    return f"/v1/scraper/session/{sid}"
+
+
+def test_a_close_the_scraper_refuses_keeps_the_session_closable(env):
+    tok = env.register(prompt_urls=["https://x.example/"])
+    s = _open_session(env, tok)
+    env.scraper.replies["/session/close"] = (502, {"status": "error", "error": "worker busy"})
+    assert env.vm(tok, s + "/close", {})[0] == 502
+    env.scraper.replies["/session/close"] = (200, {"status": "ok", "closed": True})
+    assert env.vm(tok, s + "/close", {})[0] == 200, "a refused close left the session unclosable"
+    assert env.vm(tok, s + "/close", {})[0] == 404
+
+
+def test_a_close_of_a_session_the_scraper_no_longer_has_forgets_it(env):
+    tok = env.register(prompt_urls=["https://x.example/"])
+    s = _open_session(env, tok)
+    env.scraper.replies["/session/close"] = (
+        502, {"status": "error", "error": "unknown or expired session ab"})
+    env.vm(tok, s + "/close", {})
+    assert env.app.registry.lookup(tok).sessions == {}
+
+
+def test_run_end_logs_a_close_the_scraper_answers_with_an_error(env, capsys):
+    tok = env.register(prompt_urls=["https://x.example/"])
+    _open_session(env, tok)
+    env.scraper.replies["/session/close"] = (502, {"status": "error", "error": "worker busy"})
+    capsys.readouterr()
+    env.app.deregister(RUN_A)
+    assert f"sid={'ab' * 8} close failed: 502" in capsys.readouterr().err
+
+
+def test_a_screenshot_observation_feeds_the_ledger(env):
+    tok = env.register(prompt_urls=["https://x.example/"])
+    s = _open_session(env, tok)
+    env.scraper.replies["/session/screenshot"] = (200, {
+        "status": "ok", "screenshot_b64": "", "final_url": "https://x.example/next",
+        "snapshot": "see https://snap.example/y", "links": ["https://shot.example/x"]})
+    status, reply = env.vm(tok, s + "/screenshot", {})
+    assert status == 200 and "links" not in reply
+    run = env.app.registry.lookup(tok)
+    for u in ("https://shot.example/x", "https://snap.example/y", "https://x.example/next"):
+        assert run.check(u).allowed, u
+
+
+def test_a_request_refused_on_a_stale_body_cap_rereads_the_capability(env):
+    """The cap is cached per scraper incarnation and refreshed when a reply
+    names another boot. A request refused locally never gets a reply, so
+    after a roll to a scraper with a larger cap the stale one must not keep
+    refusing it."""
+    tok = env.register(prompt_urls=["https://x.example/"])
+    as_main_scraper(env.scraper)
+    s = _open_session(env, tok)            # caches main's 64 KiB cap
+    env.scraper.boot = "c0de" * 8          # the roll: this branch's scraper
+    env.scraper.health = new_scraper_health(env.scraper.boot)
+    env.scraper.body_max = None
+    # Over main's 64 KiB, well under the broker's own act cap.
+    big = [{"type": "click", "target": {"selector": f"#q{i}" + "s" * 4000}}
+           for i in range(20)]
+    status, reply = env.vm(tok, s + "/act", {"actions": big})
+    assert status == 200, reply
+
+
+def test_credentials_and_tokens_are_redacted_by_the_vm_listener(env, capsys):
+    """Through the real VM HTTP listener: reply bytes and the request log.
+    The eBay token is cleared on a 401 BEFORE the reply is written, and the
+    401 body is what may echo it."""
+    vm = socket.create_server(("127.0.0.1", 0))
+    srv = server.make_server(vm, server.VMHandler, env.app)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02},
+                     daemon=True).start()
+    try:
+        import http.client
+        tok = env.register()
+        env.transport.answers.update({
+            marketplaces.EBAY_TOKEN_URL: (200, {"access_token": "ebay-access-tok",
+                                                "expires_in": 7200}),
+            marketplaces.EBAY_SEARCH_URL: (401, b"invalid token ebay-access-tok"),
+            "https://api.exa.ai/search": (400, ("bad key " + CREDS["exa-api-key"]).encode()),
+        })
+        capsys.readouterr()
+        blob = ""
+        for route, body in (("/v1/ebay/search", {"query": "x"}),
+                            ("/v1/exa/search", {"query": "x"})):
+            c = http.client.HTTPConnection("127.0.0.1", vm.getsockname()[1], timeout=10)
+            c.request("POST", route, json.dumps(body),
+                      {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"})
+            r = c.getresponse()
+            blob += r.read().decode()
+            c.close()
+        time.sleep(0.1)  # the handler logs after it replies
+        blob += capsys.readouterr().err
+        assert "eBay HTTP 401" in blob and "Exa HTTP 400" in blob, blob
+        for name, value in CREDS.items():
+            assert value not in blob, name
+        assert "ebay-access-tok" not in blob
+    finally:
+        srv.shutdown()
+        srv.server_close()

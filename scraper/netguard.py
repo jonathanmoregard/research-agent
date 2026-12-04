@@ -302,7 +302,13 @@ def wait_for_load(page, state: str, timeout_ms: int, watch: LoadWatch | None) ->
             page.wait_for_load_state(state, timeout=max(1, min(_LOAD_SLICE_MS, left)))
             return
         except Exception as e:
-            if not _is_timeout(e) or left <= _LOAD_SLICE_MS:
+            if not _is_timeout(e):
+                raise
+            if left <= _LOAD_SLICE_MS:
+                # The last slice is up: a refusal during it is still a
+                # stall, not a timeout.
+                if watch is not None and watch.stalled and state in _STALL_STATES:
+                    return
                 raise
 
 

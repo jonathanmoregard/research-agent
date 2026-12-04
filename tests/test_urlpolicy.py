@@ -75,6 +75,8 @@ def test_normalize_is_rfc3986_canonical(forms, expected):
     ],
 )
 def test_normalize_keeps_reserved_escapes_distinct(a, b):
+    # Both must normalize: a None for either would make them "distinct" too.
+    assert normalize(a) is not None and normalize(b) is not None
     assert normalize(a) != normalize(b)
     assert normalize(normalize(a)) == normalize(a)
 

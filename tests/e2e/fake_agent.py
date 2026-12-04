@@ -238,8 +238,11 @@ def variant(a: Agent, v: str, plan: dict) -> None:
             # One session held open across a broker reload (T2b).
             end = time.monotonic() + float(plan.get("long_s", 60))
             while time.monotonic() < end:
-                a.step("browse_wait", "render", "browse_act",
-                       {"session_id": sid, "actions": [{"type": "wait_ms", "ms": 10000}]})
+                # A failed step returns at once: one error line, not a spin.
+                if a.step("browse_wait", "render", "browse_act",
+                          {"session_id": sid,
+                           "actions": [{"type": "wait_ms", "ms": 10000}]}) is None:
+                    break
         a.step("browse_act", "render", "browse_act", {"session_id": sid, "actions": [
             {"type": "click", "target": {"selector": "#q"}},
             {"type": "fill", "target": {"selector": "#q"}, "text": "kettle"},

@@ -295,10 +295,15 @@ def test_mcp_json_has_no_env():
 
 @pytest.fixture
 def real_broker(monkeypatch):
+    from broker import marketplaces, trademark, upstream
     from broker import server as bserver
     from broker.runs import Registry
     from tests.test_broker import CREDS, FakeTransport
 
+    # The OAuth caches are module state: fresh ones, restored after, so no
+    # token minted here outlives this test or one from before is reused.
+    monkeypatch.setattr(marketplaces, "EBAY_TOKEN", upstream.TokenCache())
+    monkeypatch.setattr(trademark, "EUIPO_TOKEN", upstream.TokenCache())
     transport = FakeTransport()
     app = bserver.Broker(dict(CREDS), transport=transport, registry=Registry())
     app.scraper.base = "http://127.0.0.1:9"  # nothing listens: never reached here

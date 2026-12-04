@@ -98,9 +98,17 @@ class StubBroker(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         super().__init__(path, H, bind_and_activate=bind_and_activate)
 
     def serve(self):
+        self.serving = True
         threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.02},
                          daemon=True).start()
         return self
+
+    def shutdown(self):
+        # socketserver's shutdown() waits for serve_forever to exit, so on a
+        # stub whose bring-up failed before serve() it would block for good
+        # and hide that failure behind a hung test.
+        if getattr(self, "serving", False):
+            super().shutdown()
 
 
 class Dial:
@@ -113,6 +121,7 @@ class Dial:
         # says ("" = no marker, a pre-broker guest), and the probe's ssh rcs.
         self.guest = "broker-v1"
         self.probe_rc = []
+        self.probe_stderr = ""
         self.probes = []
         self.keyring_calls = []
         self.caplog = caplog
@@ -141,7 +150,7 @@ class Dial:
                 self.probes.append(argv)
                 rc = self.probe_rc.pop(0) if self.probe_rc else 0
                 return MagicMock(returncode=rc, stdout=self.guest + "\n" if rc == 0 else "",
-                                 stderr="")
+                                 stderr=self.probe_stderr if rc else "")
             self.calls.append((argv, kw.get("input")))
             return MagicMock(returncode=self.rc.pop(0) if self.rc else 0,
                              stdout="DONE\n", stderr="")
@@ -246,6 +255,86 @@ def test_a_guest_probe_that_cannot_reach_sshd_is_a_transport_failure(dial):
     assert dial.fields()[0] == "broker-v1"
     assert [(m, p) for m, p, _ in b.requests] == [
         ("POST", "/admin/runs"), ("DELETE", f"/admin/runs/{REPORT_ID}")]
+
+
+def test_a_changed_host_key_at_the_guest_probe_keeps_its_recovery_hint(dial):
+    """The probe is the first ssh of an attempt, so a changed host key now
+    fails there: the dial's output must still name it, or the operator's
+    one-line recovery hint in the audit record never fires."""
+    dial.era.write_text("legacy-ok\n")
+    dial.probe_rc = [255] * (server._SSH_RETRIES + 1)
+    dial.probe_stderr = ("@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\n"
+                         "Host key verification failed.\n")
+    b = dial.broker()
+    try:
+        rc, out = dial.run()
+    finally:
+        b.shutdown()
+    assert rc == 255 and dial.calls == []
+    assert "REMOTE HOST IDENTIFICATION HAS CHANGED" in out, out
+
+
+def test_a_plain_probe_transport_failure_claims_no_host_key_change(dial):
+    dial.era.write_text("legacy-ok\n")
+    dial.probe_rc = [255] * (server._SSH_RETRIES + 1)
+    dial.probe_stderr = "ssh: connect to host 127.0.0.1 port 2223: Connection refused\n"
+    b = dial.broker()
+    try:
+        rc, out = dial.run()
+    finally:
+        b.shutdown()
+    assert rc == 255 and "IDENTIFICATION" not in out
+
+
+def test_prompt_urls_are_trimmed_to_what_the_broker_accepts(dial):
+    """A prompt is not length-limited, but the broker refuses an admin body
+    over MAX_ADMIN_BODY_BYTES (`bad json`), and a refused registration fails
+    the call. The URLs that fit are registered, in prompt order."""
+    from broker import config as bconfig
+    dial.era.write_text("legacy-ok\n")
+    urls = [f"https://example.com/{i:05d}/" + "p" * 200 for i in range(2000)]
+    b = dial.broker()
+    try:
+        rc, _ = dial.run(prompt=" ".join(urls))
+    finally:
+        b.shutdown()
+    assert rc == 0
+    method, path, body = b.requests[0]
+    assert (method, path) == ("POST", "/admin/runs")
+    assert len(json.dumps(body).encode()) <= bconfig.MAX_ADMIN_BODY_BYTES
+    sent = body["prompt_urls"]
+    assert len(sent) > 100 and sent == urls[:len(sent)]
+
+
+def test_an_ambiguous_registration_is_deregistered_when_a_later_retry_fails(monkeypatch):
+    """`broker-only` rides out a broker that is not serving. A try whose
+    reply was lost (`io`) may have registered the run; if the grace then
+    ends on another cause, that orphan must still be dropped."""
+    calls = []
+    causes = iter(["io"])
+
+    def admin(method, path, body, **kw):
+        calls.append((method, path))
+        if method == "DELETE":
+            return {"status": "ok"}
+        raise server._BrokerUnavailable(next(causes, "stopping"))
+
+    monkeypatch.setattr(server, "_broker_admin", admin)
+    monkeypatch.setattr(server, "_BROKER_CONNECT_RETRY_S", 0.3)
+    with pytest.raises(server._BrokerUnavailable, match="stopping"):
+        server._broker_register_within_grace(REPORT_ID, "normal", "claude", [])
+    assert ("DELETE", f"/admin/runs/{REPORT_ID}") in calls, calls
+
+
+def test_a_stub_broker_that_never_served_shuts_down_at_once(tmp_path):
+    """A test whose bring-up failed must report that failure, not hang in
+    its cleanup: socketserver's shutdown() waits for a serve_forever that
+    never started."""
+    b = StubBroker(str(tmp_path / "admin.sock"), bind_and_activate=False)
+    t = threading.Thread(target=b.shutdown, daemon=True)
+    t.start()
+    t.join(2)
+    assert not t.is_alive(), "shutdown() of a never-served stub blocked"
 
 
 def test_a_legacy_dial_needs_no_guest_probe(dial):

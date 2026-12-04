@@ -1877,13 +1877,25 @@ one busy slot. A `deep` run lasts 10-15 min, longer than `slotWaitSeconds` (600 
 would block every new call for that long while the other slot sat free. The new roll lands in
 nixos-config, not here, and works like this:
 
+0. Take the roll lock (`flock`, one roll at a time), holding no slot while it waits.
 1. Probe every slot with `flock -n`. If all are free, hold them all and proceed.
 2. If one is busy, release everything and block on **that** busy slot while holding nothing, so
    capacity stays at N-1 and the other slots keep serving the queue.
-3. Once it wins that slot, take the remaining slots in order.
+3. Once it wins that slot, take the remaining slots in order, keeping each slot it has won while
+   it waits for the next.
+
+One deadline, `slotWaitSeconds` from the start, bounds steps 0-3; past it the roll gives the lock
+and every slot back and defers.
 
 This supersedes step 2's "holding what you win" walk above, which held slots `0..i-1` while it
 waited for slot `i`.
+
+Step 3 is a deliberate hold-and-wait, and it cannot deadlock. A wait-for cycle needs two waiters
+that each hold a slot and wait for another one. A server caller holds at most one slot and
+never waits for a second. A second roll waits at step 0 holding nothing, so only one roll can
+ever be at step 3. Step 2's wait, for a run already in progress, happens holding nothing. Step 3
+waits only for a call that took a slot during step 2, and the same deadline bounds that wait.
+Giving the won slot back for step 3 would put the roll back in line behind every queued call.
 
 Slot files are the only protocol between the roll and the server, so every version pairing is
 safe:

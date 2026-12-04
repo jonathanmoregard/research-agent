@@ -128,11 +128,11 @@ def test_a_stopped_slot_holder_costs_one_slot_not_all(lockdir):
         finally:
             os._exit(0)
     try:
-        for _ in range(500):
-            if not _slot_free(0) or not _slot_free(1):
-                break
-            time.sleep(0.01)
-        time.sleep(0.1)
+        # Wait for the stop itself, not a guess at it: a SIGCONT sent below
+        # before the child's own SIGSTOP would leave it stopped for good,
+        # and the waitpid in `finally` would hang the suite.
+        _, status = os.waitpid(pid, os.WUNTRACED)
+        assert os.WIFSTOPPED(status), "the slot holder exited instead of stopping"
         with server._vm_lock(1.0):  # admitted on the other slot
             assert not _slot_free(0) and not _slot_free(1)
     finally:

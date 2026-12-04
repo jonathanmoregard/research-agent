@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import stat
 import subprocess
@@ -386,7 +387,9 @@ def test_broker_entry_point_exports_the_secrets_and_execs_the_cli(jail, tmp_path
     secrets = tmp_path / "agent-secrets"
     secrets.write_text(rec["files"][SECRETS_PATH]["content"])
     out = subprocess.run(
-        ["bash", "-c", script.replace(SECRETS_PATH, str(secrets)), "agent-entry",
+        # Quoted: the script sources the path unquoted, and pytest's
+        # basetemp may hold spaces or shell metacharacters.
+        ["bash", "-c", script.replace(SECRETS_PATH, shlex.quote(str(secrets))), "agent-entry",
          "bash", "-c", 'printf "%s\\0%s" "$RESEARCH_BROKER_TOKEN" "$CLAUDE_CODE_OAUTH_TOKEN"'],
         capture_output=True, text=True, cwd=tmp_path, env={"PATH": os.environ["PATH"]},
         timeout=30)
@@ -399,7 +402,7 @@ def test_broker_entry_point_refuses_without_the_secrets_file(jail, tmp_path):
     _, rec, _ = jail(extra=BROKER)
     script = _agent_argv(rec)[2]
     out = subprocess.run(
-        ["bash", "-c", script.replace(SECRETS_PATH, str(tmp_path / "missing")),
+        ["bash", "-c", script.replace(SECRETS_PATH, shlex.quote(str(tmp_path / "missing"))),
          "agent-entry", "true"], capture_output=True, text=True, timeout=30)
     assert out.returncode != 0
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 
 from broker import upstream
 from broker.runs import RouteError
@@ -31,7 +32,7 @@ def _int(req: dict, key: str, default: int, lo: int, hi: int) -> int:
     v = req.get(key, default)
     if v is None:
         v = default
-    if isinstance(v, bool) or not isinstance(v, (int, float)):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
         raise RouteError(400, f"{key} must be an integer", "bad_request")
     return max(lo, min(int(v), hi))
 
@@ -42,6 +43,12 @@ def _str_list(v) -> list[str]:
 
 def _s(v) -> str:
     return v if isinstance(v, str) else ""
+
+
+def _results(body) -> list:
+    """The provider's `results` list; any other shape is no results."""
+    v = body.get("results") if isinstance(body, dict) else None
+    return v if isinstance(v, list) else []
 
 
 def exa_search(ctx: upstream.Ctx, req: dict) -> dict:
@@ -63,7 +70,7 @@ def exa_search(ctx: upstream.Ctx, req: dict) -> dict:
         raise RouteError(502, f"Exa HTTP {status}", "upstream", upstream_status=status)
     body = upstream.parse_json("Exa", data)
     results = []
-    for r in (body.get("results") or []) if isinstance(body, dict) else []:
+    for r in _results(body):
         if not isinstance(r, dict):
             continue
         results.append({
@@ -100,7 +107,7 @@ def tavily_search(ctx: upstream.Ctx, req: dict) -> dict:
     if not isinstance(body, dict):
         body = {}
     results = []
-    for r in body.get("results") or []:
+    for r in _results(body):
         if not isinstance(r, dict):
             continue
         results.append({"title": _s(r.get("title")), "url": _s(r.get("url")),

@@ -66,13 +66,20 @@ def test_a_call_during_a_roll_waits_past_its_own_budget_and_gets_the_slot(roll):
     assert BASE + 0.5 < waited < CEILING, waited  # delayed past BASE, not failed
 
 
-def test_the_slot_release_just_after_the_marker_goes_is_still_waited_for(roll):
-    """Step 6 removes the marker before it releases the locks: a call
-    checking in between must not give up."""
-    t, _ = _roll_holds_slots(roll, unmark_at=0.5, release_at=0.5 + GRACE / 2)
+def test_the_slot_release_after_the_marker_goes_gets_the_whole_grace(roll):
+    """Step 6 removes the marker, then releases the slots: the grace runs
+    from when the call last saw the marker, so a release GRACE/2 after it
+    is waited for wherever the marker's removal falls. Here it goes just
+    before the call's extended deadline (BASE + GRACE), the case a grace
+    counted from that deadline alone cuts to nothing; the release is kept
+    off every deadline so the outcome is not a race."""
+    unmark = BASE + GRACE - 0.05
+    t, _ = _roll_holds_slots(roll, unmark_at=unmark, release_at=unmark + GRACE / 2)
+    t0 = time.monotonic()
     with server._vm_lock(BASE):
-        pass
+        waited = time.monotonic() - t0
     t.join(5)
+    assert unmark < waited < unmark + GRACE, waited
 
 
 def test_a_stuck_roll_still_hits_the_ceiling_with_a_clear_reason(roll):

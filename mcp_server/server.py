@@ -722,6 +722,8 @@ def _guest_protocol(ssh_base: list[str]) -> str | None:
                            timeout=_GUEST_PROBE_TIMEOUT_S)
     except subprocess.TimeoutExpired:
         return None
+    if r.returncode == 255 and _HOSTKEY_CHANGED in (r.stderr or ""):
+        raise _GuestUnreachable(hostkey_changed=True)
     if r.returncode != 0:
         return None
     return _GUEST_PROTOCOL_BROKER if r.stdout.strip() == _GUEST_PROTOCOL_BROKER \
@@ -808,6 +810,29 @@ def _says_stopping(raw: bytes) -> bool:
 _BROKER_NOT_SERVING = frozenset({"stopping", "unreachable", "io"})
 
 
+def _fit_prompt_urls(urls: list[str]) -> list[str]:
+    """The prompt's URLs that fit one registration, in prompt order.
+
+    The prompt has no length limit, but the broker refuses an admin body
+    over its MAX_ADMIN_BODY_BYTES (`bad json`), which would fail the call.
+    A URL left out is only not pre-ledgered: the agent cannot open it until
+    a search or a page links it, which fails closed."""
+    from broker import config as broker_config  # the limit the broker enforces
+    budget = broker_config.MAX_ADMIN_BODY_BYTES - _REGISTER_BODY_RESERVE
+    out: list[str] = []
+    size = 2  # []
+    for url in urls:
+        size += len(json.dumps(url).encode()) + 2  # ", "
+        if size > budget:
+            break
+        out.append(url)
+    return out
+
+
+# Room in a registration body for everything but `prompt_urls`.
+_REGISTER_BODY_RESERVE = 1024
+
+
 def _broker_register(report_id: str, depth: str, provider: str,
                      prompt_urls: list[str], *,
                      connect_retry_s: float | None = None) -> str:
@@ -831,13 +856,20 @@ def _broker_register_within_grace(report_id: str, depth: str, provider: str,
     not serving at the deadline raises its reason and the dial closes."""
     deadline = time.monotonic() + _BROKER_CONNECT_RETRY_S
     delay = 0.1
+    # An `io` try may have registered the run with its reply lost. The
+    # caller drops that orphan only when the LAST cause is `io`, so a
+    # grace that then ends on another cause drops it here.
+    ambiguous = False
     while True:
         try:
             return _broker_register(report_id, depth, provider, prompt_urls,
                                     connect_retry_s=max(deadline - time.monotonic(), 0.0))
         except _BrokerUnavailable as e:
+            ambiguous = ambiguous or str(e) == "io"
             left = deadline - time.monotonic()
             if str(e) not in _BROKER_NOT_SERVING or left <= 0:
+                if ambiguous and str(e) != "io":
+                    _broker_deregister(report_id)
                 raise
             time.sleep(min(delay, left))  # the last try lands at the deadline
             delay = min(delay * 2, 2.0)
@@ -871,7 +903,19 @@ _DECIDE_ROUNDS = 3
 
 class _GuestUnreachable(Exception):
     """The guest probe hit an ssh transport failure (rc 255 or a timeout):
-    the dial's rc=255 policy applies (wait for sshd, try the next attempt)."""
+    the dial's rc=255 policy applies (wait for sshd, try the next attempt).
+
+    `hostkey_changed`: ssh refused the guest's host key. The probe is an
+    attempt's first ssh, so this is where that failure now surfaces, and
+    the dial's output must still name it for the operator's recovery hint."""
+
+    def __init__(self, hostkey_changed: bool = False):
+        super().__init__("hostkey-changed" if hostkey_changed else "unreachable")
+        self.hostkey_changed = hostkey_changed
+
+
+# The ssh client's own line for a changed host key; matched, never echoed.
+_HOSTKEY_CHANGED = "REMOTE HOST IDENTIFICATION HAS CHANGED"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1467,11 +1511,15 @@ class _VMTicket:
         if self._entry_fd is None:
             return
         # Unlink before close: once the lock drops the entry must already
-        # be gone, or a successor would reap a name that is still ours.
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(self._entry_path)
-        os.close(self._entry_fd)
-        self._entry_fd = None
+        # be gone, or a successor would reap a name that is still ours. An
+        # unlink that fails still closes: the entry is then an unlocked
+        # name a successor reaps, not a leaked fd holding it locked.
+        fd, self._entry_fd = self._entry_fd, None
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self._entry_path)
+        finally:
+            os.close(fd)
 
     def try_admit(self, final: bool = False) -> bool:
         """One tick of the wait: stamp, head test and, if this caller is
@@ -1657,7 +1705,12 @@ def _vm_lock(wait_secs: float):
         roll_seen = False
         while True:
             now = time.monotonic()
-            if deadline - now <= 0 and _rolling():
+            # Once a roll has extended the wait, every tick that still sees
+            # the marker pushes the deadline: the release grace then runs
+            # from the last sighting of the marker, not from whichever
+            # deadline happened to come next (step 6 removes the marker,
+            # then releases the slots).
+            if (roll_seen or deadline - now <= 0) and _rolling():
                 if not roll_seen:
                     _LOG.info("VM lock wait extended: a microVM roll holds the slots")
                 roll_seen = True
@@ -2106,7 +2159,7 @@ def _dial_agent(
     def prompt_urls() -> list[str]:
         if not prompt_urls_memo:
             from scraper import urlpolicy  # the broker's own extractor; never the template
-            prompt_urls_memo.append(urlpolicy.extract_prompt_urls(prompt))
+            prompt_urls_memo.append(_fit_prompt_urls(urlpolicy.extract_prompt_urls(prompt)))
         return prompt_urls_memo[0]
 
     def register(era: str) -> str:
@@ -2197,7 +2250,7 @@ def _dial_agent(
             decided = _decide_attempt(
                 report_id, provider, full_prompt,
                 ask_guest=lambda: _guest_protocol(ssh_base), register=register)
-        except _GuestUnreachable:
+        except _GuestUnreachable as e:
             # The probe rides the dial's rc=255 policy: an rc=255 re-dial may
             # land on a guest the watchdog restarted, so ask again then.
             _LOG.warning(
@@ -2205,7 +2258,8 @@ def _dial_agent(
                 report_id, attempt,
             )
             if attempt == _SSH_RETRIES:
-                return 255, "ssh transport failure asking the guest its protocol\n"
+                return 255, ("ssh transport failure asking the guest its protocol\n"
+                             + (f"{_HOSTKEY_CHANGED}\n" if e.hostkey_changed else ""))
             _wait_for_sshd(ssh["host"], int(ssh["port"]), _SSH_WAIT_SECS)
             continue
         if decided.mode == "closed":

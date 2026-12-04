@@ -96,6 +96,11 @@ class Scraper:
                 self._cap = cap
             return self._cap
 
+    def forget_capability(self) -> None:
+        """Drop the cached capability; the next request reads /health again."""
+        with self._cap_lock:
+            self._cap = None
+
     def _saw(self, boot: str | None) -> None:
         with self._cap_lock:
             if self._cap is not None and (boot or "") != self._cap.boot_id:
@@ -141,8 +146,17 @@ class Scraper:
         return status, body if isinstance(body, dict) else {}
 
 
+def _ok(status: int, body: dict) -> bool:
+    return status == 200 and body.get("status") == "ok"
+
+
+def _session_gone(status: int, body: dict) -> bool:
+    """The scraper's answer for a session it does not have (sessions.py)."""
+    return status == 502 and "unknown or expired session" in str(body.get("error", ""))
+
+
 def _ok_or_raise(status: int, body: dict) -> dict:
-    if status == 200 and body.get("status") == "ok":
+    if _ok(status, body):
         return body
     err = str(body.get("error") or "unknown")[:200]
     code = status if status in (400, 403, 404) else 502
@@ -217,9 +231,18 @@ def _with_nav_policy(scraper: Scraper, run: Run, payload: dict, extra: list[str]
     (sessions.nav_policy_of). Main's scraper (before its roll) ignores it and
     gets one trimmed to its 64 KiB cap. A cache gone stale by a roll to a new
     scraper therefore means a smaller snapshot, which fails closed; it never
-    means a request the new scraper reads as legacy and leaves ungated."""
+    means a request the new scraper reads as legacy and leaves ungated.
+
+    A request too large for the cached cap is measured once more against a
+    fresh /health before it is refused: a refused request reaches no
+    scraper, so no reply would ever name the new incarnation that a roll
+    put there, and the stale cap would go on refusing it."""
+    size = len(json.dumps(payload).encode()) + 64
     cap = scraper.capability()
-    room = cap.body_max - len(json.dumps(payload).encode()) - 64
+    if cap.body_max - size < _EMPTY_POLICY_BYTES:
+        scraper.forget_capability()
+        cap = scraper.capability()
+    room = cap.body_max - size
     if room < _EMPTY_POLICY_BYTES:
         raise RouteError(400, f"request too large for the scraper (max {cap.body_max} bytes)",
                          "bad_request")
@@ -371,7 +394,7 @@ def session_act(scraper: Scraper, run: Run, sid: str, req: dict, owner_of) -> di
     payload = {"actions": actions, "run_id": run.run_id}
     _with_nav_policy(scraper, run, payload, gotos)
     status, out = scraper.post(f"/session/{sid}/act", payload, config.SCRAPER_TIMEOUT_S["act"])
-    if status == 502 and "unknown or expired session" in str(out.get("error", "")):
+    if _session_gone(status, out):
         with run.lock:
             run.sessions.pop(sid, None)
     out = _ok_or_raise(status, out)
@@ -392,10 +415,16 @@ def session_op(scraper: Scraper, run: Run, sid: str, op: str, req: dict, owner_o
         run.spend_browser(1)
         payload["name"] = name
     status, out = scraper.post(f"/session/{sid}/{op}", payload, config.SCRAPER_TIMEOUT_S[op])
-    if op == "close":
+    # A close the scraper refused leaves the session open there, so the run
+    # keeps it (to close again, and for close_all at run end); one the
+    # scraper no longer has is gone either way.
+    if op == "close" and (_ok(status, out) or _session_gone(status, out)):
         with run.lock:
             run.sessions.pop(sid, None)
-    return _strip(_ok_or_raise(status, out))
+    out = _ok_or_raise(status, out)
+    if op == "screenshot":  # an observation like open/act: feeds the ledger
+        _harvest(run, out, [out.get("snapshot")])
+    return _strip(out)
 
 
 def close_all(scraper: Scraper, run: Run) -> None:
@@ -404,11 +433,15 @@ def close_all(scraper: Scraper, run: Run) -> None:
         sids = list(run.sessions)
         run.sessions.clear()
     for sid in sids:
+        # Best-effort by design (the scraper's idle TTL is the backstop), but
+        # not silent: a scraper that is refusing closes is worth seeing in the
+        # journal, and a silent pass here would hide it for a whole TTL. A
+        # refusal arrives either way: no answer (RouteError) or an error reply.
         try:
-            scraper.post(f"/session/{sid}/close", {"run_id": run.run_id},
-                         config.SCRAPER_TIMEOUT_S["close"])
+            status, out = scraper.post(f"/session/{sid}/close", {"run_id": run.run_id},
+                                       config.SCRAPER_TIMEOUT_S["close"])
         except RouteError as e:
-            # Best-effort by design (the scraper's idle TTL is the backstop), but
-            # not silent: a scraper that is refusing closes is worth seeing in the
-            # journal, and a silent pass here would hide it for a whole TTL.
             log(f"close_all: sid={sid} close failed: {e.status} {e.reason}")
+            continue
+        if not _ok(status, out) and not _session_gone(status, out):
+            log(f"close_all: sid={sid} close failed: {status} scraper_error")
