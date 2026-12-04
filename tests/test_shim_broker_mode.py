@@ -268,7 +268,7 @@ def test_without_a_token_exa_keeps_the_direct_path(monkeypatch, capsys):
 
 def test_shim_timeouts_mirror_the_broker_plus_a_reload():
     """§2.3 shim waits are mirrored here, and §12.2 adds the reload window
-    (drain 210 s + start) on top, so a reload is latency, not an error."""
+    (a reload's drain + start) on top, so a reload is latency, not an error."""
     from agent.shims import broker_client as bc
     assert bc.KEYED_TIMEOUT_S == config.SHIM_KEYED_TIMEOUT_S
     assert bc.SCRAPER_TIMEOUT_S == config.SHIM_SCRAPER_TIMEOUT_S

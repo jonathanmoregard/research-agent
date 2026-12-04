@@ -597,7 +597,7 @@ def test_registration_budgets_split_by_phase():
     """§2.6: a reload never fails connect() (systemd holds the listener), so
     the long budget belongs to the read; ENOENT/ECONNREFUSED mean the socket
     unit is not running and get a short retry only."""
-    assert server._BROKER_REGISTER_BUDGET_S >= 240  # drain 210 s + start
+    assert server._BROKER_REGISTER_BUDGET_S >= 240  # a reload's drain (<=170 s + writes) + start
     assert server._BROKER_CONNECT_RETRY_S <= 30
     assert server._BROKER_DEREGISTER_TIMEOUT_S <= 10
 

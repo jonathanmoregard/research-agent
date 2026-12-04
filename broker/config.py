@@ -133,10 +133,14 @@ DRAIN_READ_GRACE_S = 2.0
 # shutdown wait up to this long while runs are registered, and refuse new
 # registrations (`503 stopping`) meanwhile.
 #
-# Under `TimeoutStopSec = 210` (research-broker.nix), and deliberately well
-# under: the budget has to leave room for the request grace, the thread joins
-# and two state writes before systemd's SIGKILL, and overshooting it would
-# cost the registry handover this drain exists to protect.
+# Under the broker unit's `TimeoutStopSec`, 335 s since nixos-config#444
+# (5a3645a), set in nixos-config modules/nixos/research-broker.nix. That
+# number is derived from this file: the unit asserts at evaluation that it
+# covers this budget + DRAIN_READ_GRACE_S + SCRAPER_HEALTH_TIMEOUT_S + the
+# longest SCRAPER_TIMEOUT_S route + 15 s for the two state writes, and
+# nixos-config overlays/source-mcp-servers.nix reads those constants from
+# here, so keep each one a plain `NAME = <seconds>` line. Overshooting the
+# stop timeout would cost the registry handover this drain exists to protect.
 #
 # It is a bound, not a guarantee. A research call can outlast any budget
 # (Lakera 429 throttling alone makes multi-minute scans ordinary), so the
