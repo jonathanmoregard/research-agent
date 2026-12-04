@@ -1,0 +1,621 @@
+"""The real broker process: socket activation, reload handover, SIGTERM stop.
+
+Runs broker/server.py exactly as systemd does (`python3 -I -B server.py`,
+listeners inherited as fds 3.. named by $LISTEN_FDNAMES, keys from
+$CREDENTIALS_DIRECTORY, state in $STATE_DIRECTORY) and checks:
+  * fds are mapped by name, not order (admin first, as systemd sends them);
+  * a drain finishes an in-flight scraper call before exiting 0;
+  * a code-change SIGHUP hands over: a connection made while the old
+    process drains is served by the next, which loads the runs, so the old
+    token keeps working; under store-pinned code "changed" means the stable
+    link no longer names the src the process was started from;
+  * SIGTERM is a stop: registered runs are served out first.
+Hermetic: the scraper is a local stub; no keyed route is called.
+"""
+from __future__ import annotations
+
+import http.client
+import http.server
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parent.parent
+RUN_ID = "c" * 32
+
+LAUNCHER = r"""
+import fcntl, os, sys
+vm, admin = int(os.environ.pop("T_VM_FD")), int(os.environ.pop("T_ADMIN_FD"))
+# Park both above 4 first: a plain dup() takes the lowest free fd, which is
+# 3, and the dup2 onto 3 below would then clobber the parked vm listener.
+hi_vm = fcntl.fcntl(vm, fcntl.F_DUPFD, 10)
+hi_admin = fcntl.fcntl(admin, fcntl.F_DUPFD, 10)
+os.dup2(hi_admin, 3); os.dup2(hi_vm, 4)
+for fd in (vm, admin, hi_vm, hi_admin):
+    if fd not in (3, 4):
+        os.close(fd)
+os.set_inheritable(3, True); os.set_inheritable(4, True)
+os.environ["LISTEN_PID"] = str(os.getpid())
+os.environ["LISTEN_FDS"] = "2"
+os.environ["LISTEN_FDNAMES"] = "admin:vm"
+os.execv(sys.executable, [sys.executable, "-I", "-B", sys.argv[1]])
+"""
+
+
+class SlowScraper(http.server.ThreadingHTTPServer):
+    def __init__(self, delay):
+        self.hits = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_POST(h):
+                n = int(h.headers.get("Content-Length", "0"))
+                body = json.loads(h.rfile.read(n))
+                self.hits.append(body["url"])
+                time.sleep(delay)
+                url = body["url"]
+                data = json.dumps({"status": "ok", "requested_url": url, "final_url": url,
+                                   "http_status": 200, "title": "t", "html": "", "text": "",
+                                   "links": ["https://next.example/page"]}).encode()
+                h.send_response(200)
+                h.send_header("Content-Length", str(len(data)))
+                h.end_headers()
+                h.wfile.write(data)
+
+            def log_message(h, *a):
+                pass
+
+        super().__init__(("127.0.0.1", 0), H)
+        threading.Thread(target=self.serve_forever, kwargs={"poll_interval": 0.02},
+                         daemon=True).start()
+
+
+def _unix(path):
+    class C(http.client.HTTPConnection):
+        def connect(self):
+            self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            # Overriding connect() drops HTTPConnection's own timeout handling.
+            # The rig holds the listener, so once the broker exits a connect
+            # still succeeds into the backlog and the read would block forever:
+            # a regression must fail, not hang the run.
+            self.sock.settimeout(self.timeout)
+            self.sock.connect(path)
+    return C("localhost", timeout=20)
+
+
+class Rig:
+    """A copy of the broker code wired to a stub scraper, plus the two
+    listeners systemd would hold. `start()` is one socket activation."""
+
+    def __init__(self, tmp_path, delay, config=None):
+        self.scraper = SlowScraper(delay=delay)
+        # The broker reads its scraper base from config; point a copy of the
+        # code at the stub (config is code, not env, by design).
+        self.code = code = tmp_path / "rb"
+        (code / "broker").mkdir(parents=True)
+        (code / "scraper").mkdir()
+        for f in (REPO / "broker").glob("*.py"):
+            text = f.read_text()
+            if f.name == "config.py":
+                text = text.replace('SCRAPER_BASE = "http://127.0.0.1:8123"',
+                                    f'SCRAPER_BASE = "http://127.0.0.1:{self.scraper.server_port}"')
+                text = text.replace('SCRAPER_TOKEN_FILE = "/var/lib/scraper-bearer/token"',
+                                    f'SCRAPER_TOKEN_FILE = "{tmp_path / "bearer"}"')
+                for name, value in (config or {}).items():
+                    line = next(ln for ln in text.splitlines() if ln.startswith(f"{name} = "))
+                    text = text.replace(line, f"{name} = {value!r}")
+            (code / "broker" / f.name).write_text(text)
+        for name in ("digest.py", "urlpolicy.py"):  # the scraper/ modules it imports
+            (code / "scraper" / name).write_text((REPO / "scraper" / name).read_text())
+        (tmp_path / "bearer").write_text("bearer\n")
+        self.creds = tmp_path / "creds"
+        self.creds.mkdir()
+        (self.creds / "exa-api-key").write_text("FAKE-exa-KEY\n")
+        self.state = tmp_path / "state"
+        self.state.mkdir()
+        self.vm = socket.create_server(("127.0.0.1", 0), backlog=16)
+        self.admin_path = str(tmp_path / "admin.sock")
+        self.admin = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.admin.bind(self.admin_path)
+        self.admin.listen(16)
+        self.port = self.vm.getsockname()[1]
+        self.procs = []
+
+    def start(self, root=None):
+        """`root`: start as the store-pinned unit does — RESEARCH_BROKER_CODE_ROOT
+        names the src this process was started from, RESEARCH_BROKER_CODE_LINK
+        the stable path the switch re-points (§12.2). The code itself still
+        runs from `self.code`, as production runs it from the /run/rb binds,
+        so the identity can never be read off the running tree's path."""
+        env = {"PATH": os.environ.get("PATH", ""), "CREDENTIALS_DIRECTORY": str(self.creds),
+               "STATE_DIRECTORY": str(self.state), "T_VM_FD": str(self.vm.fileno()),
+               "T_ADMIN_FD": str(self.admin.fileno())}
+        if root is not None:
+            env["RESEARCH_BROKER_CODE_ROOT"] = str(root)
+            env["RESEARCH_BROKER_CODE_LINK"] = str(self.link)
+        p = subprocess.Popen(
+            [sys.executable, "-c", LAUNCHER, str(self.code / "broker" / "server.py")],
+            env=env, pass_fds=(self.vm.fileno(), self.admin.fileno()),
+            stderr=subprocess.PIPE, text=True)
+        self.procs.append(p)
+        return p
+
+    def admin_call(self, method, path, body=None):
+        c = _unix(self.admin_path)
+        c.request(method, path, json.dumps(body) if body is not None else None,
+                  {"Content-Type": "application/json"})
+        r = c.getresponse()
+        return r.status, json.loads(r.read())
+
+    def register(self):
+        status, reply = self.admin_call("POST", "/admin/runs", {
+            "run_id": RUN_ID, "depth": "normal", "provider": "claude",
+            "prompt_urls": ["https://start.example/"], "ttl_s": 600})
+        assert status == 200, reply
+        return reply["token"]
+
+    def connect(self):
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        c.connect()
+        return c
+
+    def post(self, path, body, token, conn=None):
+        c = conn or http.client.HTTPConnection("127.0.0.1", self.port, timeout=20)
+        c.request("POST", path, json.dumps(body), {"Authorization": f"Bearer {token}",
+                                                   "Content-Type": "application/json"})
+        r = c.getresponse()
+        return r.status, json.loads(r.read())
+
+    def wait_for_hit(self, alive):
+        deadline = time.monotonic() + 10
+        while not self.scraper.hits and time.monotonic() < deadline and alive():
+            time.sleep(0.02)
+        assert self.scraper.hits
+
+    @property
+    def link(self):
+        return self.code.parent / "etc-research-broker-code"
+
+    def pin(self, name):
+        """What a pin bump's switch does: a new src store path, and the
+        stable link re-pointed at it (atomically, as /etc is)."""
+        src = self.code.parent / "store" / name
+        src.mkdir(parents=True, exist_ok=True)
+        tmp = self.link.with_name(self.link.name + ".tmp")
+        tmp.symlink_to(src)
+        tmp.replace(self.link)
+        return src
+
+    def change_code(self):
+        """What a pull does: a real change to a file the digest covers."""
+        cfg = self.code / "broker" / "config.py"
+        cfg.write_text(cfg.read_text() + "\n# pulled\n")
+
+    def close(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+                p.wait(5)
+        self.scraper.shutdown()
+
+
+@pytest.fixture
+def rig(tmp_path):
+    r = Rig(tmp_path, delay=1.5)
+    yield r
+    r.close()
+
+
+def test_socket_activation_reload_hands_over_to_the_next_process(rig):
+    """A code-change SIGHUP is the handover: in-flight work finishes, a
+    connection made during the drain queues on the held socket, and the next
+    process serves it with the old process's registry."""
+    state = rig.state
+    p1 = rig.start()
+    token = rig.register()
+
+    results = {}
+    t = threading.Thread(target=lambda: results.update(
+        first=rig.post("/v1/scraper/render", {"url": "https://start.example/"}, token)))
+    t.start()
+    rig.wait_for_hit(t.is_alive)
+    rig.change_code()
+    p1.send_signal(signal.SIGHUP)  # mid-flight
+    time.sleep(0.2)
+    # Made during the drain, here, before the first request finishes and
+    # p1 exits: it queues on the held socket.
+    conn = rig.connect()
+    assert t.is_alive() and p1.poll() is None, "the drain ended before the connection was made"
+    t2 = threading.Thread(target=lambda: results.update(
+        queued=rig.post("/v1/scraper/render", {"url": "https://next.example/page"}, token,
+                        conn=conn)))
+    t2.start()
+    t.join(10)
+    assert results["first"][0] == 200, results
+    assert p1.wait(10) == 0
+    err1 = p1.stderr.read()
+    assert "draining" in err1 and "state saved: 1 run(s)" in err1, err1
+    assert (state / "runs.json").exists()
+    assert t2.is_alive() and "queued" not in results, "the queued request was answered by p1"
+
+    p2 = rig.start()  # what socket activation does on the queued connection
+    t2.join(15)
+    # Served by the new process, with the ledger from the old one
+    # (next.example/page came from the first render's links[]).
+    assert results["queued"][0] == 200, results
+    rig.admin_call("DELETE", f"/admin/runs/{RUN_ID}")  # SIGTERM serves runs out
+    p2.send_signal(signal.SIGTERM)
+    assert p2.wait(10) == 0
+    assert "state loaded: 1 run(s)" in p2.stderr.read()
+    assert "FAKE-exa-KEY" not in err1
+
+
+@pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
+def test_drain_persists_before_joining_in_flight(tmp_path, sig):
+    """§12.2: the registry hits disk the moment the drain starts, not after
+    the in-flight join. systemd SIGKILLs at TimeoutStopSec; a kill while a
+    165 s act is still running must leave runs.json behind, so the next
+    process still knows the run's token."""
+    rig = Rig(tmp_path, delay=8)  # in flight far longer than this test waits
+    try:
+        p1 = rig.start()
+        token = rig.register()
+        outcome = {}
+
+        def in_flight():
+            try:
+                outcome["reply"] = rig.post(
+                    "/v1/scraper/render", {"url": "https://start.example/"}, token)
+            except (http.client.HTTPException, OSError) as e:
+                outcome["reply"] = e  # killed mid-request, as at TimeoutStopSec
+
+        t = threading.Thread(target=in_flight, daemon=True)
+        t.start()
+        rig.wait_for_hit(t.is_alive)
+        if sig == signal.SIGHUP:
+            rig.change_code()  # an unchanged-code SIGHUP is a no-op (§12.2 step 4)
+        p1.send_signal(sig)
+        saved = rig.state / "runs.json"
+        deadline = time.monotonic() + 3
+        while not saved.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert t.is_alive(), "the in-flight request must still be running"
+        assert saved.exists(), "drain must persist before it waits for in-flight requests"
+        p1.kill()  # what TimeoutStopSec does
+        p1.wait(5)
+        t.join(5)
+        assert isinstance(outcome["reply"], (http.client.HTTPException, OSError)), outcome
+        runs = json.loads(saved.read_text())["runs"]
+        assert [r["run_id"] for r in runs] == [RUN_ID]
+
+        p2 = rig.start()
+        rig.scraper.hits.clear()
+        status, reply = rig.post("/v1/scraper/render", {"url": "https://start.example/"}, token)
+        # Not 401 "run not registered": the token survived the kill.
+        assert status != 401, reply
+        assert rig.scraper.hits == ["https://start.example/"]
+        rig.admin_call("DELETE", f"/admin/runs/{RUN_ID}")  # SIGTERM serves runs out
+        t_sig = time.monotonic()
+        p2.send_signal(signal.SIGTERM)
+        try:
+            p2.wait(20)
+        except subprocess.TimeoutExpired:  # seen once in ~55 runs; keep the evidence
+            p2.kill()
+            p2.wait(5)
+            raise AssertionError(f"drain stuck {time.monotonic() - t_sig:.1f}s after "
+                                 f"SIGTERM; broker stderr: {p2.stderr.read()!r}") from None
+        assert p2.returncode == 0
+    finally:
+        rig.close()
+
+
+def test_a_terminal_stop_serves_registered_runs_out_before_exiting(rig):
+    """SIGTERM is a stop, never a handover, and it must not orphan a run that
+    is merely between calls.
+
+    A registered run is idle most of its life — a 60 s browse session polls
+    with 10 s waits — so joining in-flight REQUESTS says nothing about
+    whether it still needs the broker. b16's T6b measured the consequence:
+    the drain finished in 4.9 s, saved state for 2 runs, exited, and every
+    later `browse_wait` got `broker unavailable (infra)` with ~55 s of the
+    session still to go.
+
+    `broker/server.py` stays on disk here on purpose. Under store-pinned
+    code (§12.0) it always does — the running process's tree is an immutable
+    store path — so the earlier "is server.py gone?" test for a terminal
+    stop was always false and this drain never ran. A code change now
+    arrives as SIGHUP (`reloadIfChanged`), so SIGTERM needs no such test.
+    """
+    p = rig.start()
+    token = rig.register()
+    assert (rig.code / "broker" / "server.py").exists()
+    p.send_signal(signal.SIGTERM)
+
+    time.sleep(0.5)
+    status, reply = rig.post("/v1/scraper/render", {"url": "https://start.example/"}, token)
+    assert status == 200, f"a registered run must keep being served: {reply}"
+    assert p.poll() is None, "the drain must still be serving, not exited"
+
+    # Arrivals must not be able to hold the drain open indefinitely.
+    status, reply = rig.admin_call("POST", "/admin/runs", {
+        "run_id": "d" * 32, "depth": "normal", "provider": "claude",
+        "prompt_urls": ["https://start.example/"], "ttl_s": 600})
+    assert (status, reply.get("error")) == (503, "stopping"), reply
+
+    # Deregistering is what releases it — not a timeout.
+    t0 = time.monotonic()
+    status, _ = rig.admin_call("DELETE", f"/admin/runs/{RUN_ID}")
+    assert status == 200
+    p.wait(20)
+    assert p.returncode == 0
+    assert time.monotonic() - t0 < 15, "exit must follow deregistration, not the budget"
+    err = p.stderr.read()
+    assert "terminal stop: serving 1 registered run(s) out" in err, err
+    assert "terminal stop: runs drained" in err and "DROPPING" not in err, err
+    # Persisted before the wait, not only after it (a SIGKILL at
+    # TimeoutStopSec must not cost the registry).
+    assert err.index("state saved: 1 run(s)") < err.index("terminal stop: runs drained"), err
+
+
+def test_a_terminal_stop_past_its_budget_says_how_many_runs_it_dropped(tmp_path):
+    """The bound is a bound: a run that outlives DRAIN_RUNS_BUDGET_S is
+    dropped, and the drop is logged with its count — never left to be
+    inferred from a user's later error (§12.6 G2⁻¹ watches for it)."""
+    rig = Rig(tmp_path, delay=0.1, config={"DRAIN_RUNS_BUDGET_S": 1.0})
+    try:
+        p = rig.start()
+        rig.register()  # and never deregistered
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(15) == 0
+        err = p.stderr.read()
+        assert "terminal stop: DROPPING 1 run(s)" in err, err
+        assert "runs drained" not in err, err
+    finally:
+        rig.close()
+
+
+def test_a_reload_handover_does_not_wait_for_runs_the_successor_will_inherit(rig):
+    """The handover must stay fast: on a code-change SIGHUP the state file is
+    a handover and systemd queues the run's next call for the next process,
+    so waiting out the registry would delay every code bump for no gain.
+    This is the guard against the terminal drain leaking into reloads."""
+    p = rig.start()
+    rig.register()  # registered, and deliberately never deregistered
+    rig.change_code()
+    t0 = time.monotonic()
+    p.send_signal(signal.SIGHUP)
+    p.wait(20)
+    assert p.returncode == 0
+    assert time.monotonic() - t0 < 10, (
+        "a drain with a successor must not wait for registered runs")
+    err = p.stderr.read()
+    assert "terminal stop" not in err, err
+    assert "state saved: 1 run(s)" in err, err
+
+
+def test_checkout_sighup_with_unchanged_code_keeps_the_same_process_serving(rig):
+    """A broker run from a checkout (no stable link): an unchanged-digest
+    SIGHUP is a no-op — no drain, no re-exec, no state write. Store-pinned
+    units always hand over instead (next test)."""
+    p = rig.start()
+    token = rig.register()
+    p.send_signal(signal.SIGHUP)
+    time.sleep(1.0)  # a drain with nothing in flight exits well inside this
+    assert p.poll() is None, "an unchanged-code SIGHUP must not drain"
+    assert not (rig.state / "runs.json").exists(), "no state write on a no-op"
+    # The same process, with its in-memory registry, still serves the run.
+    status, reply = rig.post("/v1/scraper/render", {"url": "https://start.example/"}, token)
+    assert status == 200, reply
+    p.send_signal(signal.SIGHUP)  # repeated events stay no-ops
+    time.sleep(0.5)
+    assert p.poll() is None
+    p.send_signal(signal.SIGTERM)  # SIGTERM always drains
+    time.sleep(0.3)
+    rig.admin_call("DELETE", f"/admin/runs/{RUN_ID}")  # ... and serves the run out
+    assert p.wait(10) == 0
+    err = p.stderr.read()
+    assert err.count("code unchanged") == 2, err
+    assert err.count("draining") == 1, err
+    assert "state saved: 1 run(s)" in err
+
+
+def test_store_pinned_sighup_hands_over_even_when_the_pin_did_not_move(rig):
+    """Under `reloadIfChanged` systemd sends SIGHUP only when the UNIT
+    changed, and the successor is socket-activated from the NEW unit (its
+    ExecStart, Environment, credentials). A unit change that leaves the src
+    pin alone — a python/nixpkgs bump, an Environment, hardening or
+    LoadCredential change, a credential reload trigger — used to be logged
+    and ignored, so the old process kept its old configuration for ever
+    (close-out review F2). Store-pinned, every SIGHUP is a handover."""
+    (rig.creds / "exa-api-key").write_text("")  # not configured at start
+    a = rig.pin("aaaa-source")
+    p1 = rig.start(a)
+    token = rig.register()
+    (rig.creds / "exa-api-key").write_text("ROTATED-exa-KEY\n")  # the unit's new credential
+    p1.send_signal(signal.SIGHUP)  # ExecReload, link still names our src
+    try:
+        assert p1.wait(10) == 0
+    except subprocess.TimeoutExpired:
+        raise AssertionError("a store-pinned SIGHUP must hand over: the old "
+                             "process keeps its old unit's config") from None
+    err1 = p1.stderr.read()
+    assert "credentials=[]" in err1, err1
+    assert f"signal {int(signal.SIGHUP)}: reload, handing over (code same)" in err1, err1
+    assert "state saved: 1 run(s)" in err1 and "terminal stop" not in err1, err1
+
+    p2 = rig.start(a)  # socket activation from the new unit
+    status, reply = rig.post("/v1/scraper/render", {"url": "https://start.example/"}, token)
+    assert status == 200, reply  # the run survived the handover
+    rig.admin_call("DELETE", f"/admin/runs/{RUN_ID}")
+    p2.send_signal(signal.SIGTERM)
+    assert p2.wait(10) == 0
+    err2 = p2.stderr.read()
+    assert "credentials=['exa-api-key']" in err2, err2
+    assert "ROTATED-exa-KEY" not in err1 + err2
+
+
+def test_sighup_after_a_real_change_drains_and_the_next_process_has_the_new_code(rig):
+    p1 = rig.start()
+    token = rig.register()
+    rig.change_code()
+    p1.send_signal(signal.SIGHUP)
+    assert p1.wait(10) == 0
+    err1 = p1.stderr.read()
+    assert "code changed" in err1 and "state saved: 1 run(s)" in err1, err1
+    assert (rig.state / "runs.json").exists()
+
+    p2 = rig.start()  # socket activation on the next connection
+    status, reply = rig.admin_call("GET", "/admin/health")
+    assert status == 200
+    sys.path.insert(0, str(REPO))
+    try:
+        from broker.digest import code_digest
+    finally:
+        sys.path.remove(str(REPO))
+    assert reply["code"] == code_digest(str(rig.code)), "the new process loaded the new code"
+    status, reply = rig.post("/v1/scraper/render", {"url": "https://start.example/"}, token)
+    assert status == 200, reply  # the run survived the reload
+    rig.admin_call("DELETE", f"/admin/runs/{RUN_ID}")  # SIGTERM serves runs out
+    p2.send_signal(signal.SIGTERM)
+    assert p2.wait(10) == 0
+
+
+def test_sighup_after_a_pin_bump_hands_over_to_the_new_store_path(rig):
+    """§12.2 under store-pinned code: the running tree is an immutable store
+    path, so its digest never changes and a digest self-check would answer
+    "unchanged" to every reload — the broker would serve the old pin
+    forever. The question is instead whether the stable link still names
+    the src this process was started from."""
+    a = rig.pin("aaaa-source")
+    p1 = rig.start(a)
+    token = rig.register()
+
+    b = rig.pin("bbbb-source")  # the switch: new src, link re-pointed, then reload
+    p1.send_signal(signal.SIGHUP)
+    try:
+        assert p1.wait(10) == 0
+    except subprocess.TimeoutExpired:
+        raise AssertionError("a SIGHUP after the link moved must hand over: "
+                             "the old process is still serving the old pin") from None
+    err1 = p1.stderr.read()
+    assert f"signal {int(signal.SIGHUP)}: reload, handing over (code changed)" in err1, err1
+    assert "state saved: 1 run(s)" in err1 and "terminal stop" not in err1, err1
+
+    p2 = rig.start(b)  # socket activation, from the unit that names the new src
+    status, reply = rig.admin_call("GET", "/admin/health")
+    assert status == 200
+    assert reply["code_root"] == os.path.realpath(b), reply
+    status, reply = rig.post("/v1/scraper/render", {"url": "https://start.example/"}, token)
+    assert status == 200, reply  # the run survived the handover
+    rig.admin_call("DELETE", f"/admin/runs/{RUN_ID}")
+    p2.send_signal(signal.SIGTERM)
+    assert p2.wait(10) == 0
+
+
+def test_sighup_with_the_link_gone_hands_over_rather_than_guess(rig):
+    """An unresolvable link is not evidence the code is current: hand over
+    (the successor starts from whatever the unit now names), as an
+    unreadable tree always did."""
+    p = rig.start(rig.pin("aaaa-source"))
+    assert rig.admin_call("GET", "/admin/health")[0] == 200  # serving: handlers are up
+    rig.link.unlink()
+    p.send_signal(signal.SIGHUP)
+    assert p.wait(10) == 0
+    assert "reload, handing over (code changed)" in p.stderr.read()
+
+
+def test_no_connection_is_kept_alive_after_its_reply(rig):
+    """Every reply closes its connection (HTTP/1.0 semantics), so an idle
+    keep-alive client never parks a handler thread the drain would join."""
+    p = rig.start()
+    c = socket.create_connection(("127.0.0.1", rig.port), timeout=5)
+    try:
+        c.sendall(b"GET /v1/health HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n")
+        got = b""
+        while chunk := c.recv(4096):  # b"" = the broker closed its side
+            got += chunk
+        assert got.startswith(b"HTTP/1.0 200"), got
+    finally:
+        c.close()
+    p.send_signal(signal.SIGTERM)
+    assert p.wait(10) == 0
+
+
+@pytest.mark.parametrize("client", ["silent", "trickle"])
+def test_drain_does_not_wait_for_a_client_that_never_finishes_its_request(rig, client):
+    """§12.2 step 4 joins requests IN FLIGHT. A connection that has not sent
+    a whole request is not one: waiting on it would let any VM process stall
+    every reload — a silent one by the 15 s read timeout, one trickling a
+    byte per 10 s indefinitely, until TimeoutStopSec SIGKILLs the drain and
+    every genuinely in-flight request with it."""
+    p = rig.start()
+    c = socket.create_connection(("127.0.0.1", rig.port), timeout=30)
+    stop = threading.Event()
+    if client == "trickle":
+        c.sendall(b"POST /v1/scraper/render HTTP/1.1\r\n")
+
+        def trickle():
+            while not stop.wait(10.0):
+                try:
+                    c.sendall(b"X")
+                except OSError:
+                    return
+        threading.Thread(target=trickle, daemon=True).start()
+    try:
+        time.sleep(1.0)  # accepted: a handler thread is now reading it
+        t0 = time.monotonic()
+        p.send_signal(signal.SIGTERM)
+        try:
+            p.wait(30)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(5)
+            raise AssertionError(f"drain held >30 s by a {client} client") from None
+        took = time.monotonic() - t0
+        assert p.returncode == 0
+        assert took < 5, f"drain waited {took:.1f}s on a {client} client"
+        err = p.stderr.read()
+        assert "cut 1 connection(s)" in err and "drained, exiting" in err, err
+        assert rig.scraper.hits == [], "a cut request must never be dispatched"
+    finally:
+        stop.set()
+        c.close()
+
+
+def test_admin_health_reports_location_independent_code_hash(rig, tmp_path):
+    """`code` is the digest of what this process loaded (§12.2 step 4); the
+    broker runs from /run/rb, an operator hashes the checkout: the value must
+    not depend on where the tree is mounted."""
+    sys.path.insert(0, str(REPO))
+    try:
+        from broker.digest import code_digest
+    finally:
+        sys.path.remove(str(REPO))
+    p = rig.start()
+    status, reply = rig.admin_call("GET", "/admin/health")
+    assert status == 200
+    assert reply["code"] == code_digest(str(rig.code))
+    # The operator's comparison: the same implementation, run from the
+    # checkout root, prints what the broker reports.
+    cli = subprocess.run([sys.executable, "-m", "broker.digest"], cwd=rig.code,
+                         capture_output=True, text=True, timeout=30)
+    assert cli.returncode == 0, cli.stderr
+    assert cli.stdout.strip() == reply["code"]
+    # The same tree mounted elsewhere hashes the same.
+    copy = tmp_path / "elsewhere"
+    (copy / "broker").mkdir(parents=True)
+    (copy / "scraper").mkdir()
+    for f in (REPO / "broker").glob("*.py"):
+        (copy / "broker" / f.name).write_bytes(f.read_bytes())
+    for name in ("digest.py", "urlpolicy.py"):
+        (copy / "scraper" / name).write_bytes((REPO / "scraper" / name).read_bytes())
+    assert code_digest(str(copy)) == code_digest(str(REPO))
+    p.send_signal(signal.SIGTERM)
+    assert p.wait(10) == 0

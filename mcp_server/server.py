@@ -31,7 +31,9 @@ state isolation is enforced by bubblewrap, not by VM restart.
 """
 from __future__ import annotations
 
+import atexit
 import contextlib
+import dataclasses
 import errno
 import fcntl
 import json
@@ -39,6 +41,7 @@ import logging
 import logging.handlers
 import math
 import os
+import random
 import re
 import shlex
 import shutil
@@ -354,12 +357,16 @@ def _load_claude_credentials_token() -> str | None:
         with os.fdopen(fd, "r", encoding="utf-8") as f:
             fd = -1
             data = f.read(16 * 1024 + 1)
+    except (OSError, UnicodeError):
+        # A half-written or corrupt file (not UTF-8), or a read error, is
+        # "no token here": fall through to the next source, never raise.
+        return None
     finally:
         if fd >= 0:
             os.close(fd)
     try:
         creds = json.loads(data)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):  # malformed, or nested past the C stack
         return None
     # Strict-shape walk: each level must be a dict before .get(). A
     # `claudeAiOauth: null` (or list, scalar, etc.) would raise
@@ -405,7 +412,7 @@ def _load_codex_auth_json() -> str | None:
         with os.fdopen(fd, "r", encoding="utf-8") as f:
             fd = -1
             raw = f.read(max_bytes + 1)
-    except UnicodeError:
+    except (OSError, UnicodeError):
         return None
     finally:
         if fd >= 0:
@@ -414,7 +421,7 @@ def _load_codex_auth_json() -> str | None:
         return None
     try:
         parsed = json.loads(raw)
-    except (json.JSONDecodeError, UnicodeError):
+    except (ValueError, RecursionError):  # malformed, or nested past the C stack
         return None
     if not isinstance(parsed, dict):
         return None
@@ -519,13 +526,536 @@ def _secrets() -> dict[str, str]:
         "tradera-app-id",
         "tradera-app-key",
     ):
-        if name in SECRETS_CACHE:
+        # Read the cache once and COPY the hit into `out`. Testing
+        # membership and then `continue`ing drops the value whenever another
+        # caller populated the cache after this call took its `out` snapshot
+        # above: the key is in SECRETS_CACHE, so it is skipped, but it was
+        # not in the snapshot, so it never reaches `out`. Two concurrent
+        # first calls then send one run with no provider keys at all. Found
+        # by the vm-egress-switchover lane (its loadgen warms the cache to
+        # dodge it); harmless-looking because single-threaded runs can never
+        # hit it.
+        cached = SECRETS_CACHE.get(name)
+        if cached:
+            out[name] = cached
             continue
         val = _resolve_secret(name)
         if val:
             SECRETS_CACHE[name] = val
             out[name] = val
     return out
+
+
+# --- §12.4 dual mode: which protocol a dial speaks ----------------------------
+#
+# docs/egress-broker.md §12.4. The predicate that admits the legacy (keys
+# shipped into the VM) path is a DEPLOY-STATE fact, never broker liveness:
+# a root-owned one-word file the nixos module emits. Era first, socket
+# second, the GUEST third:
+#
+#   era file      legacy (keys in VM)       broker
+#   absent        permitted (pre-nixos-A)   socket listening AND guest = broker-v1
+#   legacy-ok     permitted (A … B)         same
+#   broker-only   REFUSED, whatever the     socket + guest, else fail closed
+#                 socket's state
+#   other         fail closed
+#
+# Deliberately a constant, not env-configurable: the file is the control.
+_EGRESS_ERA_PATH = Path("/etc/research-agent/egress-era")
+_EGRESS_ERAS = ("legacy-ok", "broker-only")
+# The protocol marker as the GUEST sees it: the research VM mounts its src at
+# /workspace, and this file is what that src's run-agent.sh speaks. The
+# server's own src cannot stand in for it. Code is delivered as a pinned
+# store path (§12.0): a switch gives every new MCP process the new pin at
+# once, while the guest keeps its old /workspace until its drained roll, so
+# "my src speaks broker-v1" is true of every new server and says nothing
+# about the guest it is about to dial. Read per attempt, inside the slot.
+_GUEST_PROTOCOL_GUEST_PATH = "/workspace/scripts/.guest-protocol"
+_GUEST_PROTOCOL_BROKER = "broker-v1"
+# A fixed remote command: no agent runs on this connection, so its output is
+# the inline command's alone. `exit 0` makes "no marker" (a pre-broker guest)
+# an rc-0 empty answer, distinct from ssh's own 255.
+_GUEST_PROBE_CMD = f"cat {_GUEST_PROTOCOL_GUEST_PATH} 2>/dev/null; exit 0"
+_GUEST_PROBE_TIMEOUT_S = 60
+_BROKER_ADMIN_DEFAULT = "/run/research-broker/admin.sock"
+# Admin-socket budgets, split by PHASE, not errno (§2.6). systemd holds the
+# listening fd across a reload, so a reload never fails connect(): the
+# connection queues in the backlog and the reply waits out the drain
+# (TimeoutStopSec=210) plus the new process's start. That wait is the READ.
+_BROKER_REGISTER_BUDGET_S = 240.0
+# ENOENT / ECONNREFUSED mean systemd is NOT holding the listener (socket unit
+# stopped or never started) — never a reload. Retry only long enough to
+# cover a unit-restart race, then take the era's verdict.
+_BROKER_CONNECT_RETRY_S = 15.0
+# Deregistration is cleanup (the TTL is the backstop): it must never make a
+# finished result wait out a drain.
+_BROKER_DEREGISTER_TIMEOUT_S = 5.0
+_BROKER_REPLY_CAP = 64 * 1024
+
+
+class _BrokerUnavailable(Exception):
+    """Fail closed: no protocol is admissible for this dial. Never ship keys.
+    The message is a closed reason code, never upstream text."""
+
+
+def _broker_admin_path() -> str:
+    return os.environ.get("RESEARCH_BROKER_ADMIN") or _BROKER_ADMIN_DEFAULT
+
+
+def _broker_reachable(path: str) -> bool:
+    """Is something LISTENING on the admin socket — connect, never stat.
+
+    A socket file outlives its unit: `RemoveOnStop` defaults to `no`, and
+    `/run` persists until reboot, so `research-broker-admin.socket` leaves
+    `/run/research-broker/admin.sock` behind whenever it stops — on an
+    operator stop, a failed start, or the `A⁻¹` revert that removes the unit
+    from the configuration altogether.
+
+    `os.path.exists` cannot tell that corpse from a live broker, and the
+    difference decides the protocol: in the transition era a MISSING socket
+    means "pre-nixos-A host, use legacy", while a socket believed present
+    commits the dial to the broker, which then takes `ConnectionRefusedError`
+    for `_BROKER_CONNECT_RETRY_S` and raises `research-broker unavailable`.
+    Statting therefore turned "the broker is not running" — a state the
+    transition era is explicitly built to survive on legacy — into downtime.
+    Found by the 2026-11-05 independent lane review (§12.7).
+
+    One AF_UNIX connect against a local path, so this costs a syscall pair
+    and cannot block on the network; a full listen backlog is the only thing
+    that waits, and the 1 s timeout bounds it. The probe is deliberately NOT
+    a request: it opens and drops the connection, so it cannot consume a run
+    slot, mutate broker state, or appear in the broker's request log.
+    """
+    import socket as _socket
+
+    s = _socket.socket(_socket.AF_UNIX, _socket.SOCK_STREAM)
+    s.settimeout(1.0)
+    try:
+        s.connect(path)
+    except OSError:
+        return False
+    finally:
+        s.close()
+    return True
+
+
+def _read_small(path: Path) -> str | None:
+    """A one-word control file: None if absent; raises OSError if unreadable."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    with os.fdopen(fd, "rb") as f:
+        return f.read(256).decode("utf-8", "replace")
+
+
+def _read_era() -> tuple[str | None, str, str | None]:
+    """(era, label, closed reason) from the era file, read NOW.
+
+    `era` is None when the file is absent; `label` is what the dial line
+    prints; a closed reason (`era-unreadable` / `era-unrecognised`) means no
+    protocol is admissible."""
+    try:
+        raw = _read_small(_EGRESS_ERA_PATH)
+    except OSError:
+        return None, "unrecognised", "era-unreadable"
+    era = None if raw is None else raw.strip()
+    if era is not None and era not in _EGRESS_ERAS:
+        return None, "unrecognised", "era-unrecognised"
+    return era, era or "absent", None
+
+
+def _egress_mode() -> tuple[str, str, str]:
+    """(mode, reason, era) on the HOST side of one attempt; mode is broker |
+    legacy | closed: a candidate for `_decide_attempt`, which asks the guest
+    and the broker and re-reads the era before the attempt's mode is final.
+
+    Reads only deploy state (era file, socket) — no secret, so a closed
+    outcome has touched no key.
+    """
+    era, label, closed = _read_era()
+    if closed:
+        return "closed", closed, label
+    admin = _broker_admin_path()
+    # Reachable, not merely present: a stopped socket unit leaves its file
+    # behind (see `_broker_reachable`), and in the transition era that lie
+    # costs a working legacy dial.
+    has_socket = _broker_reachable(admin)
+    if era == "broker-only":
+        # Legacy is impossible here; an unreachable socket gets only the short
+        # unit-restart grace before the era's verdict (closed). The grace now
+        # waits for a LISTENER rather than for a path that a stale file
+        # already satisfies, so a restart is ridden out instead of being
+        # mistaken for a live broker and failing in the dial 15 s later.
+        deadline = time.monotonic() + _BROKER_CONNECT_RETRY_S
+        while not has_socket and time.monotonic() < deadline:
+            time.sleep(min(0.1, max(deadline - time.monotonic(), 0)))
+            has_socket = _broker_reachable(admin)
+        if not has_socket:
+            return "closed", "broker-absent", label
+        return "broker", "broker-present", label
+    # Transition era: an unreachable socket is a host where the broker is not
+    # serving — a pre-nixos-A host, a stopped unit, or an A⁻¹ revert that left
+    # the file. All three are states this era exists to survive, and legacy is
+    # permitted in all three (keys exported, `:8123` routed), so take it at
+    # once with no grace wait on every pre-nixos-A dial.
+    if not has_socket:
+        return "legacy", "no-broker", label
+    return "broker", "broker-present", label
+
+
+def _guest_protocol(ssh_base: list[str]) -> str | None:
+    """What the guest behind `ssh_base` speaks, asked over the ssh transport.
+
+    `_GUEST_PROTOCOL_BROKER` or "pre-broker" — a closed vocabulary: the
+    guest is untrusted, so its bytes are compared, never logged or passed
+    on. None on a transport failure (ssh rc 255, a timeout), which the
+    caller treats like a dial's rc=255.
+
+    What a lying guest can buy: in the transition era, the legacy protocol —
+    which that era permits anyway (keys exported, `:8123` routed). In
+    `broker-only` a non-broker answer is a closed dial, never legacy.
+    """
+    try:
+        r = subprocess.run([*ssh_base, _GUEST_PROBE_CMD], input="",
+                           capture_output=True, text=True,
+                           timeout=_GUEST_PROBE_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return None
+    if r.returncode == 255 and _HOSTKEY_CHANGED in (r.stderr or ""):
+        raise _GuestUnreachable(hostkey_changed=True)
+    if r.returncode != 0:
+        return None
+    return _GUEST_PROTOCOL_BROKER if r.stdout.strip() == _GUEST_PROTOCOL_BROKER \
+        else "pre-broker"
+
+
+def _broker_admin(method: str, path: str, body: dict | None, *,
+                  connect_retry_s: float, read_timeout_s: float) -> dict:
+    """One admin-socket request (§2.6: budgets split by phase).
+
+    connect: ENOENT / ECONNREFUSED are retried with backoff for
+    `connect_retry_s` only — systemd is not holding the listener, so this is
+    no reload. read: once connected, the request may sit in the systemd-held
+    backlog for a whole drain; it gets `read_timeout_s`. Anything else is
+    final. Raises _BrokerUnavailable.
+    """
+    import http.client
+    import socket
+
+    sock_path = _broker_admin_path()
+    connect_deadline = time.monotonic() + connect_retry_s
+    delay = 0.1
+    while True:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5.0)  # AF_UNIX connect is local; only a full backlog blocks
+        try:
+            s.connect(sock_path)
+        except (FileNotFoundError, ConnectionRefusedError):
+            s.close()
+            left = connect_deadline - time.monotonic()
+            if left <= 0:
+                raise _BrokerUnavailable("unreachable") from None
+            time.sleep(min(delay, left))  # the last try lands at the deadline
+            delay = min(delay * 2, 2.0)
+            continue
+        except OSError:
+            s.close()
+            raise _BrokerUnavailable("connect") from None
+        break
+    s.settimeout(read_timeout_s)
+    conn = http.client.HTTPConnection("localhost", timeout=read_timeout_s)
+    conn.sock = s
+    try:
+        data = json.dumps(body).encode() if body is not None else None
+        conn.request(method, path, body=data,
+                     headers={"Content-Type": "application/json"} if data else {})
+        resp = conn.getresponse()
+        raw = resp.read(_BROKER_REPLY_CAP + 1)
+        status = resp.status
+    except (OSError, http.client.HTTPException):
+        raise _BrokerUnavailable("io") from None
+    finally:
+        conn.close()
+    if status == 503 and len(raw) <= _BROKER_REPLY_CAP and _says_stopping(raw):
+        raise _BrokerUnavailable("stopping")
+    if status != 200 or len(raw) > _BROKER_REPLY_CAP:
+        raise _BrokerUnavailable(f"status-{status}")
+    try:
+        reply = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise _BrokerUnavailable("bad-reply") from None
+    if not isinstance(reply, dict):
+        raise _BrokerUnavailable("bad-reply")
+    return reply
+
+
+def _says_stopping(raw: bytes) -> bool:
+    """Is this 503 body the broker's terminal serve-out refusal, exactly?
+
+    The body is matched against one token and never passed on (closed
+    vocabulary): anything else, malformed included, stays `status-503`."""
+    try:
+        reply = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return False
+    return isinstance(reply, dict) and reply.get("error") == "stopping"
+
+
+# A broker that is not serving: refusing registrations while it serves its
+# registered runs out before exiting (`stopping`, broker/server.py
+# `_serve_runs_out`), or gone or cut before it answered (`unreachable`, `io`).
+# Every other registration failure is a broker that IS there and said no, and
+# fails closed in every era.
+_BROKER_NOT_SERVING = frozenset({"stopping", "unreachable", "io"})
+
+
+def _fit_prompt_urls(urls: list[str]) -> list[str]:
+    """The prompt's URLs that fit one registration, in prompt order.
+
+    The prompt has no length limit, but the broker refuses an admin body
+    over its MAX_ADMIN_BODY_BYTES (`bad json`), which would fail the call.
+    A URL left out is only not pre-ledgered: the agent cannot open it until
+    a search or a page links it, which fails closed."""
+    from broker import config as broker_config  # the limit the broker enforces
+    budget = broker_config.MAX_ADMIN_BODY_BYTES - _REGISTER_BODY_RESERVE
+    out: list[str] = []
+    size = 2  # []
+    for url in urls:
+        size += len(json.dumps(url).encode()) + 2  # ", "
+        if size > budget:
+            break
+        out.append(url)
+    return out
+
+
+# Room in a registration body for everything but `prompt_urls`.
+_REGISTER_BODY_RESERVE = 1024
+
+
+def _broker_register(report_id: str, depth: str, provider: str,
+                     prompt_urls: list[str], *,
+                     connect_retry_s: float | None = None) -> str:
+    """POST /admin/runs for one ssh attempt; returns the run token (§2.4)."""
+    reply = _broker_admin("POST", "/admin/runs", {
+        "run_id": report_id, "depth": depth, "provider": provider,
+        "prompt_urls": prompt_urls, "ttl_s": AGENT_TIMEOUT + 300,
+    }, connect_retry_s=_BROKER_CONNECT_RETRY_S if connect_retry_s is None else connect_retry_s,
+        read_timeout_s=_BROKER_REGISTER_BUDGET_S)
+    token = reply.get("token")
+    if not isinstance(token, str) or not token:
+        raise _BrokerUnavailable("bad-reply")
+    return token
+
+
+def _broker_register_within_grace(report_id: str, depth: str, provider: str,
+                                  prompt_urls: list[str]) -> str:
+    """`broker-only`: register, riding out a broker that is not serving for
+    the unit-restart grace (`_BROKER_CONNECT_RETRY_S`) in case a successor
+    takes the socket. Legacy is impossible in this era, so a broker still
+    not serving at the deadline raises its reason and the dial closes."""
+    deadline = time.monotonic() + _BROKER_CONNECT_RETRY_S
+    delay = 0.1
+    # An `io` try may have registered the run with its reply lost. The
+    # caller drops that orphan only when the LAST cause is `io`, so a
+    # grace that then ends on another cause drops it here.
+    ambiguous = False
+    while True:
+        try:
+            return _broker_register(report_id, depth, provider, prompt_urls,
+                                    connect_retry_s=max(deadline - time.monotonic(), 0.0))
+        except _BrokerUnavailable as e:
+            ambiguous = ambiguous or str(e) == "io"
+            left = deadline - time.monotonic()
+            if str(e) not in _BROKER_NOT_SERVING or left <= 0:
+                if ambiguous and str(e) != "io":
+                    _broker_deregister(report_id)
+                raise
+            time.sleep(min(delay, left))  # the last try lands at the deadline
+            delay = min(delay * 2, 2.0)
+
+
+def _broker_deregister(report_id: str) -> None:
+    """DELETE /admin/runs/<id>. Best effort: the broker's TTL sweep is the
+    backstop, so a failure is logged, never raised."""
+    try:
+        _broker_admin("DELETE", f"/admin/runs/{report_id}", None,
+                      connect_retry_s=0.0, read_timeout_s=_BROKER_DEREGISTER_TIMEOUT_S)
+    except _BrokerUnavailable as e:
+        _LOG.warning("broker deregister failed id=%s reason=%s", report_id, e)
+
+
+# --- §12.4: one decision per ssh attempt, then one secret read ---------------
+#
+# Every attempt's protocol is decided in ONE place, `_decide_attempt`, as late
+# as possible, from fresh state: the era file, the admin socket, the guest's
+# protocol marker and, for a broker candidate, the registration itself. The
+# probe (up to 60 s) and the registration (up to 255 s) sit between the first
+# era read and ssh, and the era can move meanwhile (nixos-B: `legacy-ok` →
+# `broker-only`), so the era is read again after them: if it moved, the
+# attempt is decided again from the fresh state, up to `_DECIDE_ROUNDS` times,
+# then closed `era-changed`. Only then are secrets read — by
+# `_attempt_payload`, for the final mode only. Twice before, the permission to
+# ship the legacy keys came from an era read made long before they left (once
+# per dial, then once per attempt); this is the structural answer.
+_DECIDE_ROUNDS = 3
+
+
+class _GuestUnreachable(Exception):
+    """The guest probe hit an ssh transport failure (rc 255 or a timeout):
+    the dial's rc=255 policy applies (wait for sshd, try the next attempt).
+
+    `hostkey_changed`: ssh refused the guest's host key. The probe is an
+    attempt's first ssh, so this is where that failure now surfaces, and
+    the dial's output must still name it for the operator's recovery hint."""
+
+    def __init__(self, hostkey_changed: bool = False):
+        super().__init__("hostkey-changed" if hostkey_changed else "unreachable")
+        self.hostkey_changed = hostkey_changed
+
+
+# The ssh client's own line for a changed host key; matched, never echoed.
+_HOSTKEY_CHANGED = "REMOTE HOST IDENTIFICATION HAS CHANGED"
+
+
+@dataclasses.dataclass(frozen=True)
+class _Attempt:
+    """One ssh attempt's final decision. `payload` is the ssh stdin; it is
+    empty when `mode` is closed, and nothing is dialled then."""
+    mode: Literal["broker", "legacy", "closed"]
+    reason: str
+    era: str
+    token: str = dataclasses.field(default="", repr=False)
+    payload: str = dataclasses.field(default="", repr=False)
+
+
+def _attempt_payload(mode: str, token: str, provider: str, full_prompt: str) -> str | None:
+    """THE secret reader of a dial: the ssh stdin for a FINAL mode.
+
+    broker → provider auth only; legacy → the 8 third-party keys, then
+    provider auth. Called only once the mode is final, so a closed attempt
+    reads nothing. None means a legacy attempt with no key to ship
+    (`legacy-no-keys`), decided before provider auth is read.
+
+    The legacy keys come from os.environ ONLY, never `_resolve_secret` /
+    `_secrets`: those fall back to the GNOME keyring, so dropping the
+    wrapper's exports (nixos-B) would not remove the legacy key capability —
+    the keyring would still answer and the keys would ship into the VM.
+
+    The single exit is enforced on the source (tests/test_egress_dual_mode.py
+    `test_secrets_reach_a_dial_only_through_the_payload_builder`): every
+    secret source has a closed set of callers, the key names are spelled out
+    only in `_SECRET_ENV`, and os.environ is read with a constant, non-key
+    name everywhere but the resolvers.
+    """
+    legacy: tuple[str, ...] = ()
+    if mode == "legacy":
+        # `_SECRET_ENV` order (exa, tavily, euipo id/secret, ebay id/secret,
+        # tradera id/key) is the wire order `_GUEST_SCRIPT_LEGACY` reads.
+        legacy = tuple(os.environ.get(var) or ""
+                       for name, var in _SECRET_ENV.items() if name != "claude-token")
+        if not any(legacy):
+            return None
+    claude = (_resolve_secret("claude-token") or "") if provider == "claude" else ""
+    codex = (_load_codex_auth_json() or "") if provider == "codex" else ""
+    if mode == "broker":
+        # Version field, then claude token, codex auth, run token, prompt.
+        # Order MUST match `_GUEST_SCRIPT_BROKER`.
+        fields: tuple[str, ...] = (_GUEST_PROTOCOL_BROKER, claude, codex, token, full_prompt)
+    else:
+        # Eleven fields, today's legacy contract; order MUST match
+        # `_GUEST_SCRIPT_LEGACY`. Missing keys travel as empty strings so the
+        # wire format stays stable; the shims fail cleanly on auth.
+        fields = (claude, codex, *legacy, full_prompt)
+    return "".join(f + "\0" for f in fields)
+
+
+def _decide_attempt(report_id: str, provider: str, full_prompt: str, *,
+                    ask_guest, register) -> _Attempt:
+    """Decide one ssh attempt, from fresh state, immediately before its spawn.
+
+    `ask_guest()` → `_GUEST_PROTOCOL_BROKER`, "pre-broker", or None (a
+    transport failure: raises `_GuestUnreachable`). `register(era)` → a run
+    token, or raises `_BrokerUnavailable`. The stdin comes from
+    `_attempt_payload`, which only this function calls (a test enforces it).
+
+    A token this function obtained and does not hand back is always
+    deregistered: on a re-decision, and on ANY exception after the
+    registration succeeded (a payload build that raises, say), before the
+    exception propagates. Otherwise the run would stay registered at the
+    broker for its TTL. Once returned, the caller owns it (its `finally`).
+
+    Logs exactly one `egress dial id= mode= reason= era=` line, for the
+    final decision, plus an `egress redecide` line per re-decision. Raises
+    only for a broker that is there and refused the registration (any era):
+    re-deciding cannot serve that. Every other non-admissible state returns
+    a closed `_Attempt`; the caller raises.
+    """
+    era = "unrecognised"
+    for round_ in range(_DECIDE_ROUNDS):
+        mode, reason, era = _egress_mode()
+        token = ""
+        if mode == "broker":
+            # Only a broker candidate asks: a legacy dial is served by old
+            # and new guests alike.
+            guest = ask_guest()
+            if guest is None:
+                raise _GuestUnreachable
+            if guest != _GUEST_PROTOCOL_BROKER:
+                # A new server on an old guest: legacy where the era permits
+                # it, otherwise closed — never broker fields.
+                mode = "closed" if era == "broker-only" else "legacy"
+                reason = "guest-pre-broker"
+        if mode == "broker":
+            # Per attempt (§2.4), before ssh: a broker found not serving can
+            # still change this attempt's protocol, as nothing has run yet.
+            try:
+                token = register(era)
+            except _BrokerUnavailable as e:
+                cause = str(e)
+                if cause not in _BROKER_NOT_SERVING:
+                    _LOG.info("egress dial id=%s mode=%s reason=%s era=%s",
+                              report_id, mode, reason, era)
+                    raise
+                # Listening when the era was read, not serving now: a terminal
+                # serve-out (code⁻¹, T6b) or an exit. In the transition era
+                # that is the state `no-broker` covers, so legacy; a stopping
+                # broker must cost no call (§12.6). `broker-only` already rode
+                # out the restart grace: closed.
+                _LOG.warning("broker not serving id=%s cause=%s era=%s",
+                             report_id, cause, era)
+                if cause == "io":
+                    # The request may have landed with its reply lost; drop
+                    # the orphan so it cannot hold a serve-out open.
+                    _broker_deregister(report_id)
+                mode = "closed" if era == "broker-only" else "legacy"
+                reason = "broker-stopping"
+        payload = ""
+        try:
+            _, now, _ = _read_era()
+            moved = now != era
+            if not moved and mode != "closed":
+                built = _attempt_payload(mode, token, provider, full_prompt)
+                if built is None:
+                    mode, reason = "closed", "legacy-no-keys"
+                else:
+                    payload = built
+        except BaseException:
+            if token:
+                _broker_deregister(report_id)
+            raise
+        if moved:
+            if token:
+                _broker_deregister(report_id)  # the token this round no longer uses
+            _LOG.info("egress redecide id=%s era=%s->%s round=%d",
+                      report_id, era, now, round_ + 1)
+            era = now
+            continue
+        _LOG.info("egress dial id=%s mode=%s reason=%s era=%s", report_id, mode, reason, era)
+        return _Attempt(mode, reason, era, token, payload)
+    _LOG.info("egress dial id=%s mode=closed reason=era-changed era=%s", report_id, era)
+    return _Attempt("closed", "era-changed", era)
+
 
 # Timeout for a single research call (seconds).
 AGENT_TIMEOUT = int(os.environ.get("RESEARCH_AGENT_TIMEOUT", "1500"))
@@ -799,22 +1329,367 @@ def _read_secs(
     return clamped
 
 
+# §12.7: while nixos-A's drained roll holds every slot it touches this
+# marker; a call's own budget must not be spent against the roll.
+_ROLL_MARKER_PATH = Path("/run/research-agent/rolling")
+# Total wait ceiling while a roll is marked. The marked phase is bounded by
+# the roll itself (scraperQuietSeconds 300 s, restart, ready check 600 s),
+# so 3600 s total gives a call that already waited its 1800 s that whole
+# phase again with room to spare. Only the §12.3 step-7 path (ready check
+# timed out, marker and slots kept) reaches it, and there a clear failure
+# beats a call that hangs forever. An input, not a fitted criterion.
+_ROLL_WAIT_CEILING_SECS = _read_secs(
+    os.environ.get("RESEARCH_ROLL_WAIT_CEILING_SECS"), 3600.0,
+    lo=0.0, hi=6 * 3600.0, name="RESEARCH_ROLL_WAIT_CEILING_SECS")
+# Step 6 removes the marker, then releases the slots: a call that sees the
+# marker gone keeps polling this long for the release.
+_ROLL_RELEASE_GRACE_SECS = 30.0
+
+
+def _rolling() -> bool:
+    try:
+        return _ROLL_MARKER_PATH.exists()
+    except OSError:
+        return False
+
+
 class _VMBusy(Exception):
-    """Raised when the cross-process VM lock can't be acquired in time."""
+    """Raised when the cross-process VM lock can't be acquired in time.
+
+    `during_roll`: the wait was extended for a marked roll and still ran
+    out (the roll is stuck), so the caller can say so."""
+
+    def __init__(self, during_roll: bool = False):
+        super().__init__("roll" if during_roll else "busy")
+        self.during_roll = during_roll
+
+
+# Fair admission (#52). The old loop polled the slots with a growing
+# backoff (0.5 s up to 5 s), so the longest waiter polled slowest and fresh
+# arrivals usually won a freed slot: arrival order was inverted, and one
+# measured wait reached 975.5 s of the 1800 s budget. Waiters now queue.
+#
+# The slot flocks stay the ONLY capacity primitive; the queue in front of
+# them only orders who may try them. A broken queue, or an old server that
+# ignores it, can therefore cost fairness but never admit an extra run.
+#
+# Files next to the slots (`<_VM_LOCK_PATH>` = `agent.lock`):
+#   agent.lock.queue/<seq:020d>  one entry per waiter, flocked LOCK_EX by its
+#                                owner until admission, timeout or death,
+#                                and stamped with CLOCK_MONOTONIC every tick
+#
+# A roll does not queue and needs no extra file: it takes the slot files
+# themselves (slot files are the whole roll protocol), so any roll, old or
+# new, works with any server.
+#
+# A lower entry is ahead of us only while its owner is alive AND running:
+#   - unlocked: its owner died (the kernel dropped the lock), so reap it;
+#   - locked, stamp younger than `_VM_QUEUE_STALE_SECS`: alive, wait;
+#   - locked, stamp older: stopped (SIGSTOP / SIGTSTP, a debugger). Pass it
+#     over but keep it: when it resumes it stamps again and gets its place
+#     back. Briefly two callers may both act as head; the slot flocks
+#     arbitrate, so only order is ever at stake, never capacity.
+# The other bounded inversion: at its deadline any waiter, head or not,
+# tries the slots once before answering busy, so a call is never refused
+# while a slot is free. It can jump the line once, only at the moment it
+# would otherwise give up; capacity is still the slot flocks'.
+# The stamp is written by the same thread that tries the slots, so a fresh
+# stamp proves the wait loop itself is running. CLOCK_MONOTONIC is
+# host-wide, so stamps compare across processes. This is a time-published
+# queue lock (He, Scherer and Scott 2005); prior art for the rest is the
+# ZooKeeper lock recipe and an abortable CLH queue.
+#
+# The wait is a short poll, not a blocking flock, on purpose: flock(2) has
+# no timeout and a blocked worker thread cannot be interrupted, which would
+# break the wait budget. For the same reason enqueueing takes no lock at
+# all (it used to block on a `.mutex` before the budget clock started).
+#
+# Mixed versions: an old (pre-#52) server ignores the queue and polls the
+# slots with a backoff that caps at 5 s. A head trying every 0.1 s would win
+# nearly every freed slot against it, so the old waiter ran out its budget.
+# The head therefore tries the slots once on becoming head and then every
+# `_VM_LOCK_HEAD_POLL_SECS` (jittered), at ~1 s average added to a
+# contended hand-off. 2 s was chosen from a simulated sweep (egress-broker
+# §12.3): 0.1 s starved the old waiter, 5 s overcorrected so that a fast
+# re-arriving old caller took most slots, and 2 s came out near a fair share
+# with nobody busy. Contract step: lower the default to the tick once no
+# pre-queue MCP process can be alive.
+#
+# Remaining limit: a stopped slot HOLDER keeps its slot. That costs one
+# slot, not all of them, and needs a stop signal to reach the server.
+_VM_LOCK_TICK_SECS = 0.1
+_VM_QUEUE_STALE_SECS = 2.0
+_VM_LOCK_HEAD_POLL_SECS = _read_secs(
+    os.environ.get("RESEARCH_LOCK_HEAD_POLL_SECS"), 2.0,
+    lo=_VM_LOCK_TICK_SECS, hi=60.0, name="RESEARCH_LOCK_HEAD_POLL_SECS")
+_VM_LOCK_RNG = random.Random()
+_QUEUE_ENTRY_LEN = 20
+_QUEUE_STAMP_LEN = 8
+_QUEUE_TMP_PREFIX = ".tmp."
+_QUEUE_TMP_SWEEP_SECS = 60.0
+# 0 where the platform has no O_TMPFILE; `_vm_new_entry` then uses the
+# temp-name fallback.
+_O_TMPFILE = getattr(os, "O_TMPFILE", 0)
+
+
+def _vm_queue_dir() -> Path:
+    return Path(f"{_VM_LOCK_PATH}.queue")
+
+
+def _is_queue_entry(name: str) -> bool:
+    return len(name) == _QUEUE_ENTRY_LEN and name.isdigit()
+
+
+def _try_flock(fd: int, op: int) -> bool:
+    """Non-blocking flock: True if taken, False if someone else holds it."""
+    try:
+        fcntl.flock(fd, op | fcntl.LOCK_NB)
+        return True
+    except OSError as e:
+        if e.errno in (errno.EACCES, errno.EAGAIN):
+            return False
+        raise
+
+
+def _stamp(fd: int, now_ns: int) -> None:
+    os.pwrite(fd, now_ns.to_bytes(_QUEUE_STAMP_LEN, "little"), 0)
+
+
+def _stamp_is_fresh(fd: int, now_ns: int) -> bool:
+    raw = os.pread(fd, _QUEUE_STAMP_LEN, 0)
+    if len(raw) != _QUEUE_STAMP_LEN:
+        return False  # never stamped: not a running waiter
+    return now_ns - int.from_bytes(raw, "little") < _VM_QUEUE_STALE_SECS * 1e9
+
+
+class _VMTicket:
+    """One caller's place in the admission queue plus the fds it needs.
+
+    Owns every fd it opened; `close()` leaves the queue (if still in it),
+    releases a won slot and closes everything. Each `_vm_lock` call has its
+    own ticket and its own open file descriptions, so concurrent calls in
+    one process queue exactly like separate processes do."""
+
+    def __init__(self, slot_fds: list[int], entry_fd: int, seq: int):
+        self._slot_fds = slot_fds
+        self._entry_fd: int | None = entry_fd
+        self.seq = seq
+        self._entry_path = _vm_queue_dir() / f"{seq:0{_QUEUE_ENTRY_LEN}d}"
+        self._held: int | None = None
+        # When the head may next try the slots; None = at once (on
+        # becoming head).
+        self._next_slot_try_ns: int | None = None
+
+    def _is_head(self, now_ns: int) -> bool:
+        """True if no lower-numbered entry belongs to a live, running waiter.
+
+        Dead predecessors are reaped here. A reaped name is never reused
+        while we wait: new entries are numbered above every entry present,
+        ours included. Stopped predecessors are passed over, not reaped."""
+        qdir = _vm_queue_dir()
+        for name in sorted(n for n in os.listdir(qdir) if _is_queue_entry(n)):
+            if int(name) >= self.seq:
+                break
+            path = qdir / name
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+            except FileNotFoundError:
+                continue  # admitted or timed out meanwhile
+            try:
+                if _try_flock(fd, fcntl.LOCK_SH):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(path)  # dead predecessor
+                    continue
+                if _stamp_is_fresh(fd, now_ns):
+                    return False  # a live caller is ahead of us
+                # Locked but stale: stopped. Skip it; it may resume.
+            finally:
+                os.close(fd)
+        return True
+
+    def _leave_queue(self) -> None:
+        if self._entry_fd is None:
+            return
+        # Unlink before close: once the lock drops the entry must already
+        # be gone, or a successor would reap a name that is still ours. An
+        # unlink that fails still closes: the entry is then an unlocked
+        # name a successor reaps, not a leaked fd holding it locked.
+        fd, self._entry_fd = self._entry_fd, None
+        try:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self._entry_path)
+        finally:
+            os.close(fd)
+
+    def try_admit(self, final: bool = False) -> bool:
+        """One tick of the wait: stamp, head test and, if this caller is
+        head and its slot poll is due, one try of the slots.
+
+        `final` is the last tick before a busy answer: the caller then tries
+        the slots once whether or not it is head and whether or not its poll
+        is due, so a call never fails busy while a slot is free. A non-head
+        that wins this way jumps the line once, only at the moment it would
+        otherwise give up; the slot flocks still bound capacity."""
+        if self._held is not None:
+            return True
+        assert self._entry_fd is not None
+        now_ns = time.monotonic_ns()
+        _stamp(self._entry_fd, now_ns)
+        # The head test also reaps dead predecessors, so it runs every tick,
+        # final or not; only its answer is ignored on the final try.
+        is_head = self._is_head(now_ns)
+        if not final:
+            if not is_head:
+                self._next_slot_try_ns = None
+                return False
+            due = self._next_slot_try_ns
+            if due is not None and now_ns < due:
+                return False
+        for fd in self._slot_fds:
+            if _try_flock(fd, fcntl.LOCK_EX):
+                self._held = fd
+                self._leave_queue()
+                return True
+        interval = _VM_LOCK_HEAD_POLL_SECS * _VM_LOCK_RNG.uniform(0.75, 1.25)
+        self._next_slot_try_ns = now_ns + int(interval * 1e9)
+        return False
+
+    def close(self) -> None:
+        try:
+            self._leave_queue()
+        finally:
+            if self._held is not None:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(self._held, fcntl.LOCK_UN)
+                self._held = None
+            for fd in self._slot_fds:
+                os.close(fd)
+            self._slot_fds = []
+
+
+def _vm_sweep_queue_tmp(qdir: Path) -> None:
+    """Remove temp names a crashed fallback enqueuer left behind. Only an
+    unlocked name at least `_QUEUE_TMP_SWEEP_SECS` old: a fresh one may be
+    a live enqueuer between its create and its flock."""
+    cutoff = time.time() - _QUEUE_TMP_SWEEP_SECS
+    for name in os.listdir(qdir):
+        if not name.startswith(_QUEUE_TMP_PREFIX):
+            continue
+        path = qdir / name
+        try:
+            if os.stat(path).st_mtime > cutoff:
+                continue
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+        except FileNotFoundError:
+            continue
+        try:
+            if _try_flock(fd, fcntl.LOCK_SH):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+        finally:
+            os.close(fd)
+
+
+def _vm_new_entry(qdir: Path) -> tuple[int, int]:
+    """Create this caller's queue entry; return (fd, seq).
+
+    The file is created nameless (O_TMPFILE), locked and stamped, and only
+    then linked under the next free number, so an entry appears locked and
+    stamped or not at all, and a crash before the link leaves nothing. Two
+    callers racing for one number: the loser's link fails with EEXIST and
+    it retries with a fresh number. Nothing here blocks.
+
+    Fallback where the filesystem has no O_TMPFILE: a `.tmp.<uuid>` name
+    (readers ignore it) linked the same way, then removed."""
+    fd = -1
+    tmp_path: Path | None = None
+    if _O_TMPFILE:
+        try:
+            fd = os.open(qdir, _O_TMPFILE | os.O_RDWR | os.O_CLOEXEC, 0o600)
+        except OSError as e:
+            if e.errno not in (errno.EOPNOTSUPP, errno.EISDIR, errno.EINVAL):
+                raise
+    if fd < 0:
+        _vm_sweep_queue_tmp(qdir)
+        tmp_path = qdir / f"{_QUEUE_TMP_PREFIX}{uuid.uuid4().hex}"
+        fd = os.open(tmp_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC, 0o600)
+    src = str(tmp_path) if tmp_path is not None else f"/proc/self/fd/{fd}"
+    dir_fd = -1
+    try:
+        # A new inode nobody else has opened (or, in the fallback, a fresh
+        # one the sweep leaves alone), so this cannot be contended.
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        _stamp(fd, time.monotonic_ns())
+        # Python < 3.13 implements os.link with link(2) unless a dir_fd is
+        # given, and link(2) does not follow the /proc/self/fd magic link
+        # (it fails EXDEV). Passing a dir_fd makes it linkat(2) with
+        # AT_SYMLINK_FOLLOW; both paths are absolute, so the fd is
+        # otherwise unused.
+        dir_fd = os.open(qdir, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        while True:
+            seq = 1 + max(
+                (int(n) for n in os.listdir(qdir) if _is_queue_entry(n)), default=0
+            )
+            dst = qdir.absolute() / f"{seq:0{_QUEUE_ENTRY_LEN}d}"
+            try:
+                os.link(src, dst, dst_dir_fd=dir_fd, follow_symlinks=True)
+                return fd, seq
+            except FileExistsError:
+                continue  # another caller took this number first
+    except BaseException:
+        os.close(fd)
+        raise
+    finally:
+        if dir_fd >= 0:
+            os.close(dir_fd)
+        if tmp_path is not None:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp_path)
+
+
+def _vm_enqueue() -> _VMTicket:
+    """Open the slots, then join the queue's tail.
+
+    Every fd is opened one at a time and closed again if a later step
+    raises (EMFILE at ulimit, ENOSPC on the cache tmpfs, a permission
+    race): a long-lived MCP process under repeated failure must not leak
+    its fd table away."""
+    _VM_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    qdir = _vm_queue_dir()
+    qdir.mkdir(mode=0o700, exist_ok=True)
+    fds: list[int] = []
+    try:
+        for i in range(_VM_SLOTS):
+            fds.append(
+                os.open(f"{_VM_LOCK_PATH}.{i}", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
+            )
+        entry_fd, seq = _vm_new_entry(qdir)
+    except BaseException:
+        for fd in fds:
+            os.close(fd)
+        raise
+    return _VMTicket(fds, entry_fd, seq)
 
 
 @contextlib.contextmanager
-def _vm_lock(wait_secs: int):
+def _vm_lock(wait_secs: float):
     """Hold one of `_VM_SLOTS` cross-process slots on the research microvm.
 
     Admission control across all MCP processes: at most `_VM_SLOTS` agents
     dial the guest at once. Each slot is its own lock file
-    (`<_VM_LOCK_PATH>.<i>`); acquiring means winning a non-blocking flock
-    on any one of them. Polls the whole set until a slot frees or
-    `wait_secs` elapses; on timeout raises `_VMBusy` so the caller returns
-    a clean busy error. The slot is always released and every fd closed on
-    exit — a crash inside the `with` body still frees it because flock is
-    tied to the open fd (kernel drops it when the process dies).
+    (`<_VM_LOCK_PATH>.<i>`); holding one means holding a flock on it.
+    Callers are admitted in arrival order (#52, see the queue notes above):
+    each joins the queue and ticks every `_VM_LOCK_TICK_SECS`; only the
+    head tries the slots, on becoming head and then every
+    `_VM_LOCK_HEAD_POLL_SECS`, until one frees or `wait_secs` elapses. At
+    the deadline the caller tries once more, head or not (a bounded
+    one-time jump of the line); then it leaves the queue
+    and raises `_VMBusy` so it returns a clean busy error. While a drained
+    roll is marked (`_ROLL_MARKER_PATH`, §12.7) the wait extends past
+    `wait_secs`, up to `_ROLL_WAIT_CEILING_SECS` in total: a roll delays a
+    call, it must not fail it. The slot is always released and every fd
+    closed on exit — a crash inside the `with` body still frees it because
+    flock is tied to the open fd (kernel drops it when the process dies).
 
     Slot count is read per-call from the module global so tests (and an
     operator exporting RESEARCH_SLOTS) can change it without reimport. If
@@ -822,52 +1697,32 @@ def _vm_lock(wait_secs: int):
     slots it knows about; the lower count is the effective cap on the
     range they share.
     """
-    _VM_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    # Open each slot file one at a time and close what we've already got
-    # if a later open raises (EMFILE at ulimit, ENOSPC on the cache tmpfs,
-    # permission race). A list comprehension leaks the earlier fds because
-    # the exception exits the comprehension before entering the try below,
-    # so the finally block never sees them. On a long-lived MCP process
-    # under repeated failure that starves the fd table.
-    fds: list[int] = []
+    ticket = _vm_enqueue()
     try:
-        for i in range(_VM_SLOTS):
-            fds.append(
-                os.open(f"{_VM_LOCK_PATH}.{i}", os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o600)
-            )
-    except BaseException:
-        for fd in fds:
-            os.close(fd)
-        raise
-    deadline = time.monotonic() + wait_secs
-    delay = 0.5
-    held: int | None = None
-    try:
-        while held is None:
-            for fd in fds:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    held = fd
-                    break
-                except OSError as e:
-                    if e.errno not in (errno.EACCES, errno.EAGAIN):
-                        raise
-            if held is not None:
+        start = time.monotonic()
+        deadline = start + wait_secs
+        ceiling = start + max(wait_secs, _ROLL_WAIT_CEILING_SECS)
+        roll_seen = False
+        while True:
+            now = time.monotonic()
+            # Every tick looks for the marker, so a roll that unmarks before
+            # the first deadline still counts. The release grace runs from the
+            # last sighting (step 6 removes the marker, then releases the
+            # slots) and only ever lengthens the wait, up to the ceiling.
+            if _rolling():
+                if not roll_seen:
+                    _LOG.info("VM lock wait extended: a microVM roll holds the slots")
+                roll_seen = True
+                deadline = max(deadline, min(ceiling, now + _ROLL_RELEASE_GRACE_SECS))
+            remaining = deadline - now
+            if ticket.try_admit(final=remaining <= 0):
                 break
-            remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise _VMBusy() from None
-            time.sleep(min(delay, remaining))
-            delay = min(delay * 1.5, 5.0)
+                raise _VMBusy(during_roll=roll_seen) from None
+            time.sleep(min(_VM_LOCK_TICK_SECS, remaining))
         yield
     finally:
-        if held is not None:
-            try:
-                fcntl.flock(held, fcntl.LOCK_UN)
-            except OSError:
-                pass
-        for fd in fds:
-            os.close(fd)
+        ticket.close()
 
 
 # Liveness heartbeat the host watchdog reads to tell "busy" from "dead".
@@ -1088,11 +1943,12 @@ def _direct_exa(prompt: str) -> tuple[bool, str]:
 
 # Only name parameters the guest shims actually declare, or the agent burns
 # turns on calls the schema rejects. `web_search_exa` accepts `query` and
-# `numResults` ONLY (agent/shims/exa_shim.py:26-34) and hardcodes
-# `type: "auto"` server-side (:95) — there is no `type` or `livecrawl` knob to
+# `numResults` and `fullText` ONLY (agent/shims/exa_shim.py) and hardcodes
+# `type: "auto"` server-side — there is no `type` or `livecrawl` knob to
 # set, and no `type='deep'` mode. The tavily shim implements `tavily_search`
-# and `tavily_extract` ONLY (agent/shims/tavily_shim.py:74,98); there is no
-# `tavily_research` or `tavily_crawl`.
+# ONLY; there is no `tavily_extract`, `tavily_research` or `tavily_crawl`.
+# There is no URL-fetch tool: pages are read via search full text or
+# `render_page` on a URL this run already saw (agent/CLAUDE.md).
 DEPTH_GUIDANCE: dict[Depth, str] = {
     "fast": (
         "Research depth: FAST. Call `mcp__exa__web_search_exa` once with "
@@ -1103,8 +1959,8 @@ DEPTH_GUIDANCE: dict[Depth, str] = {
         "Research depth: NORMAL. Decompose the prompt into 2-3 "
         "single-search-answerable sub-questions. Up to 3 "
         "`mcp__exa__web_search_exa` calls (one per sub-question) with "
-        "`numResults=8`. Fetch the top 2 most relevant URLs via "
-        "`mcp__exa__web_fetch_exa` for fuller context — load-bearing "
+        "`numResults=8`. Read the top 2 most relevant results in full with "
+        "`mcp__render__render_page` on their URLs — load-bearing "
         "claims need a fetched source, not a snippet. Cross-reference. "
         "Stop as soon as every sub-question is answered or confirmed "
         "unanswerable."
@@ -1112,11 +1968,11 @@ DEPTH_GUIDANCE: dict[Depth, str] = {
     "deep": (
         "Research depth: DEEP. Decompose into sub-questions and call "
         "`mcp__exa__web_search_exa` with `numResults=15`. Fan out to 2-3 "
-        "sub-questions. Fetch the top 5 URLs via "
-        "`mcp__exa__web_fetch_exa`. Cross-check the load-bearing claims "
-        "against a second provider with "
-        "`mcp__tavily-remote-mcp__tavily_search` and "
-        "`mcp__tavily-remote-mcp__tavily_extract`. After each round, "
+        "sub-questions. Read the top 5 results in full (`fullText: true`, "
+        "or `mcp__render__render_page` on a result URL). Cross-check the "
+        "load-bearing claims against a second provider with "
+        "`mcp__tavily-remote-mcp__tavily_search` "
+        "(`include_raw_content: true`). After each round, "
         "reflect on remaining gaps and conflicts; search only the gaps. "
         "Aim for broad coverage and explicit cross-referencing. Stop "
         "when gaps are closed or the call budget is spent."
@@ -1146,13 +2002,20 @@ CODEX_PROMPT_TEMPLATE = (
 )
 
 
+# LEGACY protocol (§12.4; deleted in the cleanup PR). Byte-for-byte today's
+# script, so a legacy dial behaves exactly as before the broker — including
+# against a reverted checkout's run-agent.sh.
+#
 # Guest-side inline bash run by sshd inside the microvm. Reads eleven
 # null-terminated fields from stdin (claude_token, codex_auth_json, exa,
 # tavily, euipo_client_id, euipo_client_secret, ebay_client_id,
-# ebay_client_secret, tradera_app_id, tradera_app_key, prompt_body), writes the prompt
-# to a tmp file under $HOME, then exec's run-agent.sh with (uuid,
-# prompt_file). The EXIT trap cleans the tmp file even if SSH
-# disconnects mid-call.
+# ebay_client_secret, tradera_app_id, tradera_app_key, prompt_body), then
+# exec's run-agent.sh with (uuid, prompt_file). The prompt file is a process
+# substitution (/dev/fd/N, a pipe the exec'd script inherits): never on disk.
+# It used to be $HOME/research-prompt.* with `trap 'rm' EXIT`, but exec
+# replaces the shell, so that trap never ran and every call left the user's
+# prompt in the guest's home. Every run-agent.sh generation reads the file
+# exactly once (`cat "$PROMPT_FILE"`), which is all a pipe allows.
 #
 # Field order must match the writer side in `_run_agent` exactly —
 # adding a new secret means BOTH the writer's tuple AND this script's
@@ -1160,7 +2023,7 @@ CODEX_PROMPT_TEMPLATE = (
 #
 # Script is passed via `bash -c` (argv) so stdin can carry the
 # binary-safe secret fields without conflicting with the script source.
-_GUEST_SCRIPT = (
+_GUEST_SCRIPT_LEGACY = (
     "set -euo pipefail; "
     "IFS= read -r -d '' CLAUDE_CODE_OAUTH_TOKEN; "
     "IFS= read -r -d '' CODEX_AUTH_JSON; "
@@ -1176,11 +2039,34 @@ _GUEST_SCRIPT = (
     "export CLAUDE_CODE_OAUTH_TOKEN CODEX_AUTH_JSON EXA_API_KEY TAVILY_API_KEY"
     " EUIPO_CLIENT_ID EUIPO_CLIENT_SECRET"
     " EBAY_CLIENT_ID EBAY_CLIENT_SECRET TRADERA_APP_ID TRADERA_APP_KEY; "
-    'TMP=$(mktemp -p "$HOME" research-prompt.XXXXXX); '
-    'chmod 600 "$TMP"; '
-    "trap 'rm -f \"$TMP\"' EXIT; "
-    'printf %s "$PROMPT_BODY" > "$TMP"; '
-    'exec /workspace/scripts/run-agent.sh "$1" "$TMP"'
+    'exec /workspace/scripts/run-agent.sh "$1" <(printf %s "$PROMPT_BODY")'
+)
+
+# BROKER protocol `broker-v1`: a version field first, then exactly four
+# fields — claude token, codex auth JSON, broker run token, prompt. No
+# third-party key exists on this path. RESEARCH_GUEST_PROTOCOL is the
+# version field run-agent.sh dispatches on; a missing or different version
+# exits non-zero rather than falling through to anything keyed.
+#
+# The first line refuses a guest whose own src does not speak broker-v1
+# (exit 14) before a field is read. The host asked already
+# (`_guest_protocol`), but on a separate connection: an undrained guest
+# restart in between could swap the guest, and broker fields reaching a
+# pre-broker run-agent.sh would run it with no keys and no URL gate.
+_GUEST_SCRIPT_BROKER = (
+    "set -euo pipefail; "
+    f'[ "$(cat {_GUEST_PROTOCOL_GUEST_PATH} 2>/dev/null)" = broker-v1 ] || '
+    "{ echo 'guest: pre-broker guest' >&2; exit 14; }; "
+    "IFS= read -r -d '' RESEARCH_GUEST_PROTOCOL; "
+    '[ "$RESEARCH_GUEST_PROTOCOL" = broker-v1 ] || '
+    "{ echo 'guest: unknown protocol version' >&2; exit 12; }; "
+    "IFS= read -r -d '' CLAUDE_CODE_OAUTH_TOKEN; "
+    "IFS= read -r -d '' CODEX_AUTH_JSON; "
+    "IFS= read -r -d '' RESEARCH_BROKER_TOKEN; "
+    "IFS= read -r -d '' PROMPT_BODY; "
+    "export RESEARCH_GUEST_PROTOCOL CLAUDE_CODE_OAUTH_TOKEN CODEX_AUTH_JSON"
+    " RESEARCH_BROKER_TOKEN; "
+    'exec /workspace/scripts/run-agent.sh "$1" <(printf %s "$PROMPT_BODY")'
 )
 
 
@@ -1239,10 +2125,15 @@ def _dial_agent(
     """One ssh dial to the microvm (with rc=255 transport retry).
 
     Connects to the agent's sshd on RESEARCH_SSH_HOST:RESEARCH_SSH_PORT,
-    streams eleven null-terminated fields over stdin (ten secrets +
-    prompt body), and waits for run-agent.sh inside the VM to complete.
+    streams the protocol's null-terminated fields over stdin, and waits for
+    run-agent.sh inside the VM to complete. The protocol is decided per ssh
+    ATTEMPT by `_decide_attempt` (§12.4): `broker-v1` (version + provider
+    auth + run token + prompt, registered with the broker per attempt) or
+    legacy (the eleven fields with the 8 keys, from env only); the stdin
+    comes from `_attempt_payload`, the dial's only secret reader.
 
-    Returns (exit_code, combined_output).
+    Returns (exit_code, combined_output). Raises _BrokerUnavailable when no
+    protocol is admissible (fail closed; nothing is dialled).
     """
     if provider not in ("claude", "codex"):
         raise ValueError("unsupported research provider")
@@ -1258,31 +2149,22 @@ def _dial_agent(
         prompt=prompt,
     )
 
-    secrets = _secrets()
+    # §12.4: each attempt is decided by `_decide_attempt` (in the loop
+    # below), from fresh state, right before its spawn. Nothing from an
+    # earlier attempt carries over: an rc=255 re-dial waits for sshd first,
+    # and the era can move in that wait.
+    prompt_urls_memo: list[list[str]] = []
 
-    # Eleven null-terminated fields. Mirrors the docker-era contract but
-    # carries the prompt body as the last field — eliminates the
-    # separate docker-cp step. Order MUST match the reader in
-    # `_GUEST_SCRIPT` exactly (claude, codex auth, exa, tavily, euipo-id,
-    # euipo-secret, ebay-id, ebay-secret, tradera-id, tradera-key, prompt). Missing secrets are sent as empty strings
-    # so the wire format stays stable; downstream shims fail cleanly
-    # on auth rather than the protocol desynchronising.
-    stdin_payload = "".join(
-        s + "\0"
-        for s in (
-            secrets.get("claude-token", "") if provider == "claude" else "",
-            secrets.get("codex-auth-json", "") if provider == "codex" else "",
-            secrets.get("exa-api-key", ""),
-            secrets.get("tavily-api-key", ""),
-            secrets.get("euipo-client-id", ""),
-            secrets.get("euipo-client-secret", ""),
-            secrets.get("ebay-client-id", ""),
-            secrets.get("ebay-client-secret", ""),
-            secrets.get("tradera-app-id", ""),
-            secrets.get("tradera-app-key", ""),
-            full_prompt,
-        )
-    )
+    def prompt_urls() -> list[str]:
+        if not prompt_urls_memo:
+            from scraper import urlpolicy  # the broker's own extractor; never the template
+            prompt_urls_memo.append(_fit_prompt_urls(urlpolicy.extract_prompt_urls(prompt)))
+        return prompt_urls_memo[0]
+
+    def register(era: str) -> str:
+        if era == "broker-only":
+            return _broker_register_within_grace(report_id, depth, provider, prompt_urls())
+        return _broker_register(report_id, depth, provider, prompt_urls())
 
     ssh = _ssh_settings()
     Path(ssh["known_hosts"]).parent.mkdir(parents=True, exist_ok=True)
@@ -1310,20 +2192,22 @@ def _dial_agent(
         _LOG.warning(
             "ignoring invalid RESEARCH_MEM_MAX=%r — using guest default", mem_max
         )
-    remote_cmd = " ".join(
-        [
-            *env_assignments,
-            "bash", "-c", shlex.quote(_GUEST_SCRIPT),
-            "bash", shlex.quote(report_id),
-        ]
-    )
+    def remote_cmd_for(mode: str) -> str:
+        guest_script = _GUEST_SCRIPT_BROKER if mode == "broker" else _GUEST_SCRIPT_LEGACY
+        return " ".join(
+            [
+                *env_assignments,
+                "bash", "-c", shlex.quote(guest_script),
+                "bash", shlex.quote(report_id),
+            ]
+        )
 
     _LOG.info(
         "agent dial id=%s depth=%s provider=%s model=%s host=%s port=%s user=%s",
         report_id, depth, provider, model or "default", ssh["host"], ssh["port"], ssh["user"],
     )
 
-    ssh_cmd = [
+    ssh_base = [
         "ssh",
         "-i", ssh["key"],
         "-p", str(ssh["port"]),
@@ -1348,7 +2232,6 @@ def _dial_agent(
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
         f"{ssh['user']}@{ssh['host']}",
-        remote_cmd,
     ]
 
     # ssh exit 255 is a TRANSPORT failure (connection refused/reset/closed),
@@ -1362,8 +2245,28 @@ def _dial_agent(
     # the VM died mid-run (its scratch report is gone) — both mean re-running
     # the agent is correct, not double work. Non-255 rc is returned as-is.
     for attempt in range(_SSH_RETRIES + 1):
-        t0 = time.monotonic()
         try:
+            decided = _decide_attempt(
+                report_id, provider, full_prompt,
+                ask_guest=lambda: _guest_protocol(ssh_base), register=register)
+        except _GuestUnreachable as e:
+            # The probe rides the dial's rc=255 policy: an rc=255 re-dial may
+            # land on a guest the watchdog restarted, so ask again then.
+            _LOG.warning(
+                "agent ssh transport-fail id=%s at=guest-protocol attempt=%d",
+                report_id, attempt,
+            )
+            if attempt == _SSH_RETRIES:
+                return 255, ("ssh transport failure asking the guest its protocol\n"
+                             + (f"{_HOSTKEY_CHANGED}\n" if e.hostkey_changed else ""))
+            _wait_for_sshd(ssh["host"], int(ssh["port"]), _SSH_WAIT_SECS)
+            continue
+        if decided.mode == "closed":
+            raise _BrokerUnavailable(decided.reason)
+        mode = decided.mode
+        t0 = time.monotonic()
+        try:  # from here a broker token is ours: the finally deregisters it
+            ssh_cmd = [*ssh_base, remote_cmd_for(mode)]
             # Heartbeat ONLY around the live ssh call: while the agent is
             # actually connected the watchdog must not restart the VM;
             # once ssh returns (done or rc=255) the heartbeat clears so a
@@ -1371,7 +2274,7 @@ def _dial_agent(
             with _activity_heartbeat():
                 result = subprocess.run(
                     ssh_cmd,
-                    input=stdin_payload,
+                    input=decided.payload,
                     capture_output=True,
                     text=True,
                     timeout=AGENT_TIMEOUT,
@@ -1382,6 +2285,9 @@ def _dial_agent(
                 report_id, int((time.monotonic() - t0) * 1000), AGENT_TIMEOUT,
             )
             raise
+        finally:
+            if mode == "broker":
+                _broker_deregister(report_id)
         _LOG.info(
             "agent return id=%s rc=%d wall_ms=%d out_bytes=%d err_bytes=%d attempt=%d",
             report_id, result.returncode, int((time.monotonic() - t0) * 1000),
@@ -1937,17 +2843,29 @@ def research(
         try:
             with _vm_lock(_VM_LOCK_WAIT_SECS):
                 _code, _output = _run_agent(prompt, report_id, depth, model or None)  # type: ignore[arg-type]
-        except _VMBusy:
+        except _VMBusy as busy:
             _LOG.warning(
-                "research busy id=%s — VM lock wait exceeded %ds",
+                "research busy id=%s — VM lock wait exceeded %ds%s",
                 report_id, _VM_LOCK_WAIT_SECS,
+                " (extended for a roll, ceiling reached)" if busy.during_roll else "",
             )
             report_path.unlink(missing_ok=True)
+            if busy.during_roll:
+                return {
+                    "status": "error",
+                    "error": "research backend busy — a microVM roll has held the "
+                    "agent VM past the wait ceiling and may be stuck; retry later.",
+                }
             return {
                 "status": "error",
                 "error": "research backend busy — another research call is "
                 "using the agent VM; retry shortly.",
             }
+        except _BrokerUnavailable as e:
+            # Fail closed (§12.4): no protocol was admissible, nothing shipped.
+            _LOG.error("research broker-unavailable id=%s reason=%s", report_id, e)
+            report_path.unlink(missing_ok=True)
+            return {"status": "error", "error": "research-broker unavailable"}
         except subprocess.TimeoutExpired:
             _LOG.warning("research timeout id=%s", report_id)
             report_path.unlink(missing_ok=True)
@@ -2503,6 +3421,28 @@ def _write_retry_state(quarantine: Path, report_id: str, infra: bool, content_re
         print(f"research-agent: retry-state write failed for {report_id}: {e}", file=sys.stderr)
 
 
+@contextlib.contextmanager
+def _retry_lock(quarantine: Path):
+    """Serialises a retry's claim with a reject's write-back of the held copy
+    and its retry state, so a claim sees both or neither. A copy without its
+    state reads as never retried: a free scanner draw. Yields False when the
+    lock file cannot be opened; callers then fail closed."""
+    try:
+        fd = os.open(
+            quarantine / ".retry.lock",
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+        )
+    except OSError:
+        yield False
+        return
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield True
+    finally:
+        os.close(fd)
+
+
 def _read_retry_state(quarantine: Path, report_id: str) -> tuple[bool, int]:
     """(infra, content_retries). Missing/unreadable state = an unclassified
     reject that has never been retried: treated as content-derived, which is
@@ -2583,26 +3523,35 @@ def _scan_and_deliver(
         # audit-row text field to a fixed ceiling so repeated oversized
         # rejects can't fill the disk.
         if not oversized:
-            q_path = quarantine / f"{report_id}.md"
-            try:
-                q_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            try:
-                _atomic_write_excl(q_path, content)
-            except OSError as e:
-                print(
-                    f"research-agent: quarantine write failed for {report_id}: {e}",
-                    file=sys.stderr,
-                )
+            # The copy and its retry state land together under the retry
+            # lock (see _retry_lock). Without the lock nothing is kept: a
+            # retry could not claim the copy anyway.
+            with _retry_lock(quarantine) as locked:
+                if locked:
+                    q_path = quarantine / f"{report_id}.md"
+                    try:
+                        q_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    try:
+                        _atomic_write_excl(q_path, content)
+                    except OSError as e:
+                        print(
+                            f"research-agent: quarantine write failed for {report_id}: {e}",
+                            file=sys.stderr,
+                        )
+                    _write_retry_state(
+                        quarantine, report_id, _retry_is_free(verdict.reason), content_retries
+                    )
+                else:
+                    print(
+                        f"research-agent: retry lock unavailable for {report_id}; copy not kept",
+                        file=sys.stderr,
+                    )
             audit_content = content
         else:
             audit_content = f"<oversized:{content_len} bytes, not stored>"
         _write_quarantine_audit(report_id, prompt, verdict, audit_content)
-        if not oversized:
-            _write_retry_state(
-                quarantine, report_id, _retry_is_free(verdict.reason), content_retries
-            )
         from mcp_server.artifact_gate import discard_artifacts
         discard_artifacts(report_id)
         return _reject_response(
@@ -2715,22 +3664,14 @@ def retry_research(report_id: str, inline_full: bool = False) -> dict:
     if not quarantine.is_dir() or not src.exists():
         return {"status": "error", "error": "report_id not found in quarantine"}
 
-    # Claim the quarantined copy under an exclusive lock, so two concurrent
+    # Claim the quarantined copy under the retry lock, so two concurrent
     # retries of one report cannot both read an unspent budget and each get
-    # an independent scanner draw: the loser finds the copy already gone.
-    try:
-        lock_fd = os.open(
-            quarantine / ".retry.lock",
-            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o600,
-        )
-    except OSError:
-        return {"status": "error", "error": "report_id not found in quarantine"}
-    try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    # an independent scanner draw: the loser finds the copy already gone, or
+    # back with its spent budget (the write-back takes the same lock).
+    with _retry_lock(quarantine) as locked:
+        if not locked:
+            return {"status": "error", "error": "report_id not found in quarantine"}
         claimed = _claim_quarantined(quarantine, src, report_id)
-    finally:
-        os.close(lock_fd)
     if isinstance(claimed, dict):
         return claimed
     content, content_retries = claimed
@@ -3045,6 +3986,12 @@ def main() -> None:
     `_SCANNER_HEALTH` starts degraded, so the server is connected but
     refusing until the warmup publishes a passing smoke.
     """
+    # G3 (§12.6 step 3): mark this process as new code, unconditionally —
+    # the gate asks which code runs, not which egress mode it picks. Local
+    # files only, so it is safe before stdio binds.
+    from mcp_server import mcp_marker
+
+    atexit.register(mcp_marker.remove, mcp_marker.write())
     _log_credentials_state()
     threading.Thread(
         target=_scanner_warmup, name="scanner-warmup", daemon=True

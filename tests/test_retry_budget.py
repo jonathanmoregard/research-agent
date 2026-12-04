@@ -150,3 +150,62 @@ def test_concurrent_retries_get_one_draw(env, monkeypatch):
     for t in ts:
         t.join()
     assert len(scans) == 1, f"{len(scans)} concurrent draws"
+
+
+def test_without_the_retry_lock_a_reject_keeps_no_copy(env, monkeypatch):
+    """The write-back only happens under the retry lock: when the lock file
+    cannot be opened (here a directory squats its name), the reject keeps
+    neither the copy nor a retry state, and stays a generic error."""
+    held = env / "_quarantine"
+    (held / ".retry.lock").mkdir(parents=True)
+    _first_reject(monkeypatch, DETECTION)
+    assert not [p.name for p in held.iterdir() if p.name.startswith(RID)]
+    assert "not found" in srv.retry_research(RID)["error"]
+
+
+def test_a_retry_landing_inside_the_write_back_gets_no_draw(env, monkeypatch):
+    """The interleaving behind the flaky test above, forced: retry A has
+    re-held the report and written its copy back but not yet its retry
+    state when retry B looks. B must not read that as a never-retried
+    report and get its own draw. B runs from inside A's state write and
+    A waits until B has finished or is parked on the retry lock, so the
+    outcome does not depend on timing."""
+    import fcntl
+    import threading
+    _first_reject(monkeypatch, DETECTION)
+    scans = []
+    monkeypatch.setattr(
+        srv, "_scan_text", lambda t: (scans.append(1), _verdict(False, DETECTION))[1]
+    )
+    b = {}
+    b_parked = threading.Event()
+    real_flock = fcntl.flock
+
+    def flock(fd, op):
+        if threading.current_thread() is b.get("thread") and op == fcntl.LOCK_EX:
+            try:
+                return real_flock(fd, op | fcntl.LOCK_NB)
+            except BlockingIOError:
+                b_parked.set()  # B waits for A's lock: the write-back is closed to it
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(fcntl, "flock", flock)
+    real_write_state = srv._write_retry_state
+
+    def write_state(*args, **kwargs):
+        if "thread" not in b:
+            def run_b():
+                b["result"] = srv.retry_research(RID)
+                b_parked.set()
+
+            b["thread"] = threading.Thread(target=run_b)
+            b["thread"].start()
+            assert b_parked.wait(10), "retry B neither finished nor waited on the lock"
+        return real_write_state(*args, **kwargs)
+
+    monkeypatch.setattr(srv, "_write_retry_state", write_state)
+    a = srv.retry_research(RID)
+    b["thread"].join(10)
+    assert not b["thread"].is_alive()
+    assert len(scans) == 1, f"{len(scans)} draws for one retry budget"
+    assert a["status"] == "error" and b["result"]["status"] == "error"

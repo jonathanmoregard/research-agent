@@ -49,6 +49,7 @@ import server   # noqa: E402
 import sessions  # noqa: E402
 
 BEARER = "Bearer stub-token-for-tests"
+RUN = "a" * 32
 
 
 class _FakeWorker:
@@ -133,20 +134,20 @@ def _assert(cond: bool, msg: str) -> None:
 # ---- tests ----
 
 def test_open_requires_auth():
-    code, body = _post("/session/open", {"url": "https://example.com/"}, auth=None)
+    code, body = _post("/session/open", {"url": "https://example.com/", "run_id": RUN}, auth=None)
     _assert(code == 401, f"expected 401, got {code}: {body}")
     _assert(body["status"] == "error", "no error status")
 
 
 def test_open_blocked_host():
-    code, body = _post("/session/open", {"url": "http://127.0.0.1/"})
+    code, body = _post("/session/open", {"url": "http://127.0.0.1/", "run_id": RUN})
     _assert(code == 400, f"expected 400, got {code}: {body}")
     _assert("host not allowed" in body.get("error", ""), f"unexpected error: {body}")
 
 
 def test_open_ok():
     _fake.cmds.clear()
-    code, body = _post("/session/open", {"url": "https://example.com/"})
+    code, body = _post("/session/open", {"url": "https://example.com/", "run_id": RUN})
     _assert(code == 200, f"expected 200, got {code}: {body}")
     _assert(body.get("status") == "ok", f"bad status: {body}")
     _assert("session_id" in body, f"no session_id: {body}")
@@ -154,21 +155,90 @@ def test_open_ok():
     _assert(_fake.cmds[0]["op"] == "open", f"wrong op: {_fake.cmds[0]}")
 
 
-def test_open_bad_viewport():
-    code, body = _post("/session/open", {"url": "https://example.com/", "viewport": {"width": 100, "height": 100}})
-    _assert(code == 400, f"expected 400 for bad viewport, got {code}: {body}")
-    _assert("viewport" in body.get("error", ""), f"unexpected error: {body}")
-
-
-def test_open_good_viewport():
+def test_open_odd_viewport_is_snapped_to_default():
     _fake.cmds.clear()
-    code, body = _post("/session/open", {"url": "https://example.com/", "viewport": {"width": 1280, "height": 720}})
+    code, body = _post("/session/open", {"url": "https://example.com/", "run_id": RUN,
+                                         "viewport": {"width": 100, "height": 100}})
+    _assert(code == 200, f"expected 200, got {code}: {body}")
+    _assert(_fake.cmds[-1]["viewport"] == {"width": 1280, "height": 800}, f"{_fake.cmds[-1]}")
+
+
+def test_open_preset_viewport_kept():
+    _fake.cmds.clear()
+    code, body = _post("/session/open", {"url": "https://example.com/", "run_id": RUN,
+                                         "viewport": {"width": 390, "height": 844}})
     _assert(code == 200, f"expected 200 with valid viewport, got {code}: {body}")
+    _assert(_fake.cmds[-1]["viewport"] == {"width": 390, "height": 844}, f"{_fake.cmds[-1]}")
+
+
+def test_open_without_run_id_opens_an_unbound_session():
+    """The switchover property (§12.4): the shims of an older deployed commit
+    send no run_id, and a run that started before the scraper roll keeps them
+    for life. 400-ing them here would break every in-flight legacy browse at
+    the roll. Such a session is unbound — the worker gets run_id "".
+    """
+    _fake.cmds.clear()
+    code, body = _post("/session/open", {"url": "https://example.com/"})
+    _assert(code == 200, f"legacy open without run_id rejected: {code}: {body}")
+    _assert(_fake.cmds[-1]["run_id"] == "",
+            f"unbound session not forwarded as run_id '': {_fake.cmds[-1]}")
+
+
+def test_open_with_malformed_run_id_is_still_400():
+    """Optional is not "unvalidated": a present-but-wrong run_id still 400s,
+    so a typo cannot silently open an unbound session."""
+    for bad in ("short", "A" * 32, 123, ""):
+        code, body = _post("/session/open", {"url": "https://example.com/", "run_id": bad})
+        _assert(code == 400 and "run_id" in body.get("error", ""),
+                f"run_id={bad!r} accepted: {code}: {body}")
+
+
+def test_open_forwards_run_id_and_policy():
+    _fake.cmds.clear()
+    policy = {"urls": ["https://seen.test/"], "templates": True}
+    code, body = _post("/session/open", {"url": "https://example.com/", "run_id": RUN,
+                                         "nav_policy": policy})
+    _assert(code == 200, f"{code}: {body}")
+    _assert(_fake.cmds[-1]["nav_policy"] == policy and _fake.cmds[-1]["run_id"] == RUN,
+            f"{_fake.cmds[-1]}")
+
+
+def test_session_ops_forward_run_id_and_map_forbidden_to_403():
+    sid = "ab12" * 4
+    for op, body in (("act", {"actions": []}), ("screenshot", {}), ("close", {}),
+                     ("save_artifact", {"name": "shot"})):
+        # Omitting it is allowed on every op but save_artifact, which needs a
+        # run to bucket the artifact under (and /artifacts/<32 hex> cannot
+        # express ""). Omission reaches the worker as "", where only an
+        # unbound session accepts it.
+        code, out = _post(f"/session/{sid}/{op}", body)
+        if op == "save_artifact":
+            _assert(code == 400 and "run_id" in out.get("error", ""),
+                    f"{op} without run_id should 400: {code} {out}")
+        else:
+            _assert(code == 200 and _fake.cmds[-1]["run_id"] == "",
+                    f"{op} without run_id should reach the worker as '': {code} {out}")
+        # Present but malformed still 400s on every op.
+        code, out = _post(f"/session/{sid}/{op}", dict(body, run_id="short"))
+        _assert(code == 400 and "run_id" in out.get("error", ""),
+                f"{op} with malformed run_id accepted: {code} {out}")
+        _fake.cmds.clear()
+        code, out = _post(f"/session/{sid}/{op}", dict(body, run_id=RUN))
+        _assert(code == 200 and _fake.cmds[-1]["run_id"] == RUN, f"{op}: {code} {out}")
+    orig = _fake.submit
+    def _forbid(cmd, timeout_s=120.0):
+        raise RuntimeError("SessionForbidden: session belongs to another run")
+    _fake.submit = _forbid
+    try:
+        code, out = _post(f"/session/{sid}/act", {"actions": [], "run_id": RUN})
+    finally:
+        _fake.submit = orig
+    _assert(code == 403 and "another run" in out["error"], f"{code}: {out}")
 
 
 def test_act_validates_actions():
     sid = "ab12" * 4
-    code, body = _post(f"/session/{sid}/act", {"actions": [{"type": "explode"}]})
+    code, body = _post(f"/session/{sid}/act", {"actions": [{"type": "explode"}], "run_id": RUN})
     _assert(code == 400, f"expected 400, got {code}: {body}")
     _assert("unknown type" in body.get("error", ""), f"unexpected error: {body}")
 
@@ -176,7 +246,7 @@ def test_act_validates_actions():
 def test_act_goto_blocked_host():
     sid = "ab12" * 4
     actions = [{"type": "goto", "url": "http://127.0.0.1/"}]
-    code, body = _post(f"/session/{sid}/act", {"actions": actions})
+    code, body = _post(f"/session/{sid}/act", {"actions": actions, "run_id": RUN})
     _assert(code == 400, f"expected 400, got {code}: {body}")
     _assert("host not allowed" in body.get("error", ""), f"unexpected error: {body}")
 
@@ -191,7 +261,7 @@ def test_act_ok():
     _fake.cmds.clear()
     sid = "ab12" * 4
     actions = [{"type": "click", "target": {"selector": "#btn"}}]
-    code, body = _post(f"/session/{sid}/act", {"actions": actions})
+    code, body = _post(f"/session/{sid}/act", {"actions": actions, "run_id": RUN})
     _assert(code == 200, f"expected 200, got {code}: {body}")
     _assert(_fake.cmds[-1]["op"] == "act", f"wrong op: {_fake.cmds[-1]}")
 
@@ -240,7 +310,7 @@ def test_artifacts_delete():
 def test_worker_error_is_502():
     _fake._raise = True
     try:
-        code, body = _post("/session/open", {"url": "https://example.com/"})
+        code, body = _post("/session/open", {"url": "https://example.com/", "run_id": RUN})
         _assert(code == 502, f"expected 502, got {code}: {body}")
         _assert(body["status"] == "error", f"bad status: {body}")
         _assert("worker exploded" in body.get("error", ""), f"wrong error: {body}")
@@ -251,52 +321,57 @@ def test_worker_error_is_502():
 def test_open_bool_timeout_uses_default():
     """timeout_ms: true must not reach the worker as True/1 — clamp to default."""
     _fake.cmds.clear()
-    code, body = _post("/session/open", {"url": "https://example.com/", "timeout_ms": True})
+    code, body = _post("/session/open", {"url": "https://example.com/", "run_id": RUN, "timeout_ms": True})
     _assert(code == 200, f"expected 200, got {code}: {body}")
     _assert(len(_fake.cmds) == 1, f"no cmd recorded: {_fake.cmds}")
     got = _fake.cmds[0]["timeout_ms"]
     _assert(got == server.DEFAULT_TIMEOUT_MS, f"timeout_ms should be default ({server.DEFAULT_TIMEOUT_MS}), got {got!r}")
 
 
-def test_open_bool_viewport_is_400():
-    """viewport with bool width must be rejected with 400."""
-    code, body = _post("/session/open", {"url": "https://example.com/", "viewport": {"width": True, "height": 700}})
-    _assert(code == 400, f"expected 400 for bool viewport width, got {code}: {body}")
+def test_open_malformed_viewport_is_400():
+    """A viewport that is not an object is malformed (400); odd numbers snap."""
+    code, body = _post("/session/open", {"url": "https://example.com/", "run_id": RUN, "viewport": "1280x800"})
+    _assert(code == 400, f"expected 400 for malformed viewport, got {code}: {body}")
     _assert("viewport" in body.get("error", ""), f"unexpected error: {body}")
+    _fake.cmds.clear()
+    code, body = _post("/session/open", {"url": "https://example.com/", "run_id": RUN, "viewport": {"width": True, "height": 700}})
+    _assert(code == 200 and _fake.cmds[-1]["viewport"] == {"width": 1280, "height": 800}, f"{code}: {body}")
 
 
 def test_act_oversized_body_is_400():
-    """A body larger than MAX_REQUEST_BYTES on act must return 400, not 200."""
+    """A body larger than the policy cap on act must return 400, not 200."""
     sid = "ab12" * 4
     url = f"http://127.0.0.1:{_srv_port}/session/{sid}/act"
-    # 70 KiB body — above the 64 KiB cap
-    big_body = b'{"actions":[]}' + b" " * (70 * 1024)
-    req = urllib.request.Request(url, data=big_body, method="POST")
-    req.add_header("Content-Type", "application/json")
-    req.add_header("Content-Length", str(len(big_body)))
-    req.add_header("Authorization", BEARER)
-    try:
-        with urllib.request.urlopen(req) as r:
-            code, body = r.status, json.loads(r.read())
-    except urllib.error.HTTPError as e:
-        code, body = e.code, json.loads(e.read())
+    import http.client
+    conn = http.client.HTTPConnection("127.0.0.1", _srv_port, timeout=10)
+    conn.putrequest("POST", f"/session/{sid}/act")
+    conn.putheader("Content-Type", "application/json")
+    # Declared length over the cap: refused before the body is read.
+    conn.putheader("Content-Length", str(server.MAX_POLICY_REQUEST_BYTES + 1))
+    conn.putheader("Authorization", BEARER)
+    conn.endheaders()
+    conn.send(b'{"actions":[]}')
+    r = conn.getresponse()
+    code, body = r.status, json.loads(r.read())
+    conn.close()
     _assert(code == 400, f"expected 400 for oversized act body, got {code}: {body}")
 
 
-def test_screenshot_empty_body_still_200():
-    """screenshot with an empty/no body must still return 200."""
+def test_screenshot_oversized_body_is_400():
+    """Only act/open/intercept get the large policy cap."""
     sid = "ab12" * 4
     url = f"http://127.0.0.1:{_srv_port}/session/{sid}/screenshot"
-    req = urllib.request.Request(url, data=b"", method="POST")
+    big = b'{"run_id":"' + RUN.encode() + b'"}' + b" " * (70 * 1024)
+    req = urllib.request.Request(url, data=big, method="POST")
     req.add_header("Content-Type", "application/json")
-    req.add_header("Content-Length", "0")
+    req.add_header("Content-Length", str(len(big)))
     req.add_header("Authorization", BEARER)
     try:
         with urllib.request.urlopen(req) as r:
             code, body = r.status, json.loads(r.read())
     except urllib.error.HTTPError as e:
         code, body = e.code, json.loads(e.read())
-    _assert(code == 200, f"expected 200 for screenshot with empty body, got {code}: {body}")
+    _assert(code == 400, f"expected 400 for oversized screenshot body, got {code}: {body}")
 
 
 def test_act_goto_url_too_long_is_400():
@@ -304,7 +379,7 @@ def test_act_goto_url_too_long_is_400():
     sid = "ab12" * 4
     long_url = "https://example.com/" + "a" * (server.MAX_URL_LEN + 1)
     actions = [{"type": "goto", "url": long_url}]
-    code, body = _post(f"/session/{sid}/act", {"actions": actions})
+    code, body = _post(f"/session/{sid}/act", {"actions": actions, "run_id": RUN})
     _assert(code == 400, f"expected 400 for overlong goto url, got {code}: {body}")
     _assert("url too long" in body.get("error", ""), f"unexpected error: {body}")
 
@@ -349,6 +424,118 @@ def test_artifacts_get_does_not_start_worker():
             "GET /artifacts called get_worker (would boot the browser)")
     _assert(sessions._worker is None,
             "a real browser worker was started by the artifact pull")
+
+
+# ---- §12.4: the nav_policy key, not run_id, marks a broker request ----
+
+def test_open_forwards_the_policy_key_only_when_the_request_has_one():
+    _fake.cmds.clear()
+    _post("/session/open", {"url": "https://example.com/", "run_id": RUN})
+    _assert("nav_policy" not in _fake.cmds[-1], f"legacy open got a policy: {_fake.cmds[-1]}")
+    _post("/session/open", {"url": "https://example.com/", "run_id": RUN, "nav_policy": None})
+    _assert("nav_policy" in _fake.cmds[-1], f"null policy dropped (would ungate): {_fake.cmds[-1]}")
+
+
+def test_intercept_route_hands_legacy_none_and_a_bad_policy_empty():
+    seen = []
+    real = server.intercept
+    server.intercept = lambda *a, **k: (seen.append(a[4] if len(a) > 4 else k.get("nav_policy"))
+                                        or {"status": "ok", "captured": []})
+    try:
+        base = {"url": "https://example.com/", "actions": [], "capture_patterns": [".*"]}
+        _post("/intercept", base)
+        _post("/intercept", dict(base, nav_policy=None))
+        _post("/intercept", dict(base, nav_policy={"urls": ["https://a.test/"]}))
+    finally:
+        server.intercept = real
+    _assert(seen == [None, {}, {"urls": ["https://a.test/"]}], f"{seen}")
+
+
+# ---- capability: what the broker sizes against (docs §12.4 skew window) ----
+
+def test_health_advertises_the_nav_gate_cap_and_boot_identity():
+    url = f"http://127.0.0.1:{_srv_port}/health"
+    with urllib.request.urlopen(url) as r:
+        body, header = json.loads(r.read()), r.headers.get("X-Scraper-Boot")
+    _assert(body.get("nav_gate") is True, f"nav_gate: {body}")
+    _assert(body.get("policy_body_max_bytes") == server.MAX_POLICY_REQUEST_BYTES, f"{body}")
+    boot = body.get("boot_id")
+    _assert(isinstance(boot, str) and len(boot) == 32 and int(boot, 16) >= 0, f"boot_id {boot!r}")
+    _assert(header == boot, f"/health header {header!r} != boot_id {boot!r}")
+    # Every reply names the incarnation, so the broker notices a roll.
+    req = urllib.request.Request(f"http://127.0.0.1:{_srv_port}/session/open",
+                                 data=json.dumps({"url": "https://example.com/"}).encode(),
+                                 method="POST", headers={"Authorization": BEARER})
+    with urllib.request.urlopen(req) as r:
+        _assert(r.headers.get("X-Scraper-Boot") == boot, "POST reply lacks the boot header")
+
+
+def test_a_stale_main_capability_still_reaches_the_new_scraper_as_a_broker_request():
+    """R11 stale-cap window, hermetic: the broker last saw main's scraper
+    (cached nav-gate=absent), the scraper has rolled to this Handler, and no
+    call happened in between. open and intercept must still arrive carrying
+    nav_policy, so this scraper gates them (sessions.nav_policy_of), never
+    reads them as legacy."""
+    import time as _time
+    from broker import scraper_proxy
+    from broker.runs import Run
+    client = scraper_proxy.Scraper(base=f"http://127.0.0.1:{_srv_port}",
+                                   token_file=str(_TOKEN_FILE))
+    client._cap = scraper_proxy.Capability(False, scraper_proxy.MAIN_SCRAPER_BODY_MAX, "")
+    now = _time.time()
+    run = Run(run_id="d" * 32, token_hash="x", depth="normal", provider="claude",
+              created=now, expires=now + 3600)
+    entry = "https://example.com/start"
+    run.ledger.add_url(entry)
+    _fake.cmds.clear()
+    scraper_proxy.session_open(client, run, {"url": entry})
+    _assert(sessions.nav_policy_of(_fake.cmds[-1]) is not None,
+            f"open reached the new scraper as legacy: {sorted(_fake.cmds[-1])}")
+    client._cap = scraper_proxy.Capability(False, scraper_proxy.MAIN_SCRAPER_BODY_MAX, "")
+    seen = []
+    real = server.intercept
+    server.intercept = lambda *a, **k: (seen.append(a[4]), {"status": "ok", "captured": []})[1]
+    try:
+        scraper_proxy.intercept(client, run, {"url": entry})
+    finally:
+        server.intercept = real
+    _assert(seen and seen[0] is not None, f"intercept reached the new scraper as legacy: {seen}")
+
+
+# ---- the broker's policy fits the scraper's body cap (real client, real Handler) ----
+
+def _shop_link(page: int, i: int) -> str:
+    # A typical shop search-result link with tracking params (~230 chars).
+    return (f"https://www.amazon.se/Example-Product-Name-Long-Title-Variant/dp/B0{page:03d}{i:05d}"
+            f"/ref=sr_1_{i}?crid=3QWERTYUIOPAS&dib=eyJ2IjoiMSJ9.abcdefghijklmnop"
+            f"&keywords=vattenkokare+plast&qid=1733140000&sprefix=vattenkok%2Caps%2C120&sr=8-{i}")
+
+
+def test_a_full_ledger_still_opens_a_session_through_the_real_scraper():
+    """Ten link-heavy renders put ~4.5 MB of ledger in a 20 000-URL policy;
+    the scraper refuses a body over 4 MiB on the header and resets the
+    connection, which the broker reported as "scraper unavailable" for the
+    rest of the run. The broker now sends the newest URLs that fit."""
+    import time as _time
+    from broker import scraper_proxy
+    from broker.runs import Run
+    client = scraper_proxy.Scraper(base=f"http://127.0.0.1:{_srv_port}",
+                                   token_file=str(_TOKEN_FILE))
+    now = _time.time()
+    run = Run(run_id="c" * 32, token_hash="x", depth="normal", provider="claude",
+              created=now, expires=now + 3600)
+    for page in range(10):
+        scraper_proxy._harvest(run, {"final_url": f"https://www.amazon.se/s?k=v&page={page}",
+                                     "links": [_shop_link(page, i) for i in range(2000)]}, [])
+    entry = "https://example.com/s?k=vattenkokare"  # resolvable under the test guard
+    run.ledger.add_url(entry)
+    _fake.cmds.clear()
+    out = scraper_proxy.session_open(client, run, {"url": entry})
+    _assert(out.get("session_id"), f"open failed: {out}")
+    urls = _fake.cmds[-1]["nav_policy"]["urls"]
+    _assert(urls[0] == entry, "the gated entry URL must lead the policy")
+    _assert(_shop_link(9, 1999) in urls and _shop_link(0, 0) not in urls,
+            "the oldest URLs are the ones dropped")
 
 
 if __name__ == "__main__":
