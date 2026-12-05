@@ -3548,8 +3548,10 @@ def _scan_and_deliver(
                     q_path = quarantine / f"{report_id}.md"
                     try:
                         q_path.unlink(missing_ok=True)
+                    # A stale copy that cannot be removed makes the O_EXCL
+                    # write below fail, and that failure is logged.
                     except OSError:
-                        pass
+                        pass  # arftl-allow: swallowed-exception
                     try:
                         _atomic_write_excl(q_path, content)
                     except OSError as e:

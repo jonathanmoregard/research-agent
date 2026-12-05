@@ -55,7 +55,7 @@ class OldCaller:
                 self.held = fd
                 return "admitted"
             except BlockingIOError:
-                pass
+                pass  # arftl-allow: swallowed-exception -- busy slot: try the next one
         remaining = self.deadline - now
         if remaining <= 0:
             self.close()

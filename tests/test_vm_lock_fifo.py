@@ -563,7 +563,7 @@ def _free_slots() -> list[int]:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             out.append(i)
         except BlockingIOError:
-            pass
+            pass  # arftl-allow: swallowed-exception -- a held slot is the expected case
         finally:
             os.close(fd)
     return out
