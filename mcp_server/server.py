@@ -115,12 +115,14 @@ def _install_file_logger() -> logging.Logger:
     try:
         _LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
         handler = logging.handlers.WatchedFileHandler(_LOG_PATH, encoding="utf-8")
-        handler.setFormatter(
-            logging.Formatter(
-                "%(asctime)s.%(msecs)03d %(levelname)s pid=%(process)d %(name)s %(message)s",
-                datefmt="%Y-%m-%dT%H:%M:%S",
-            )
+        # UTC with a literal Z: gate G3 compares stamps over a 24 h window,
+        # and local time with no offset misorders the repeated autumn hour.
+        formatter = logging.Formatter(
+            "%(asctime)s.%(msecs)03dZ %(levelname)s pid=%(process)d %(name)s %(message)s",
+            datefmt="%Y-%m-%dT%H:%M:%S",
         )
+        formatter.converter = time.gmtime
+        handler.setFormatter(formatter)
         log.addHandler(handler)
         log.setLevel(logging.INFO)
         log._ra_handler_installed = True  # type: ignore[attr-defined]

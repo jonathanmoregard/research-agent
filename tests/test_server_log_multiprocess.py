@@ -19,6 +19,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -125,6 +126,24 @@ def test_writer_follows_external_rename_to_a_fresh_file(tmp_path):
     assert "probe after" not in rotated.read_text(encoding="utf-8")
     assert log_path.exists(), "writer kept appending to the renamed file"
     assert "probe after" in log_path.read_text(encoding="utf-8")
+
+
+def test_line_stamp_is_utc_iso8601_with_z_under_a_non_utc_tz(tmp_path):
+    """Gate G3 compares stamps across DST; local time with no offset misorders
+    the repeated autumn hour. The stamp must be UTC with a literal Z, whatever
+    TZ the process runs in, and everything after it must keep its shape.
+    """
+    log_path = tmp_path / "server.log"
+    env = _child_env(RESEARCH_AGENT_LOG=str(log_path), TZ="Europe/Stockholm")
+    proc = _spawn(["probe"], env)
+    _release_and_wait([proc])
+
+    line = log_path.read_text(encoding="utf-8").splitlines()[0]
+    m = re.match(r"^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3})Z INFO pid=\d+ research-agent probe before$", line)
+    assert m, f"stamp is not ISO 8601 UTC with Z: {line!r}"
+    stamp = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S.%f").replace(tzinfo=timezone.utc)
+    skew = abs((datetime.now(timezone.utc) - stamp).total_seconds())
+    assert skew < 60, f"stamp is {skew:.0f}s from UTC now: {line!r}"
 
 
 @pytest.mark.parametrize("xdg_set", [True, False], ids=["xdg-state-home", "home-fallback"])

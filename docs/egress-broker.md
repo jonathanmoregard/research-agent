@@ -2667,7 +2667,9 @@ through `WatchedFileHandler` and reopen the path after logrotate renames it. The
 in-process with `RotatingFileHandler`, and with a dozen processes sharing one file that cascaded:
 every other process kept writing into the renamed inode, saw it still over the size limit and
 rotated again, until `.3` was deleted and history with it. MCP processes from before this change
-still write and rotate `~/.cache/research-agent/server.log*`; that file is not gate evidence. Pre-fix
+still write and rotate `~/.cache/research-agent/server.log*`; that file is not gate evidence.
+Every line starts with its stamp in UTC, ISO 8601 with `Z` and milliseconds (`2026-12-05T07:45:41.623Z INFO pid=…`), so a
+window check compares across DST; lines written before this change carry local time with no offset. Pre-fix
 code logs no `egress dial` lines at all, and a process that writes the G3 protocol marker
 (`mcp_server/mcp_marker.py`) ships in the same PR as the new handler and path, so it always logs to
 the new file.
