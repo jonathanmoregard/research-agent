@@ -76,14 +76,24 @@ MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 MEM_MAX_RE = re.compile(r"^([1-9][0-9]*[KMGT]?|off|none|0)$")
 
 
-_LOG_PATH = Path(
-    os.environ.get("RESEARCH_AGENT_LOG")
-    or (Path.home() / ".cache" / "research-agent" / "server.log")
-)
+def _default_log_path() -> Path:
+    """$XDG_STATE_HOME/research-agent/server.log, else ~/.local/state/….
+
+    Not ~/.cache: processes from before the WatchedFileHandler switch still
+    rotate ~/.cache/research-agent/server.log* themselves, and a separate
+    file is what keeps them off this one.
+    """
+    xdg = os.environ.get("XDG_STATE_HOME")
+    base = Path(xdg) if xdg else Path.home() / ".local" / "state"
+    return base / "research-agent" / "server.log"
+
+
+_LOG_PATH = Path(os.environ.get("RESEARCH_AGENT_LOG") or _default_log_path())
 
 
 def _install_file_logger() -> logging.Logger:
-    """Wire a rotating file handler at ~/.cache/research-agent/server.log.
+    """Append to $XDG_STATE_HOME/research-agent/server.log (default
+    ~/.local/state/research-agent/server.log; RESEARCH_AGENT_LOG overrides).
 
     Boot timing + per-call stage timing land here so disconnect-style
     failures (CC reports MCP server died) can be triaged after the fact.
@@ -91,15 +101,20 @@ def _install_file_logger() -> logging.Logger:
     captured during the connection window — anything after the server
     binds is dropped. The file persists across server respawns and is
     safe to tail from outside any Claude Code session.
+
+    One MCP server runs per Claude Code session, all appending to this one
+    file, so no process rotates it: the old in-process RotatingFileHandler
+    cascaded (each process saw the renamed inode still over maxBytes and
+    rotated again, deleting history). WatchedFileHandler only appends
+    (O_APPEND, one write per record) and reopens the path once an external
+    logrotate has renamed or removed it.
     """
     log = logging.getLogger("research-agent")
     if getattr(log, "_ra_handler_installed", False):
         return log
     try:
         _LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        handler = logging.handlers.RotatingFileHandler(
-            _LOG_PATH, maxBytes=2 * 1024 * 1024, backupCount=3, encoding="utf-8"
-        )
+        handler = logging.handlers.WatchedFileHandler(_LOG_PATH, encoding="utf-8")
         handler.setFormatter(
             logging.Formatter(
                 "%(asctime)s.%(msecs)03d %(levelname)s pid=%(process)d %(name)s %(message)s",
