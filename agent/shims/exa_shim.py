@@ -35,6 +35,28 @@ TOOLS = [
             "properties": {
                 "query": {"type": "string", "description": "Search query"},
                 "numResults": {"type": "integer", "description": "Max results (1-100)", "default": 5},
+                "decisions": {
+                    "type": "object",
+                    "description": (
+                        "Optional Exa Decisions: typed questions answered from the top "
+                        "results' highlights (up to 20, no more than numResults). "
+                        "{questions: {<name ^[A-Za-z0-9_-]{1,64}$>: question}, "
+                        "decisionPrompt?: shared guidance}. 1-100 questions. Question "
+                        "types: {type:'noul', instructions, criteria?:{true,false}} -> "
+                        "probability the statement is true; {type:'choice', "
+                        "instructions, criteria:{option: when it applies}} (2-255 "
+                        "options); {type:'score', instructions, criteria:[levels, "
+                        "lowest first]} (2-10 levels). Max 5000 chars per question "
+                        "(name+instructions+criteria), 15000 total. A 'refusal' answer means no "
+                        "answer, not false/zero. Answers cite no sources: verify "
+                        "load-bearing ones against the results."
+                    ),
+                    "properties": {
+                        "questions": {"type": "object"},
+                        "decisionPrompt": {"type": "string"},
+                    },
+                    "required": ["questions"],
+                },
             },
             "required": ["query"],
         },
@@ -95,20 +117,174 @@ def _format_result(r: dict) -> str:
     return f"Title: {title}\nURL: {url}\nPublished: {published}\nAuthor: {author}\n\n{body}\n\n---"
 
 
+_QUESTION_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_QUESTION_KEYS = {"type", "instructions", "criteria"}
+_MAX_QUESTION_CHARS = 5000
+_MAX_TOTAL_CHARS = 15000
+
+
+def _text(value: object) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _validate_question(name: str, q: object) -> int:
+    """Check one question against Exa's DecisionQuestion schema; return its
+    name+instructions+criteria length (Exa's per-question budget)."""
+    if not _QUESTION_NAME.fullmatch(name):
+        raise RuntimeError(f"decisions: question name {name!r} must match ^[A-Za-z0-9_-]{{1,64}}$")
+    if not isinstance(q, dict) or q.get("type") not in ("noul", "choice", "score"):
+        raise RuntimeError(f"decisions.{name}: type must be one of ['noul', 'choice', 'score']")
+    extra = set(q) - _QUESTION_KEYS
+    if extra:
+        raise RuntimeError(f"decisions.{name}: unknown keys {sorted(extra)}")
+    if not _text(q.get("instructions")):
+        raise RuntimeError(f"decisions.{name}: instructions must be a non-blank string")
+    criteria = q.get("criteria")
+    if q["type"] == "noul":
+        if "criteria" in q and (
+            not isinstance(criteria, dict)
+            or set(criteria) != {"true", "false"}
+            or not all(_text(v) for v in criteria.values())
+        ):
+            raise RuntimeError(f"decisions.{name}: noul criteria, if given, must be {{true: text, false: text}}")
+        parts = list(criteria.values()) if isinstance(criteria, dict) else []
+    elif q["type"] == "choice":
+        if (
+            not isinstance(criteria, dict)
+            or not 2 <= len(criteria) <= 255
+            or not all(_text(k) and _text(v) for k, v in criteria.items())
+        ):
+            raise RuntimeError(f"decisions.{name}: choice criteria must map 2-255 option names to non-blank text")
+        parts = [*criteria.keys(), *criteria.values()]
+    else:
+        if not isinstance(criteria, list) or not 2 <= len(criteria) <= 10 or not all(_text(v) for v in criteria):
+            raise RuntimeError(f"decisions.{name}: score criteria must list 2-10 non-blank levels, lowest first")
+        parts = criteria
+    size = len(name) + len(q["instructions"]) + sum(len(p) for p in parts)
+    if size > _MAX_QUESTION_CHARS:
+        raise RuntimeError(f"decisions.{name}: name+instructions+criteria is {size} chars, max {_MAX_QUESTION_CHARS}")
+    return size
+
+
+def _validate_decisions(decisions: object) -> dict:
+    """Shape-check `decisions` locally: Exa's 400 body is never relayed (see
+    `_post`), so a bare "HTTP 400" would leave the agent guessing."""
+    if not isinstance(decisions, dict):
+        raise RuntimeError("decisions must be an object")
+    unknown = set(decisions) - {"questions", "decisionPrompt"}
+    if unknown:
+        raise RuntimeError(f"decisions: unknown keys {sorted(unknown)}")
+    questions = decisions.get("questions")
+    if not isinstance(questions, dict) or not 1 <= len(questions) <= 100:
+        raise RuntimeError("decisions.questions must be an object with 1-100 questions")
+    if "decisionPrompt" in decisions:
+        prompt = decisions["decisionPrompt"]
+        if not _text(prompt) or len(prompt) > 5000:
+            raise RuntimeError("decisions.decisionPrompt must be a non-blank string of at most 5000 chars")
+    total = sum(_validate_question(name, q) for name, q in questions.items())
+    if total > _MAX_TOTAL_CHARS:
+        raise RuntimeError(f"decisions: all questions total {total} chars, max {_MAX_TOTAL_CHARS}")
+    return decisions
+
+
+def _prob(v: object) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and 0 <= v <= 1
+
+
+def _probs_over(v: object, keys: list[str]) -> dict | None:
+    """Exa's per-option probabilities, re-keyed in our own option order; None
+    if any key is not ours or any value is not a probability."""
+    if not isinstance(v, dict) or not set(v) <= set(keys) or not all(_prob(p) for p in v.values()):
+        return None
+    return {k: v[k] for k in keys if k in v}
+
+
+def _format_answer(name: str, a: object, asked: object = None) -> str:
+    """Render one answer from the question WE sent: option names and level
+    texts come from `asked`; from Exa only the numbers are taken, each checked
+    against our options/levels. Exa's echoed text (its `choice` must name one
+    of our options; its `legend` is never shown) cannot reach the agent as a
+    normal answer. Anything off-contract, including an answer to a question
+    never asked, raises ValueError so the caller dumps it raw."""
+    if a is None:
+        return f"- {name}: missing from response (no answer - not false, not zero)"
+    kind = a.get("type") if isinstance(a, dict) else None
+    if kind == "refusal":
+        return f"- {name}: refusal (no answer - not false, not zero)"
+    if not isinstance(asked, dict) or kind != asked.get("type"):
+        raise ValueError("answer does not match a question asked")
+    if kind == "noul" and _prob(a.get("noul")):
+        return f"- {name}: noul P(true)={a['noul']}"
+    if kind == "choice":
+        options = list(asked["criteria"])
+        probs = _probs_over(a.get("probabilities"), options)
+        if a.get("choice") in options and probs is not None and _prob(a.get("confidence")):
+            return (
+                f"- {name}: choice={a['choice']} confidence={a['confidence']} "
+                f"[{', '.join(f'{k}={v}' for k, v in probs.items())}]"
+            )
+    if kind == "score":
+        levels = asked["criteria"]
+        score = a.get("score")
+        probs = _probs_over(a.get("probabilities"), [str(i) for i in range(len(levels))])
+        if (
+            isinstance(score, (int, float))
+            and not isinstance(score, bool)
+            and 0 <= score <= len(levels) - 1
+            and probs is not None
+            and _prob(a.get("confidence"))
+        ):
+            return (
+                f"- {name}: score={score}/{len(levels) - 1} confidence={a['confidence']} "
+                f"[{', '.join(f'{k}={v}' for k, v in probs.items())}] "
+                f"levels: {', '.join(f'{i}={t}' for i, t in enumerate(levels))}"
+            )
+    raise ValueError("unrecognized answer")
+
+
+def _format_decisions(body: dict, asked: dict) -> str:
+    """One line per question asked, so none vanishes. Any off-contract shape
+    degrades to a raw dump: it must never cost the agent the search results."""
+    lines = ["Decisions (aggregate over top results; no per-answer sources):"]
+    warnings = body.get("warnings")
+    for w in warnings if isinstance(warnings, list) else []:
+        code = w.get("code") if isinstance(w, dict) else w
+        if code == "DECISIONS_UNAVAILABLE":
+            lines.append("WARNING: DECISIONS_UNAVAILABLE - every answer is a refusal; a retry may answer.")
+        else:
+            lines.append(f"WARNING: {json.dumps(w)[:300]}")
+    decisions = body.get("decisions")
+    answers = decisions.get("answers") if isinstance(decisions, dict) else None
+    if not isinstance(answers, dict):
+        answers = {}
+        if decisions is not None:
+            lines.append(f"unrecognized decisions block: {json.dumps(decisions)[:500]}")
+    for name in [*asked, *(n for n in answers if n not in asked)]:
+        a = answers.get(name)
+        try:
+            lines.append(_format_answer(name, a, asked.get(name)))
+        except (AttributeError, TypeError, ValueError):
+            lines.append(f"- {name}: unrecognized answer {json.dumps(a)[:500]}")
+    return "\n".join(lines) + "\n\n---"
+
+
 def _tool_web_search_exa(args: dict) -> str:
     query = args.get("query") or ""
     num = int(args.get("numResults") or 5)
     num = max(1, min(num, 100))
-    body = _post(
-        "/search",
-        {
-            "query": query,
-            "type": "auto",
-            "numResults": num,
-            "contents": {"highlights": True},
-        },
-    )
+    payload = {
+        "query": query,
+        "type": "auto",
+        "numResults": num,
+        "contents": {"highlights": True},
+    }
+    decisions = args.get("decisions")
+    if decisions is not None:
+        payload["decisions"] = _validate_decisions(decisions)
+    body = _post("/search", payload)
     text = "\n".join(_format_result(r) for r in (body.get("results") or [])) or "(no results)"
+    if decisions is not None:
+        text = _format_decisions(body, decisions["questions"]) + "\n" + text
     return _wrap_untrusted(text)
 
 
@@ -175,7 +351,7 @@ def _handle(msg: dict) -> None:
         except Exception as e:
             _respond(
                 msg_id,
-                result={"content": [{"type": "text", "text": f"ERROR: {e}"}], "isError": True},
+                result={"content": [{"type": "text", "text": "ERROR: " + _UNTRUSTED_TAG.sub("&lt;", str(e))}], "isError": True},
             )
         return
     if msg_id is not None:
