@@ -1959,9 +1959,10 @@ def _direct_exa(prompt: str) -> tuple[bool, str]:
 
 
 # Only name parameters the guest shims actually declare, or the agent burns
-# turns on calls the schema rejects. `web_search_exa` accepts `query` and
-# `numResults` and `fullText` ONLY (agent/shims/exa_shim.py) and hardcodes
-# `type: "auto"` server-side — there is no `type` or `livecrawl` knob to
+# turns on calls the schema rejects. `web_search_exa` accepts `query`,
+# `numResults`, `fullText` and optional `decisions` ONLY
+# (agent/shims/exa_shim.py TOOLS) and hardcodes `type: "auto"` server-side
+# (_tool_web_search_exa) — there is no `type` or `livecrawl` knob to
 # set, and no `type='deep'` mode. The tavily shim implements `tavily_search`
 # ONLY; there is no `tavily_extract`, `tavily_research` or `tavily_crawl`.
 # There is no URL-fetch tool: pages are read via search full text or

@@ -111,6 +111,20 @@ def test_exa_goes_to_the_broker(broker, capsys):
     assert text.startswith('<untrusted_external_content source="exa">')
 
 
+def test_exa_decisions_refused_in_broker_mode(broker, capsys):
+    """The broker's Exa route does not forward Decisions, so a broker-mode
+    call with `decisions` must fail loudly, not return results with every
+    question silently unanswered."""
+    broker.answer("/v1/exa/search", {"results": []})
+    text, err, _ = call(exa_shim, "web_search_exa", {
+        "query": "Mailgun status",
+        "decisions": {"questions": {"acq": {"type": "noul", "instructions": "Acquired?"}}},
+    }, capsys)
+    assert err, text
+    assert "decisions" in text
+    assert broker.requests == []
+
+
 def test_tavily_goes_to_the_broker(broker, capsys):
     broker.answer("/v1/tavily/search", {"answer": "A!", "results": [
         {"title": "T", "url": "https://b.example/", "content": "c", "raw_content": ""}]})
