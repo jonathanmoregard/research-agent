@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from email.message import Message
 
 from broker import config, stopclock
-from broker.runs import RouteError, Run, log
+from broker.runs import RUN_GONE, RouteError, Run, log
 from scraper import urlpolicy
 
 # Reads the scraper's reply; render carries up to 512 KiB HTML + 256 KiB
@@ -441,11 +441,13 @@ def intercept(scraper: Scraper, run: Run, req: dict) -> dict:
     except ValueError as e:
         raise RouteError(400, f"bad action number: {e}", "bad_request") from None
     timeout_ms = _timeout(req)
-    run.spend("render")
-    run.spend_browser(len(actions), typed)
     payload = {"url": url, "actions": actions, "capture_patterns": patterns,
                "timeout_ms": timeout_ms, "run_id": run.run_id}
     _with_nav_policy(scraper, run, payload, [url])
+    # Charged once every local check has passed, right before the send: a
+    # request refused here (bad input, too large for the scraper, scraper
+    # unreadable) costs nothing.
+    run.charge("render", len(actions), typed)
     status, out = scraper.post("/intercept", payload, config.SCRAPER_TIMEOUT_S["intercept"])
     out = _ok_or_raise(status, out)
     texts: list[str] = []
@@ -477,17 +479,25 @@ def session_open(scraper: Scraper, run: Run, req: dict) -> dict:
     except ValueError as e:
         raise RouteError(400, str(e), "bad_request") from None
     timeout_ms = _timeout(req)
-    run.spend("browse")
-    run.spend_browser(1)
     payload = {"url": url, "viewport": viewport, "timeout_ms": timeout_ms,
                "run_id": run.run_id}
     _with_nav_policy(scraper, run, payload, [url])
+    run.charge("browse", 1)
     status, out = scraper.post("/session/open", payload, config.SCRAPER_TIMEOUT_S["open"])
     out = _ok_or_raise(status, out)
     sid = out.get("session_id")
     if isinstance(sid, str) and len(sid) == 16 and set(sid) <= _SID_CHARS:
+        # Published under the lock close_all retires the run under: either
+        # the run's end sees this sid, or this open sees the run ended and
+        # closes the sid itself (a DELETE can land while the open is at the
+        # scraper, and nothing would ever close it on the detached run).
         with run.lock:
-            run.sessions[sid] = viewport
+            late = run.retired
+            if not late:
+                run.sessions[sid] = viewport
+        if late:
+            _close(scraper, run, sid, time.monotonic() + config.SCRAPER_TIMEOUT_S["close"])
+            raise RouteError(401, RUN_GONE, "unauthenticated")
     _harvest(run, out, [out.get("snapshot")])
     return _strip(out)
 
@@ -527,10 +537,9 @@ def session_act(scraper: Scraper, run: Run, sid: str, req: dict, owner_of) -> di
     except ValueError as e:
         raise RouteError(400, f"bad action number: {e}", "bad_request") from None
     drags, xy = _count_targets(actions)
-    run.spend("browse")
-    run.spend_browser(len(actions), typed, drags, xy)
     payload = {"actions": actions, "run_id": run.run_id}
     _with_nav_policy(scraper, run, payload, gotos)
+    run.charge("browse", len(actions), typed, drags, xy)
     status, out = scraper.post(f"/session/{sid}/act", payload, config.SCRAPER_TIMEOUT_S["act"])
     if _session_gone(status, out):
         with run.lock:
@@ -573,25 +582,35 @@ def close_all(scraper: Scraper, run: Run, deadline: float | None = None) -> None
     timeout apiece made a retirement N closes long. A DELETE that retires
     several registrations of one run id passes one deadline to all of them
     (`Broker.deregister`), and in a drain each close is clamped to the stop
-    deadline as well (`Scraper.post`)."""
+    deadline as well (`Scraper.post`).
+
+    Marks the run retired under the same lock it takes the sids under, so
+    an open still at the scraper closes its own sid (session_open)."""
     with run.lock:
+        run.retired = True
         sids = list(run.sessions)
         run.sessions.clear()
     if deadline is None:
         deadline = time.monotonic() + config.SCRAPER_TIMEOUT_S["close"]
     for sid in sids:
-        # Best-effort by design (the scraper's idle TTL is the backstop), but
-        # not silent: a scraper that is refusing closes is worth seeing in the
-        # journal, and a silent pass here would hide it for a whole TTL. A
-        # refusal arrives either way: no answer (RouteError) or an error reply.
-        left = deadline - time.monotonic()
-        if left <= 0:
-            log(f"close_all: sid={sid} close skipped: close timeout spent")
-            continue
-        try:
-            status, out = scraper.post(f"/session/{sid}/close", {"run_id": run.run_id}, left)
-        except RouteError as e:
-            log(f"close_all: sid={sid} close failed: {e.status} {e.reason}")
-            continue
-        if not _ok(status, out) and not _session_gone(status, out):
-            log(f"close_all: sid={sid} close failed: {status} scraper_error")
+        _close(scraper, run, sid, deadline)
+
+
+def _close(scraper: Scraper, run: Run, sid: str, deadline: float) -> None:
+    """Close one session of an ended run by `deadline` (time.monotonic).
+
+    Best-effort by design (the scraper's idle TTL is the backstop), but not
+    silent: a scraper that is refusing closes is worth seeing in the
+    journal, and a silent pass here would hide it for a whole TTL. A refusal
+    arrives either way: no answer (RouteError) or an error reply."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        log(f"close_all: sid={sid} close skipped: close timeout spent")
+        return
+    try:
+        status, out = scraper.post(f"/session/{sid}/close", {"run_id": run.run_id}, left)
+    except RouteError as e:
+        log(f"close_all: sid={sid} close failed: {e.status} {e.reason}")
+        return
+    if not _ok(status, out) and not _session_gone(status, out):
+        log(f"close_all: sid={sid} close failed: {status} scraper_error")

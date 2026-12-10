@@ -30,6 +30,11 @@ def finite(v) -> bool:
         return False
 
 
+# The reply to a token whose run is not (or no longer) registered.
+RUN_GONE = ("run not registered (broker restarted or the run ended) — finish "
+            "with what you have")
+
+
 class RouteError(Exception):
     """A refusal or failure the shim shows the model as the tool result."""
 
@@ -54,7 +59,8 @@ class Run:
     created: float
     expires: float
     ledger: urlpolicy.Ledger = field(
-        default_factory=lambda: urlpolicy.Ledger(max_urls=config.LEDGER_MAX_URLS))
+        default_factory=lambda: urlpolicy.Ledger(max_urls=config.LEDGER_MAX_URLS,
+                                                 max_bytes=config.LEDGER_MAX_BYTES))
     budgets: Counter = field(default_factory=Counter)
     typed_chars: int = 0
     browser_actions: int = 0
@@ -66,23 +72,35 @@ class Run:
     # marketplace etiquette: last call time and a closed-for-run reason
     market_last: dict[str, float] = field(default_factory=dict)
     market_closed: dict[str, str] = field(default_factory=dict)
+    # Set, under `lock`, when the run ends (scraper_proxy.close_all): a
+    # session open that lands after it closes its own sid instead of
+    # publishing it on a run nothing will ever close again.
+    retired: bool = False
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
     # --- budgets ---------------------------------------------------------
     def spend(self, route: str) -> None:
-        limit = config.ROUTE_BUDGETS[route][self.depth]
-        with self.lock:
-            if self.budgets[route] >= limit:
-                raise RouteError(429, f"{route} budget for this run exhausted "
-                                      f"({limit} calls). Do not retry; work with "
-                                      "the results you have.", "budget")
-            self.budgets[route] += 1
+        self.charge(route)
 
     def spend_browser(self, actions: int, typed: int = 0, drags: int = 0,
                       xy: int = 0) -> None:
-        """Charge browser actions, typed chars and coordinate use together,
-        all or nothing, so a refused call costs nothing."""
+        self.charge(None, actions, typed, drags, xy)
+
+    def charge(self, route: str | None, actions: int = 0, typed: int = 0,
+               drags: int = 0, xy: int = 0) -> None:
+        """Charge one call of `route` (None: no call) with its browser
+        actions, typed chars and coordinate use, all or nothing: every limit
+        is checked before anything is counted, so a refused call costs
+        nothing. Charged last, after every local check, right before the
+        send (scraper_proxy), so it is the quota check concurrent requests
+        meet too."""
         with self.lock:
+            if route is not None:
+                limit = config.ROUTE_BUDGETS[route][self.depth]
+                if self.budgets[route] >= limit:
+                    raise RouteError(429, f"{route} budget for this run exhausted "
+                                          f"({limit} calls). Do not retry; work with "
+                                          "the results you have.", "budget")
             if self.browser_actions + actions > config.BROWSER_ACTIONS[self.depth]:
                 raise RouteError(429, "browser-action budget for this run exhausted "
                                       f"({config.BROWSER_ACTIONS[self.depth]} actions)",
@@ -100,6 +118,8 @@ class Run:
                          f"({config.MAX_XY_TARGETS_PER_RUN}); target elements by "
                          "{ref:'eN'} from the snapshot (or a CSS selector) instead",
                     "xy_targets")
+            if route is not None:
+                self.budgets[route] += 1
             self.browser_actions += actions
             self.typed_chars += typed
             self.drags += drags

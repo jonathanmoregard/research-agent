@@ -67,17 +67,34 @@ def pace(ctx: upstream.Ctx, market: str, name: str) -> None:
     """Reserve this call's send time, MARKETPLACE_MIN_INTERVAL_S after the
     last reservation, and wait for it. Called right before the send, so
     nothing the route does first (an OAuth mint) eats into the interval. A
-    refusal that closed the marketplace during the wait still stops it."""
+    refusal that closed the marketplace during the wait still stops it.
+
+    A reservation stands for a send, so a call that will not send holds
+    none: one whose send time falls past the route's deadline (in a drain,
+    the stop's cut) is refused at once, before anything is reserved, and
+    one refused after its wait gives its slot back. Otherwise a refused
+    call pushed the next real one a full interval later."""
     run = ctx.run
     with run.lock:
         last = run.market_last.get(market)
-        wait = 0.0 if last is None else config.MARKETPLACE_MIN_INTERVAL_S - (ctx.clock() - last)
-        run.market_last[market] = ctx.clock() + max(0.0, wait)
+        now = ctx.clock()
+        wait = 0.0 if last is None else max(0.0, config.MARKETPLACE_MIN_INTERVAL_S - (now - last))
+        if ctx.deadline - (now + wait) <= upstream.SEND_MARGIN_S:
+            raise ctx.out_of_time()
+        slot = now + wait
+        run.market_last[market] = slot
     if wait > 0:
-        # Never past the route's deadline (in a drain, the stop deadline):
-        # the send after it is then refused as a timeout, not made late.
-        ctx.sleep(min(wait, max(0.0, ctx.deadline - ctx.clock())))
-        _refuse_if_closed(ctx, market, name)
+        ctx.sleep(wait)   # ends SEND_MARGIN_S or more before the deadline
+        try:
+            _refuse_if_closed(ctx, market, name)
+        except RouteError:
+            with run.lock:
+                if run.market_last.get(market) == slot:   # no later reservation
+                    if last is None:
+                        run.market_last.pop(market, None)
+                    else:
+                        run.market_last[market] = last
+            raise
 
 
 def etiquette(ctx: upstream.Ctx, market: str, name: str) -> None:
@@ -294,6 +311,10 @@ def _ebay_mint(ctx: upstream.Ctx) -> tuple[str, float]:
                                 "scope": EBAY_SCOPE}).encode("ascii"),
         cap_s=config.OAUTH_MINT_TIMEOUT_S)
     if status >= 400:
+        # A quota or policy refusal of the mint closes eBay for the run like
+        # one of the search (the legacy shim did the same): otherwise every
+        # later search mints again into the same refusal.
+        close_on_refusal(ctx, "ebay", status)
         raise RouteError(502, f"eBay auth HTTP {status}", "upstream", upstream_status=status)
     tok = upstream.parse_json("eBay auth", data)
     access = tok.get("access_token") if isinstance(tok, dict) else None

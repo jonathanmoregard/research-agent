@@ -64,11 +64,21 @@ MAX_DRAGS_PER_RUN = 10
 MAX_XY_TARGETS_PER_RUN = 30
 
 # --- ledger ------------------------------------------------------------------
-# Worst legitimate feed: 2000 links x 150 renders/acts (deep) = 300 000 plus
-# search results. ~100 B/URL -> ~40 MB per run; MemoryMax=1G covers two VM
-# slots. No per-host cap: a single-host shopping run legitimately exceeds
-# 20 000 URLs (advisor pass, 2026-10-04).
+# Two caps, a count and the stored URL text; at either the ledger is full
+# (fail closed). Worst legitimate feed: 2000 links x 150 renders/acts (deep)
+# = 300 000 plus search results, ~120 B of text each (~36 MB), inside both.
+# The text cap is what bounds a link farm: a URL may be MAX_URL_LEN (4096)
+# long, and the count alone let 400 000 of them hold 1.7 GiB (review round
+# 5, measured). Worst case per run, documented and tested
+# (tests/test_broker.py): LEDGER_MAX_BYTES of text plus
+# LEDGER_URL_OVERHEAD_B (set slot, list slot, str header; measured 90-220 B)
+# for each of LEDGER_MAX_URLS = 96 MiB + 98 MiB, ~194 MiB; two VM slots
+# ~388 MiB, under half of the unit's MemoryMax=1G. No per-host cap: a
+# single-host shopping run legitimately exceeds 20 000 URLs (advisor pass,
+# 2026-10-04).
 LEDGER_MAX_URLS = 400_000
+LEDGER_MAX_BYTES = 96 * 1024 * 1024
+LEDGER_URL_OVERHEAD_B = 256
 # How many ledger URLs travel to the scraper with each intercept/open/act.
 NAV_POLICY_MAX_URLS = 20_000
 
@@ -180,5 +190,6 @@ DRAIN_RUNS_BUDGET_S = 150.0
 # finishes instead of being cut.
 STOP_BUDGET_S = 360.0
 STOP_REPLY_GRACE_S = 2.0
-# The final state write (temp file, fsync, rename; §2.5 caps) after the join.
+# The final state write (temp file, fsync, rename; §2.5 caps) after the join,
+# waited for no longer than this (server._save).
 STOP_RESERVE_S = 15.0

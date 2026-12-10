@@ -42,12 +42,17 @@ Lifecycle (docs/egress-broker.md §12.2). Code is a pinned store path
          request still waiting there is cut with `503 broker stopping`;
       1. persist the run registry to $STATE_DIRECTORY at once, before any
          waiting, so a SIGKILL at TimeoutStopSec leaves state at most one
-         drain stale instead of gone;
+         drain stale instead of gone. The write is waited for until the
+         deadline and no longer (`_save`): storage stalled in it holds
+         neither the drain nor the exit;
       2. stop accepting at once (systemd keeps queueing on the held
          sockets, so nothing is refused);
       3. finish in-flight requests, joined until the deadline;
-      4. persist again, then exit 0. TimeoutStopSec covers STOP_BUDGET_S +
-         STOP_RESERVE_S, so this write always runs.
+      4. persist again, waited for no longer than STOP_RESERVE_S, then exit
+         0. TimeoutStopSec covers STOP_BUDGET_S + STOP_RESERVE_S, so this
+         write always runs.
+  A DELETE after a drain's first write saves again before it replies, so a
+  revoked run never comes back from runs.json (`_persist_revocation`).
 """
 from __future__ import annotations
 
@@ -79,7 +84,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E40
 
 from broker import (  # noqa: E402
     config, marketplaces, scraper_proxy, search, stopclock, trademark, upstream)
-from broker.runs import Registry, RouteError, Run, finite, log  # noqa: E402
+from broker.runs import RUN_GONE, Registry, RouteError, Run, finite, log  # noqa: E402
 from scraper import urlpolicy  # noqa: E402
 
 KEYED_ROUTES = {
@@ -133,6 +138,14 @@ class Broker:
         # the serve-out counts, never published after the count.
         self.stopping = False
         self._admission = threading.Lock()
+        # State saves (save_state). `_state_seq` numbers each snapshot as it
+        # is taken; `_state_settled` is the newest one that decided what
+        # runs.json holds (written, or removed by a failed revocation). An
+        # older snapshot finishing late never replaces a newer one. Only the
+        # counters and the rename happen under the lock, never the write.
+        self._state_lock = threading.Lock()
+        self._state_seq = 0
+        self._state_settled = 0
         self._sems = {name: threading.BoundedSemaphore(config.UPSTREAM_CONCURRENCY)
                       for name in list(config.ROUTE_BUDGETS)}
 
@@ -157,9 +170,7 @@ class Broker:
         token = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else ""
         run = self.registry.lookup(token) if token else None
         if run is None:
-            return 401, {"status": "error", "error": (
-                "run not registered (broker restarted or the run ended) — finish "
-                "with what you have")}, None, "unauthenticated"
+            return 401, {"status": "error", "error": RUN_GONE}, None, "unauthenticated"
         if body is None:
             return 400, {"status": "error", "error": "bad json"}, run, "bad_request"
         try:
@@ -174,7 +185,7 @@ class Broker:
             ctx = upstream.Ctx(run=run, creds=self.creds, transport=self.transport,
                                deadline=self.stop.until(
                                    time.monotonic() + config.KEYED_ROUTE_DEADLINE_S),
-                               sleep=self.sleep)
+                               sleep=self.sleep, stop=self.stop)
             return self._limited(name, lambda: fn(ctx, body))
         sp, sc = scraper_proxy, self.scraper
         if path == "/v1/scraper/render":
@@ -291,7 +302,32 @@ class Broker:
         # attempt registers the id again, and retiring each with a close
         # timeout of its own made one DELETE several closes long.
         deadline = time.monotonic() + config.SCRAPER_TIMEOUT_S["close"]
-        return [self._retire(run, deadline) for run in self.registry.by_run_id(run_id)]
+        runs = self.registry.by_run_id(run_id)
+        for run in runs:
+            self.registry.remove(run)
+        if runs:
+            self._persist_revocation()
+        return [self._retire(run, deadline) for run in runs]
+
+    def _persist_revocation(self) -> None:
+        """A DELETE is a revocation, and it must survive a restart: once a
+        drain has saved state, the saved runs.json still names the run, and
+        a failed final save would leave the successor adopting the revoked
+        token. So save again now, before the DELETE replies; if that save
+        fails, remove the saved state instead (the successor loses runs,
+        never gains a revoked token). Nothing is on disk outside a drain, so
+        this writes only once one has begun. Bounded like every drain wait;
+        a save still stalled at its bound finishes on its own, and being the
+        newer snapshot it still replaces the older one."""
+        if not self.state_dir:
+            return
+        # Read without `_state_lock`: a save stalled in its rename holds it.
+        # The run left the registry before this read, so a snapshot that
+        # still named it was numbered before it, and is seen here.
+        if self._state_seq == 0 and not os.path.exists(os.path.join(self.state_dir, STATE_FILE)):
+            return
+        _save(self, self.stop.until(time.monotonic() + config.STOP_RESERVE_S),
+              fail_closed=True)
 
     def _retire(self, run: Run, deadline: float | None = None) -> dict:
         self.registry.remove(run)
@@ -308,9 +344,61 @@ class Broker:
             self._retire(run)
 
     # --- restart-safe state -----------------------------------------------------
-    def save_state(self) -> None:
+    def save_state(self, fail_closed: bool = False) -> None:
+        """Write the registry to runs.json atomically (temp file, fsync,
+        rename). The snapshot is numbered under `_state_lock`, and a save
+        renames only if no newer snapshot has settled the file meanwhile, so
+        a stalled save that finishes late cannot publish stale state. Raises
+        OSError if the write fails; with `fail_closed` the saved state is
+        then removed instead (a revocation that could not be saved)."""
         if not self.state_dir:
             return
+        path = os.path.join(self.state_dir, STATE_FILE)
+        with self._state_lock:
+            self._state_seq += 1
+            seq = self._state_seq
+            runs = self._snapshot()
+        try:
+            self._write(path, runs, seq)
+        except OSError:
+            if fail_closed:
+                self._drop_state(path, seq)
+            raise
+
+    def _drop_state(self, path: str, seq: int) -> None:
+        with self._state_lock:
+            if seq < self._state_settled:
+                return          # a newer snapshot already settled the file
+            self._state_settled = seq
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                return
+        log("state removed: a revocation could not be saved, so the successor "
+            "starts without runs rather than with a revoked one")
+
+    def _write(self, path: str, runs: list[dict], seq: int) -> None:
+        fd, tmp = tempfile.mkstemp(dir=self.state_dir, prefix=".runs.")  # 0600
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"version": STATE_VERSION, "runs": runs}, f)
+                f.flush()
+                os.fsync(f.fileno())
+            with self._state_lock:
+                stale = seq < self._state_settled
+                if not stale:
+                    os.replace(tmp, path)
+                    self._state_settled = seq
+        except BaseException:
+            _unlink_quietly(tmp)
+            raise
+        if stale:
+            _unlink_quietly(tmp)
+            log(f"state save superseded: snapshot {seq} is older than the saved one")
+            return
+        log(f"state saved: {len(runs)} run(s)")
+
+    def _snapshot(self) -> list[dict]:
         runs = []
         mono = time.monotonic()
         for run in self.registry.all():
@@ -331,13 +419,7 @@ class Broker:
                     # successor rebuilds them on its own clock reading.
                     "market_last_age": {m: mono - t for m, t in run.market_last.items()},
                 })
-        fd, tmp = tempfile.mkstemp(dir=self.state_dir, prefix=".runs.")  # 0600
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"version": STATE_VERSION, "runs": runs}, f)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, os.path.join(self.state_dir, STATE_FILE))
-        log(f"state saved: {len(runs)} run(s)")
+        return runs
 
     def load_state(self) -> None:
         if not self.state_dir:
@@ -381,7 +463,7 @@ class Broker:
                 run.market_last = {str(m): mono - float(age)
                                    for m, age in (r.get("market_last_age") or {}).items()
                                    if math.isfinite(float(age))}
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, OverflowError):
                 continue
             self.registry.adopt(run)
             loaded += 1
@@ -706,8 +788,9 @@ def serve(app: Broker, socks: dict[str, socket.socket]) -> int:
     # starts from here, ends by it (§12.2 step 4).
     app.begin_stop()
     # Persist next: a SIGKILL must cost at most the drain's progress, never
-    # the registry.
-    _save(app)
+    # the registry. Waited for until the deadline and no longer: storage
+    # stalled in this write must not hold the drain (review round 5).
+    _save(app, app.stop.deadline)
     # SIGTERM is a STOP, never a handover (§12.2). Under store-pinned code a
     # code change reaches us as SIGHUP (`reloadIfChanged`); a SIGTERM means
     # the unit is going away (code⁻¹ removed it), an operator stop, or host
@@ -738,16 +821,50 @@ def serve(app: Broker, socks: dict[str, socket.socket]) -> int:
     left = sum(s.join_requests(app.stop.deadline) for s in servers)
     if left:
         log(f"drain: abandoned {left} request(s) still running at the stop deadline")
-    _save(app)                # the handover includes work finished during the drain
+    # The handover includes work finished during the drain. Inside
+    # STOP_RESERVE_S, never past the deadline plus that reserve, which is
+    # what TimeoutStopSec covers.
+    _save(app, min(time.monotonic(), app.stop.deadline) + config.STOP_RESERVE_S)
     log("drained, exiting")
     return 0
 
 
-def _save(app: Broker) -> None:
+def _save(app: Broker, deadline: float | None = None, fail_closed: bool = False) -> bool:
+    """One state save, waited for until `deadline` (time.monotonic; None:
+    unbounded). The write runs on a daemon thread, so a save stalled in
+    storage holds neither the drain nor the exit; it may still finish
+    later, and save_state's ordering keeps it from replacing a newer
+    snapshot. True if it completed. A failure is logged, never raised: a
+    full disk must not stop the drain."""
+    done = threading.Event()
+    failed: list[BaseException] = []
+
+    def work() -> None:
+        try:
+            app.save_state(fail_closed=fail_closed)
+        except Exception as e:  # reported below, on the waiting thread
+            failed.append(e)
+        finally:
+            done.set()
+
+    threading.Thread(target=work, name="state-save", daemon=True).start()
+    if not done.wait(None if deadline is None else max(0.0, deadline - time.monotonic())):
+        log("state save not finished by its deadline (storage stalled?); it finishes "
+            "on its own if it can")
+        return False
+    if failed:
+        log(f"state save failed: {type(failed[0]).__name__}")
+        return False
+    return True
+
+
+def _unlink_quietly(path: str) -> None:
     try:
-        app.save_state()
-    except OSError as e:  # a full disk must not stop the drain
-        log(f"state save failed: {type(e).__name__}")
+        os.unlink(path)
+    # A temp file that cannot be removed is litter in the state directory:
+    # load_state reads only runs.json, so it is never mistaken for state.
+    except OSError:  # arftl-allow: swallowed-exception
+        pass
 
 
 def _serve_runs_out(app: Broker) -> None:

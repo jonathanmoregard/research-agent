@@ -388,7 +388,10 @@ def test_route_deadline_bounds_the_upstream_timeout(env):
 
 # --- marketplace etiquette ---------------------------------------------------------
 
-def test_marketplace_budget_and_refusal_close(env):
+def test_marketplace_budget_and_refusal_close(env, monkeypatch):
+    # The env's sleep does not advance the clock, so paced reservations would
+    # pile up past the route deadline; this test is about the budget.
+    monkeypatch.setattr(config, "MARKETPLACE_MIN_INTERVAL_S", 0.0)
     tok = env.register()
     _all_routes(env, tok)
     for _ in range(config.ROUTE_BUDGETS["tradera"]["normal"] - 1):
@@ -1717,10 +1720,12 @@ def test_every_request_wait_ends_at_the_stop_cut(env, monkeypatch):
     for name, (_out, elapsed) in results.items():
         assert elapsed <= budget - grace + SLACK, (name, f"{elapsed:.2f}s", results)
     assert set(results) == set(calls), results
-    for name in ("slot", "capability", "post"):
+    # Round 5 (ClvdO): the keyed route too, which used to answer `502 Exa
+    # timeout` here although the stop's cut was what ended it.
+    for name in ("slot", "capability", "post", "keyed"):
         (status, reply), _ = results[name]
         assert (status, reply.get("error", "")[:15]) == (503, "broker stopping"), (name, reply)
-    assert results["keyed"][0][0] == 502 and max(seen_timeouts) <= budget - grace, seen_timeouts
+    assert max(seen_timeouts) <= budget - grace, seen_timeouts
     assert results["delete"][0][0] == 200
 
 
@@ -1784,17 +1789,382 @@ def test_a_wait_begun_before_the_signal_ends_before_the_cut():
         assert wait < cut, (name, wait, cut)
 
 
+# --- review round 5 (PR 54, CodeRabbit on b2b2b26) ----------------------------------
+
 def test_a_pacing_wait_never_runs_past_the_route_deadline(env):
     """A marketplace's pacing wait is one of the waits the stop deadline
-    clamps (through the route deadline): it ends there, and the send after
-    it is refused as a timeout instead of going out late."""
+    clamps (through the route deadline). Round 5 (Clvco): a send that cannot
+    go out before that deadline is refused at once as a timeout, without
+    waiting, and leaves no reservation behind (it used to wait 0.5 s and
+    keep one): a fresh call two seconds after the last REAL send must not
+    wait for the one that never went out."""
     tok = env.register()
     run = env.app.registry.lookup(tok)
-    run.market_last["tradera"] = 100.0      # a send just now: 2 s to wait
+    run.market_last["tradera"] = 100.0      # the last real send
     slept: list[float] = []
     ctx = server.upstream.Ctx(run=run, creds=dict(CREDS), transport=env.transport,
                               deadline=100.5, sleep=slept.append, clock=lambda: 100.0)
     with pytest.raises(server.RouteError) as e:
         marketplaces.tradera_search(ctx, {"query": "a"})
-    assert e.value.status == 504 and slept == [0.5], (e.value.status, slept)
-    assert env.transport.calls == []
+    assert e.value.status == 504 and env.transport.calls == [] and slept == []
+    assert run.market_last["tradera"] == 100.0
+    slept2: list[float] = []
+    ctx2 = server.upstream.Ctx(run=run, creds=dict(CREDS), transport=env.transport,
+                               deadline=200.0, sleep=slept2.append, clock=lambda: 102.0)
+    marketplaces.pace(ctx2, "tradera", "Tradera")
+    assert slept2 == [], f"a call 2 s after the last send waited {slept2}"
+
+
+def test_a_pace_refused_by_a_close_during_its_wait_gives_its_slot_back(env):
+    """Clvco, the same class: the wait ended in a refusal (the marketplace
+    closed meanwhile), so nothing was sent and the slot is released."""
+    tok = env.register()
+    run = env.app.registry.lookup(tok)
+    run.market_last["tradera"] = 100.0
+
+    def sleep(s):
+        with run.lock:
+            run.market_closed["tradera"] = "API answered HTTP 429"
+
+    ctx = server.upstream.Ctx(run=run, creds=dict(CREDS), transport=env.transport,
+                              deadline=200.0, sleep=sleep, clock=lambda: 100.0)
+    with pytest.raises(server.RouteError):
+        marketplaces.pace(ctx, "tradera", "Tradera")
+    assert run.market_last["tradera"] == 100.0
+
+
+@pytest.mark.parametrize("status", [403, 429])
+def test_an_ebay_mint_refusal_closes_ebay_for_the_run(env, status):
+    """Clvcw. The legacy shim closed eBay on a 403/429 from the token mint
+    too; the broker closed it only on the search's own answer, so every
+    later search minted again."""
+    env.transport.answers[marketplaces.EBAY_TOKEN_URL] = (status, {"error": "rate"})
+    tok = env.register()
+    s1, _ = env.vm(tok, "/v1/ebay/search", {"query": "lamp"})
+    s2, r2 = env.vm(tok, "/v1/ebay/search", {"query": "lamp"})
+    mints = [c for c in env.transport.calls if c["url"] == marketplaces.EBAY_TOKEN_URL]
+    assert s1 == 502 and len(mints) == 1, (s1, len(mints))
+    assert s2 == 429 and "no further requests" in r2["error"], (s2, r2)
+
+
+def test_an_ebay_mint_failure_that_is_not_a_refusal_leaves_ebay_open(env):
+    env.transport.answers[marketplaces.EBAY_TOKEN_URL] = (500, {"error": "oops"})
+    tok = env.register()
+    env.vm(tok, "/v1/ebay/search", {"query": "lamp"})
+    env.vm(tok, "/v1/ebay/search", {"query": "lamp"})
+    mints = [c for c in env.transport.calls if c["url"] == marketplaces.EBAY_TOKEN_URL]
+    assert len(mints) == 2
+
+
+HUGE = 10 ** 400                            # valid JSON; beyond float range
+
+
+@pytest.mark.parametrize("route,body", [
+    ("/v1/scraper/render", {"url": "https://shop.example/", "timeout_ms": HUGE}),
+    ("/v1/scraper/intercept", {"url": "https://shop.example/", "timeout_ms": HUGE}),
+    ("/v1/scraper/intercept", {"url": "https://shop.example/", "actions": [
+        {"type": "wait_for_timeout_ms", "ms": HUGE}]}),
+    ("/v1/scraper/session/open", {"url": "https://shop.example/", "timeout_ms": HUGE}),
+])
+def test_a_number_beyond_float_range_is_a_json_400(env, route, body):
+    """Clvcy. `urlpolicy._number` let OverflowError out of math.isfinite
+    and float(); handle_vm catches RouteError only, so no reply was sent."""
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    status, reply = env.vm(tok, route, body)
+    assert status == 400 and reply["status"] == "error", reply
+
+
+@pytest.mark.parametrize("action", [
+    {"type": "scroll", "dy": HUGE},
+    {"type": "wait_ms", "ms": HUGE},
+    {"type": "click", "target": {"x": HUGE, "y": 1}},
+    {"type": "click", "target": {"x": 1, "y": 1}, "timeout_ms": HUGE},
+    {"type": "drag", "from": {"ref": "e1"}, "to": {"ref": "e2"}, "steps": HUGE},
+    {"type": "drag", "from": {"ref": "e1"}, "to": {"ref": "e2"}, "hold_ms": HUGE},
+])
+def test_an_act_number_beyond_float_range_is_a_json_400(env, action):
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    status, reply = env.vm(tok, s + "/act", {"actions": [action]})
+    assert status == 400 and reply["status"] == "error", reply
+
+
+@pytest.mark.parametrize("snap", [
+    lambda: urlpolicy.snap_choice(HUGE, urlpolicy.WAIT_STEPS, "ms"),
+    lambda: urlpolicy.snap_dy(-HUGE),
+    lambda: urlpolicy.snap_xy(HUGE, 0, dict(urlpolicy.DEFAULT_VIEWPORT)),
+])
+def test_every_number_snapper_refuses_an_overflow_as_a_value_error(snap):
+    """The scraper's own validators call the same snappers (defence in
+    depth) and catch ValueError, so the sweep is at the source."""
+    with pytest.raises(ValueError):
+        snap()
+
+
+@pytest.mark.parametrize("action", [{"type": "scroll"}, {"type": "wait_ms"},
+                                    {"type": "scroll", "dy": None}])
+def test_an_action_missing_its_number_is_a_json_400(env, action):
+    """ClvdG. normalize_session_actions indexed `dy` / `ms` and a KeyError
+    escaped handle_vm."""
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    env.scraper.requests.clear()
+    status, reply = env.vm(tok, s + "/act", {"actions": [action]})
+    assert status == 400 and reply["status"] == "error", reply
+    assert not [p for p, *_ in env.scraper.requests if p.endswith("/act")]
+
+
+def test_a_zero_scroll_and_the_shortest_wait_are_still_accepted(env):
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    assert env.vm(tok, s + "/act", {"actions": [{"type": "scroll", "dy": 0},
+                                                {"type": "wait_ms", "ms": 1}]})[0] == 200
+
+
+def _act_too_big_for_main(env):
+    as_main_scraper(env.scraper)            # the skew window: 64 KiB body cap
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    big = [{"type": "click", "target": {"selector": "#" + "x" * 3300}} for _ in range(20)]
+    return tok, s, big
+
+
+def test_an_act_the_broker_refuses_locally_is_not_charged(env):
+    """Clvc4. The act was charged (1 call, 20 actions) before the body-cap
+    check refused it, so a few refused acts spent most of a run's budget."""
+    tok, s, big = _act_too_big_for_main(env)
+    run = env.app.registry.lookup(tok)
+    before = (run.budgets["browse"], run.browser_actions)
+    env.scraper.requests.clear()
+    status, _ = env.vm(tok, s + "/act", {"actions": big})
+    assert status == 400 and not [p for p, *_ in env.scraper.requests if p.endswith("/act")]
+    assert (run.budgets["browse"], run.browser_actions) == before
+
+
+def test_an_intercept_the_broker_refuses_locally_is_not_charged(env):
+    as_main_scraper(env.scraper)
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    run = env.app.registry.lookup(tok)
+    actions = [{"type": "click", "selector": "#" + "x" * 2100} for _ in range(32)]
+    status, _ = env.vm(tok, "/v1/scraper/intercept",
+                       {"url": "https://shop.example/", "actions": actions})
+    assert status == 400
+    assert (run.budgets["render"], run.browser_actions) == (0, 0)
+
+
+def test_an_act_refused_by_the_action_budget_charges_no_call(env):
+    """Clvc4, the same class: the call budget was charged and then the
+    browser-action budget refused, so the refused call still cost a call."""
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    run = env.app.registry.lookup(tok)
+    run.browser_actions = config.BROWSER_ACTIONS["normal"]
+    before = run.budgets["browse"]
+    status, reply = env.vm(tok, s + "/act", {"actions": [{"type": "click",
+                                                           "target": {"ref": "e1"}}]})
+    assert status == 429 and reply["error"].startswith("browser-action budget"), reply
+    assert run.budgets["browse"] == before
+
+
+def test_an_open_that_lands_after_its_run_retired_is_closed(env):
+    """ClvdB. The DELETE snapshotted the run's sessions while the open was
+    at the scraper; the open then published its sid on the detached run, and
+    nothing ever closed it."""
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    sid = "ab" * 8
+    env.scraper.replies["/session/open"] = (200, {"status": "ok", "session_id": sid,
+                                                  "final_url": "https://shop.example/",
+                                                  "snapshot": "", "links": []})
+    env.scraper.delays["/session/open"] = 0.6
+    out = {}
+    t = threading.Thread(target=lambda: out.update(
+        open=env.vm(tok, "/v1/scraper/session/open", {"url": "https://shop.example/"})))
+    t.start()
+    time.sleep(0.2)                         # the open is at the scraper
+    assert env.app.handle_admin("DELETE", f"/admin/runs/{RUN_A}", {})[0] == 200
+    t.join(5)
+    closes = [p for p, *_ in env.scraper.requests if p.endswith(f"{sid}/close")]
+    assert closes, "the late session was never closed"
+    status, reply = out["open"]
+    assert status != 200 and "session_id" not in reply, out
+
+
+def test_a_keyed_call_cut_by_the_stop_answers_broker_stopping(env, monkeypatch):
+    """ClvdO. The drain clamps a keyed route's deadline to the cut; a call
+    ended there is the stop's doing and says so, like every scraper route."""
+    tok = env.register()
+
+    def silent(method, url, headers, body, timeout, impersonate):
+        time.sleep(timeout)
+        raise server.upstream.TransportError("timeout")
+
+    env.app.transport = silent
+    _stop_soon(env, monkeypatch, budget=1.0, grace=0.2)
+    status, reply = env.vm(tok, "/v1/exa/search", {"query": "x"})
+    assert (status, reply.get("error", "")[:15]) == (503, "broker stopping"), reply
+
+
+def test_a_keyed_timeout_on_its_own_deadline_stays_an_upstream_error(env, monkeypatch):
+    """The other side of ClvdO: outside a drain a timeout is the API's."""
+    tok = env.register()
+    monkeypatch.setattr(config, "KEYED_ROUTE_DEADLINE_S", 0.8)
+
+    def silent(method, url, headers, body, timeout, impersonate):
+        time.sleep(timeout)
+        raise server.upstream.TransportError("timeout")
+
+    env.app.transport = silent
+    status, reply = env.vm(tok, "/v1/exa/search", {"query": "x"})
+    assert (status, reply["error"]) == (502, "Exa timeout"), reply
+
+
+def test_a_deleted_run_stays_revoked_after_a_failed_final_save(env, monkeypatch):
+    """B1/B2. The drain's first snapshot names the run; the DELETE revokes
+    it; the final snapshot fails (ENOSPC). The successor must not adopt the
+    revoked token from the first snapshot."""
+    tok = env.register()
+    server._save(env.app)                   # the drain's first snapshot
+    assert env.app.handle_admin("DELETE", f"/admin/runs/{RUN_A}", {})[0] == 200
+    assert env.app.registry.lookup(tok) is None
+
+    def enospc(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(server.tempfile, "mkstemp", enospc)
+    server._save(env.app)                   # the final snapshot fails (logged)
+    monkeypatch.undo()
+    succ = server.Broker(dict(CREDS), transport=env.transport, scraper=env.app.scraper,
+                         registry=Registry(), state_dir=str(env.tmp), sleep=lambda s: None)
+    succ.load_state()
+    assert succ.registry.lookup(tok) is None
+
+
+def test_a_revocation_that_cannot_be_saved_removes_the_saved_state(env, monkeypatch):
+    """B1/B2 when the DELETE's own save fails too: the successor loses the
+    runs (fail closed), never gains a revoked token."""
+    tok = env.register()
+    keep = env.register(run_id=RUN_B)
+    server._save(env.app)
+
+    def enospc(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(server.tempfile, "mkstemp", enospc)
+    assert env.app.handle_admin("DELETE", f"/admin/runs/{RUN_A}", {})[0] == 200
+    monkeypatch.undo()
+    succ = server.Broker(dict(CREDS), transport=env.transport, scraper=env.app.scraper,
+                         registry=Registry(), state_dir=str(env.tmp), sleep=lambda s: None)
+    succ.load_state()
+    assert succ.registry.lookup(tok) is None
+    assert env.app.registry.lookup(keep) is not None   # the live run is untouched
+
+
+def test_a_delete_before_any_save_writes_nothing(env):
+    """Outside a drain nothing is on disk, so a DELETE costs no write."""
+    env.register()
+    env.app.handle_admin("DELETE", f"/admin/runs/{RUN_A}", {})
+    assert not (env.tmp / server.STATE_FILE).exists()
+
+
+def test_a_stale_snapshot_never_replaces_a_newer_one(env, monkeypatch):
+    """ClvdX's other half. A save abandoned at the deadline may still finish
+    later; it must not publish its older snapshot over a newer one."""
+    tok = env.register()
+    real_fdopen = os.fdopen
+    entered, release = threading.Event(), threading.Event()
+
+    def stalled_fdopen(fd, *a, **kw):
+        if not entered.is_set():
+            entered.set()
+            release.wait(10)                # the first save's storage stalls
+        return real_fdopen(fd, *a, **kw)
+
+    monkeypatch.setattr(server.os, "fdopen", stalled_fdopen)
+    first = threading.Thread(target=env.app.save_state)
+    first.start()
+    assert entered.wait(5)
+    env.app.registry.remove(env.app.registry.lookup(tok))
+    env.app.save_state()                    # the newer snapshot: no runs
+    release.set()
+    first.join(5)
+    saved = json.loads((env.tmp / server.STATE_FILE).read_text())
+    assert saved["runs"] == [], "an older snapshot replaced a newer one"
+    assert [p.name for p in env.tmp.iterdir() if p.name.startswith(".runs.")] == []
+
+
+def test_a_bounded_save_returns_by_its_deadline(env, monkeypatch):
+    real_fdopen = os.fdopen
+    release = threading.Event()
+
+    def stalled_fdopen(fd, *a, **kw):
+        release.wait(10)
+        return real_fdopen(fd, *a, **kw)
+
+    monkeypatch.setattr(server.os, "fdopen", stalled_fdopen)
+    env.register()
+    t0 = time.monotonic()
+    try:
+        assert server._save(env.app, time.monotonic() + 0.3) is False
+        assert time.monotonic() - t0 < 0.3 + SLACK
+    finally:
+        release.set()
+
+
+# Ledger memory (Clvcm). MemoryMax=1G covers two VM slots (docs §2.5); the
+# two runs' ledgers may take at most half of it, the rest is request
+# buffers and the interpreter.
+LEDGER_SHARE = 2 ** 30 // 4
+
+
+def _long_urls(start: int, n: int, length: int = urlpolicy.MAX_URL_LEN) -> list[str]:
+    head = "https://farm.example/"
+    return [head + str(i).rjust(length - len(head), "a") for i in range(start, start + n)]
+
+
+def test_a_link_farm_of_maximum_length_urls_fills_the_ledger_within_its_share():
+    """A page family serving 2000 maximum-length links per render filled
+    the ledger by count only: ~4.6 KB per URL, 1.7 GiB at 400 000 URLs."""
+    import tracemalloc
+    from broker.runs import Run
+    run = Run(run_id=RUN_A, token_hash="h", depth="deep", provider="claude",
+              created=0.0, expires=1e18)
+    tracemalloc.start()
+    try:
+        base = tracemalloc.get_traced_memory()[0]
+        retained, i = 0, 0
+        while not run.ledger.full and retained <= LEDGER_SHARE:
+            run.harvest(_long_urls(i, urlpolicy.MAX_URLS_PER_TEXT))
+            i += urlpolicy.MAX_URLS_PER_TEXT
+            retained = tracemalloc.get_traced_memory()[0] - base
+    finally:
+        tracemalloc.stop()
+    assert run.ledger.full and retained <= LEDGER_SHARE, (
+        f"{len(run.ledger)} URLs retain {retained / 2**20:.0f} MiB, ledger full: "
+        f"{run.ledger.full}")
+
+
+def test_the_ledger_bound_covers_two_slots_inside_the_share():
+    """The documented worst case: every URL's text up to LEDGER_MAX_BYTES
+    plus LEDGER_URL_OVERHEAD_B for each of LEDGER_MAX_URLS, per run."""
+    per_run = config.LEDGER_MAX_BYTES + config.LEDGER_MAX_URLS * config.LEDGER_URL_OVERHEAD_B
+    assert 2 * per_run <= 2 * LEDGER_SHARE
+
+
+@pytest.mark.parametrize("length", [40, 250, urlpolicy.MAX_URL_LEN])
+def test_the_per_url_overhead_the_bound_assumes_holds(length):
+    """Per URL, beyond its text. urlsplit's lru_cache holds a constant ~128
+    recent results (1.5 MB at maximum length), not a per-URL cost, so it is
+    filled before measuring."""
+    import tracemalloc
+    urlpolicy.Ledger().add_urls(_long_urls(10 ** 6, 512, length))
+    led = urlpolicy.Ledger()
+    urls = _long_urls(0, 20_000 if length < 1000 else 4000, length)
+    tracemalloc.start()
+    try:
+        base = tracemalloc.get_traced_memory()[0]
+        led.add_urls(urls)
+        retained = tracemalloc.get_traced_memory()[0] - base
+    finally:
+        tracemalloc.stop()
+    overhead = (retained - led.text_bytes) / len(led)
+    assert overhead <= config.LEDGER_URL_OVERHEAD_B, overhead

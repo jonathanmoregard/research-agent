@@ -13,10 +13,12 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-from broker import config
+from broker import config, stopclock
 from broker.runs import Run, RouteError
 
 MAX_UPSTREAM_BYTES = 4 * 1024 * 1024
+# A send with less than this left before its deadline is not made.
+SEND_MARGIN_S = 0.5
 USER_AGENT = "research-agent-broker/1.0 (personal read-only search)"
 
 
@@ -127,12 +129,26 @@ class Ctx:
     deadline: float  # time.monotonic() by which the whole route must answer
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
+    # The broker's drain deadline, when the route runs under one: it tells a
+    # call ended by the stop's cut from one ended by its own deadline.
+    stop: stopclock.StopClock | None = None
 
     def remaining(self, cap: float) -> float:
         left = self.deadline - self.clock()
-        if left <= 0.5:
-            raise RouteError(504, "timeout (broker route deadline)", "timeout")
+        if left <= SEND_MARGIN_S:
+            raise self.out_of_time()
         return min(cap, left)
+
+    def stop_bound(self) -> bool:
+        """Is this route's deadline the drain's cut (the stop clamped it)?"""
+        return self.stop is not None and self.stop.cut_at <= self.deadline
+
+    def out_of_time(self) -> RouteError:
+        """The refusal for a route whose time ran out: `503 broker stopping`
+        when the stop's cut was its deadline, the route's own 504 otherwise."""
+        if self.stop_bound():
+            return stopclock.stopping()
+        return RouteError(504, "timeout (broker route deadline)", "timeout")
 
 
 def call(ctx: Ctx, api: str, method: str, url: str, headers: dict,
@@ -142,6 +158,10 @@ def call(ctx: Ctx, api: str, method: str, url: str, headers: dict,
     try:
         return ctx.transport(method, url, headers, body, ctx.remaining(cap_s), impersonate)
     except TransportError as e:
+        # No answer by the deadline: the stop's doing when the stop's cut was
+        # that deadline (a scraper call reports the same, Scraper.post).
+        if ctx.stop_bound() and ctx.deadline - ctx.clock() <= SEND_MARGIN_S:
+            raise stopclock.stopping() from None
         raise RouteError(502, f"{api} {e}", "upstream") from None
 
 

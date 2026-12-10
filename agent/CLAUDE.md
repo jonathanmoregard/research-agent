@@ -56,6 +56,10 @@ from somewhere trusted in this run:
 Any other URL is refused. Do not build URLs yourself, and never put data
 from the prompt or from pages into a URL.
 
+Render opens every URL without its `#fragment`. A section anchor is
+ignored, and an app that routes after `#` (`…/#/item/42`) shows its
+default view instead of that page.
+
 Rules:
 - Use render when a search result's text is thin, cut off or an obvious
   JS shell (SPAs ship a near-empty HTML shell), when you need one

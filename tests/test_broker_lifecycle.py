@@ -691,3 +691,38 @@ def test_a_terminal_stop_with_every_wait_stalled_ends_by_its_deadline(tmp_path):
         assert "abandon" not in err, err
     finally:
         rig.close()
+
+
+def test_a_stalled_first_snapshot_does_not_hold_the_stop_past_its_deadline(tmp_path):
+    """Round 5 (PR 54, ClvdX). The drain's first state write ran on the
+    signal loop with no bound: storage stalled in it held the whole stop,
+    deadline and all. The write is now waited for until the deadline and no
+    longer. A scratch copy stalls the FIRST save only (a write or fsync that
+    hangs); the later saves are normal."""
+    budget, stall = 1.0, 4.0
+    rig = Rig(tmp_path, delay=0.1, config={
+        "STOP_BUDGET_S": budget, "STOP_REPLY_GRACE_S": 0.2, "DRAIN_RUNS_BUDGET_S": 0.5})
+    srv = rig.code / "broker" / "server.py"
+    text = srv.read_text()
+    anchor = "        fd, tmp = tempfile.mkstemp(dir=self.state_dir, prefix=\".runs.\")  # 0600\n"
+    assert anchor in text
+    srv.write_text(text.replace(anchor, (
+        "        if not getattr(self, '_t_stalled', False):\n"
+        f"            self._t_stalled = True; time.sleep({stall})\n") + anchor))
+    try:
+        p = rig.start()
+        assert rig.admin_call("GET", "/admin/health")[0] == 200
+        t0 = time.monotonic()
+        p.send_signal(signal.SIGTERM)
+        try:
+            p.wait(stall + 10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            raise
+        took = time.monotonic() - t0
+        err = p.stderr.read()
+        assert p.returncode == 0, err
+        assert took <= budget + 1.0, f"stop took {took:.1f}s against a {budget}s deadline: {err}"
+        assert "state save not finished by its deadline" in err, err
+    finally:
+        rig.close()

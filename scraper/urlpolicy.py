@@ -418,30 +418,38 @@ def relative_targets(paths: list[str], final_url: str,
 class Ledger:
     """URLs one research run has legitimately seen.
 
-    `max_urls` caps the total (None = unbounded). At the cap new URLs are
+    `max_urls` caps the count and `max_bytes` the stored URL text (None =
+    unbounded): a count alone let maximum-length URLs (MAX_URL_LEN each)
+    hold forty times the memory of ordinary ones. At either cap new URLs are
     dropped and `full` is set; later fetches of unseen URLs are refused with
-    reason `ledger_full` (fail closed).
+    reason `ledger_full` (fail closed). `text_bytes` is the stored text, one byte
+    per character (normalized URLs are ASCII).
     """
 
     urls: set[str] = field(default_factory=set)
     max_urls: int | None = None
+    max_bytes: int | None = None
     full: bool = False
+    text_bytes: int = 0
     _order: list[str] = field(default_factory=list, repr=False)
 
     def __post_init__(self) -> None:
         if self.urls and not self._order:
             self._order = list(self.urls)
+        self.text_bytes = sum(len(u) for u in self.urls)
 
     def add_url(self, url: str) -> bool:
         """Record one URL; True if it was new and fit under the cap."""
         norm = normalize(url)
         if not norm or norm in self.urls:
             return False
-        if self.max_urls is not None and len(self.urls) >= self.max_urls:
+        if (self.max_urls is not None and len(self.urls) >= self.max_urls) or \
+                (self.max_bytes is not None and self.text_bytes + len(norm) > self.max_bytes):
             self.full = True
             return False
         self.urls.add(norm)
         self._order.append(norm)
+        self.text_bytes += len(norm)
         return True
 
     def add_urls(self, urls) -> int:
@@ -521,9 +529,19 @@ HOLD_STEPS: tuple[int, ...] = (0, 250, 500, 1000, 2000)
 
 
 def _number(v, what: str) -> float:
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+    """A finite number as a float, else ValueError. A missing field (None),
+    NaN, +/-Infinity and an integer beyond float range (JSON accepts
+    10**400, and math.isfinite and float() raise OverflowError on it) are
+    all ValueError, the one exception every caller turns into a 400."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise ValueError(f"{what} must be a number")
-    return float(v)
+    try:
+        x = float(v)
+    except OverflowError:
+        raise ValueError(f"{what} must be a number") from None
+    if not math.isfinite(x):
+        raise ValueError(f"{what} must be a number")
+    return x
 
 
 def snap_choice(v, choices: tuple[int, ...], what: str) -> int:
@@ -586,10 +604,12 @@ def normalize_session_actions(actions: list, viewport: dict) -> list:
         for key in ("target", "from", "to"):
             if key in a:
                 a[key] = _snap_target(a[key], viewport)
+        # .get: a missing required number is a ValueError (a 400), never a
+        # KeyError escaping the caller's handler.
         if t == "scroll":
-            a["dy"] = snap_dy(a["dy"])
+            a["dy"] = snap_dy(a.get("dy"))
         elif t == "wait_ms":
-            a["ms"] = snap_choice(a["ms"], WAIT_STEPS, "ms")
+            a["ms"] = snap_choice(a.get("ms"), WAIT_STEPS, "ms")
         elif t == "drag":
             a["steps"] = snap_choice(a.get("steps", 10), DRAG_STEPS, "steps")
             a["hold_ms"] = snap_choice(a.get("hold_ms", 0), HOLD_STEPS, "hold_ms")
