@@ -85,6 +85,10 @@ KEYED_UPSTREAM_TIMEOUT_S = 30.0
 OAUTH_MINT_TIMEOUT_S = 10.0
 KEYED_ROUTE_DEADLINE_S = 35.0
 SHIM_KEYED_TIMEOUT_S = 45.0
+# How long a request waits for one of its route's UPSTREAM_CONCURRENCY slots
+# before `503 busy`. A keyed route's deadline already runs during this wait; a
+# scraper route's HTTP wait starts after it, so the drain below counts it.
+ROUTE_SLOT_WAIT_S = 35.0
 # Scraper routes: broker -> scraper HTTP timeout per endpoint.
 SCRAPER_TIMEOUT_S = {
     "render": 100.0,
@@ -133,12 +137,13 @@ DRAIN_READ_GRACE_S = 2.0
 # shutdown wait up to this long while runs are registered, and refuse new
 # registrations (`503 stopping`) meanwhile.
 #
-# Under the broker unit's `TimeoutStopSec`, 335 s since nixos-config#444
-# (5a3645a), set in nixos-config modules/nixos/research-broker.nix. That
-# number is derived from this file: the unit asserts at evaluation that it
-# covers this budget + DRAIN_READ_GRACE_S + SCRAPER_HEALTH_TIMEOUT_S + the
-# longest SCRAPER_TIMEOUT_S route + 15 s for the two state writes, and
-# nixos-config overlays/source-mcp-servers.nix reads those constants from
+# Under the broker unit's `TimeoutStopSec`, set in nixos-config
+# modules/nixos/research-broker.nix. That number is derived from this file:
+# it must cover this budget + DRAIN_READ_GRACE_S + ROUTE_SLOT_WAIT_S +
+# SCRAPER_HEALTH_TIMEOUT_S + the longest SCRAPER_TIMEOUT_S route + 15 s for
+# the two state writes = 370 s, the most one request taken just before the
+# budget ends can add (§12.2 step 4). The unit asserts that at evaluation,
+# and nixos-config overlays/source-mcp-servers.nix reads those constants from
 # here, so keep each one a plain `NAME = <seconds>` line. Overshooting the
 # stop timeout would cost the registry handover this drain exists to protect.
 #

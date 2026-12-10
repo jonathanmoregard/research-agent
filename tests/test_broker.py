@@ -454,7 +454,7 @@ def test_a_hung_session_close_cannot_block_the_registry_save(env):
     """A sweep stuck closing sessions must not be able to delay `save_state()`.
 
     `sweep()` deregisters every expired run, and each deregister closes that
-    run's scraper sessions at up to `SCRAPER_TIMEOUT_S["close"]` = 135 s apiece
+    run's scraper sessions in up to `SCRAPER_TIMEOUT_S["close"]` = 135 s per run
     against a hung scraper. §12.2's drain contract is to persist the registry at
     ONCE on a signal, so a sweep in flight must not hold that write up — which is
     only true because `Registry` and `Run` carry their own locks and the sweep
@@ -1400,6 +1400,30 @@ def test_run_end_logs_a_close_the_scraper_answers_with_an_error(env, capsys):
     capsys.readouterr()
     env.app.deregister(RUN_A)
     assert f"sid={'ab' * 8} close failed: 502" in capsys.readouterr().err
+
+
+def test_retiring_a_run_closes_all_its_sessions_within_one_close_timeout(env, monkeypatch, capsys):
+    """A retirement's tail must fit the terminal stop's one-route term.
+
+    A DELETE that empties the registry ends the serve-out, and `server_close()`
+    then joins it while `close_all` runs. Closing a run's sessions one after
+    another at a full `SCRAPER_TIMEOUT_S["close"]` apiece made that tail N
+    closes long (2 x 135 s at MAX_SESSIONS_PER_RUN), past `TimeoutStopSec`.
+    All of a run's closes share one close timeout; one the budget no longer
+    covers is logged, not sent (the scraper's idle TTL reaps the session).
+    """
+    monkeypatch.setitem(config.SCRAPER_TIMEOUT_S, "close", 1.0)
+    tok = env.register(prompt_urls=["https://x.example/"])
+    _open_session(env, tok, sid="ab" * 8)
+    _open_session(env, tok, sid="cd" * 8)
+    env.scraper.delays["/session/close"] = 3.0   # a hung scraper
+    capsys.readouterr()
+    started = time.monotonic()
+    env.app.deregister(RUN_A)
+    elapsed = time.monotonic() - started
+    assert elapsed < 1.5, f"two closes took {elapsed:.1f}s against a 1.0s close timeout"
+    err = capsys.readouterr().err
+    assert err.count("close failed") + err.count("close skipped") == 2, err
 
 
 def test_a_screenshot_observation_feeds_the_ledger(env):

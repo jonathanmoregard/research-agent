@@ -184,7 +184,7 @@ class Broker:
 
     def _limited(self, name: str, fn):
         sem = self._sems[name]
-        if not sem.acquire(timeout=config.KEYED_ROUTE_DEADLINE_S):
+        if not sem.acquire(timeout=config.ROUTE_SLOT_WAIT_S):
             raise RouteError(503, f"{name}: broker busy, retry shortly", "busy")
         try:
             return fn()
@@ -580,10 +580,10 @@ def _sweep_loop(app: Broker) -> None:
     """TTL sweeps, deliberately OFF the loop that reads the signal fd.
 
     A sweep deregisters every expired run, and each deregister closes that run's
-    scraper sessions (`deregister` -> `close_all`) at up to
-    `SCRAPER_TIMEOUT_S["close"]` = 135 s apiece against a hung scraper. Running that
+    scraper sessions (`deregister` -> `close_all`) in up to
+    `SCRAPER_TIMEOUT_S["close"]` = 135 s per run against a hung scraper. Running that
     inline on the signal loop meant a SIGTERM arriving mid-sweep was not even READ
-    for minutes: two stuck closes (270 s) plus the serve-out exceed `TimeoutStopSec`, so the drain's
+    for minutes: two expired runs' closes (270 s) plus the serve-out exceed `TimeoutStopSec`, so the drain's
     "persist at once" (§12.2) never ran and systemd SIGKILLed the broker with no
     handover file — losing the registry the switchover window depends on. This is the
     same latency the wakeup fd above was introduced to kill; the sweep was a second

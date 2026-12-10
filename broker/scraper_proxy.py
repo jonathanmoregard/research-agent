@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -428,18 +429,26 @@ def session_op(scraper: Scraper, run: Run, sid: str, op: str, req: dict, owner_o
 
 
 def close_all(scraper: Scraper, run: Run) -> None:
-    """Run end: close the run's sessions (the scraper's idle TTL is the backstop)."""
+    """Run end: close the run's sessions (the scraper's idle TTL is the backstop).
+
+    All of them share ONE `SCRAPER_TIMEOUT_S["close"]`: a retirement can be
+    the request a terminal stop joins last (§12.2 step 4), and closing N
+    sessions at a full timeout apiece made its tail N closes long."""
     with run.lock:
         sids = list(run.sessions)
         run.sessions.clear()
+    deadline = time.monotonic() + config.SCRAPER_TIMEOUT_S["close"]
     for sid in sids:
         # Best-effort by design (the scraper's idle TTL is the backstop), but
         # not silent: a scraper that is refusing closes is worth seeing in the
         # journal, and a silent pass here would hide it for a whole TTL. A
         # refusal arrives either way: no answer (RouteError) or an error reply.
+        left = deadline - time.monotonic()
+        if left <= 0:
+            log(f"close_all: sid={sid} close skipped: close timeout spent")
+            continue
         try:
-            status, out = scraper.post(f"/session/{sid}/close", {"run_id": run.run_id},
-                                       config.SCRAPER_TIMEOUT_S["close"])
+            status, out = scraper.post(f"/session/{sid}/close", {"run_id": run.run_id}, left)
         except RouteError as e:
             log(f"close_all: sid={sid} close failed: {e.status} {e.reason}")
             continue

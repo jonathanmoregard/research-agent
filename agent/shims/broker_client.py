@@ -28,7 +28,8 @@ SCRAPER_TIMEOUT_S = {
     "close": 150.0,
 }
 # §12.2: a request that lands in a broker reload queues in the systemd-held
-# backlog for the drain (TimeoutStopSec=210) plus the new process's start.
+# backlog for the drain (<= 205 s plus the state writes, §12.2 step 4) plus
+# the new process's start.
 # That is latency, never an error.
 RELOAD_ALLOWANCE_S = 220.0
 MAX_REPLY_BYTES = 8 * 1024 * 1024
