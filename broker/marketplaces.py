@@ -74,7 +74,9 @@ def pace(ctx: upstream.Ctx, market: str, name: str) -> None:
         wait = 0.0 if last is None else config.MARKETPLACE_MIN_INTERVAL_S - (ctx.clock() - last)
         run.market_last[market] = ctx.clock() + max(0.0, wait)
     if wait > 0:
-        ctx.sleep(wait)
+        # Never past the route's deadline (in a drain, the stop deadline):
+        # the send after it is then refused as a timeout, not made late.
+        ctx.sleep(min(wait, max(0.0, ctx.deadline - ctx.clock())))
         _refuse_if_closed(ctx, market, name)
 
 

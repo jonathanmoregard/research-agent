@@ -87,9 +87,11 @@ KEYED_ROUTE_DEADLINE_S = 35.0
 SHIM_KEYED_TIMEOUT_S = 45.0
 # How long a request waits for one of its route's UPSTREAM_CONCURRENCY slots
 # before `503 busy`. A keyed route's deadline already runs during this wait; a
-# scraper route's HTTP wait starts after it, so the drain below counts it.
+# scraper route's HTTP wait starts after it. In a drain the stop deadline
+# below clamps both.
 ROUTE_SLOT_WAIT_S = 35.0
-# Scraper routes: broker -> scraper HTTP timeout per endpoint.
+# Scraper routes: broker -> scraper HTTP timeout per endpoint, for the whole
+# exchange (connect, send, every byte of the reply), not per socket operation.
 SCRAPER_TIMEOUT_S = {
     "render": 100.0,
     "intercept": 100.0,
@@ -101,8 +103,14 @@ SCRAPER_TIMEOUT_S = {
 }
 # Reading the scraper's capability (GET /health, once per scraper
 # incarnation) before an open/act/intercept: it fits inside the shim's
-# margin over the scraper wait (tests/test_broker.py).
+# margin over the scraper wait (tests/test_broker.py). One read is in flight
+# at a time, and every request that needs the capability meanwhile takes its
+# answer (scraper_proxy.Scraper.capability), so a request waits for one read,
+# never a queue of them.
 SCRAPER_HEALTH_TIMEOUT_S = 3.0
+# A failed read is remembered this long: requests meanwhile get `502 scraper
+# unavailable` at once instead of each waiting out a read of their own.
+SCRAPER_HEALTH_FAILURE_TTL_S = 2.0
 # What the shims wait for the broker (mirrored in agent/shims; tested).
 SHIM_SCRAPER_TIMEOUT_S = {
     "render": 115.0,
@@ -135,17 +143,8 @@ DRAIN_READ_GRACE_S = 2.0
 # session still to go. So on SIGTERM the broker keeps SERVING until the
 # registry empties. The cost, accepted: `systemctl restart` and host
 # shutdown wait up to this long while runs are registered, and refuse new
-# registrations (`503 stopping`) meanwhile.
-#
-# Under the broker unit's `TimeoutStopSec`, set in nixos-config
-# modules/nixos/research-broker.nix. That number is derived from this file:
-# it must cover this budget + DRAIN_READ_GRACE_S + ROUTE_SLOT_WAIT_S +
-# SCRAPER_HEALTH_TIMEOUT_S + the longest SCRAPER_TIMEOUT_S route + 15 s for
-# the two state writes = 370 s, the most one request taken just before the
-# budget ends can add (§12.2 step 4). The unit asserts that at evaluation,
-# and nixos-config overlays/source-mcp-servers.nix reads those constants from
-# here, so keep each one a plain `NAME = <seconds>` line. Overshooting the
-# stop timeout would cost the registry handover this drain exists to protect.
+# registrations (`503 stopping`) meanwhile. It runs inside STOP_BUDGET_S
+# below, which also bounds it.
 #
 # It is a bound, not a guarantee. A research call can outlast any budget
 # (Lakera 429 throttling alone makes multi-minute scans ordinary), so the
@@ -153,3 +152,33 @@ DRAIN_READ_GRACE_S = 2.0
 # BEFORE code⁻¹; this is the safety net that makes the remaining case a
 # logged, counted drop instead of a silent one.
 DRAIN_RUNS_BUDGET_S = 150.0
+
+# --- the stop deadline (§12.2 step 4) ----------------------------------------------
+# A drain (SIGTERM, or a SIGHUP handover) fixes ONE deadline, STOP_BUDGET_S
+# after the signal, and the broker enforces it itself, the way Go's
+# http.Server.Shutdown(ctx) or a Kubernetes grace period does. Every wait a
+# request starts once the drain has begun ends by the deadline less
+# STOP_REPLY_GRACE_S: the route slot, the capability read, each scraper call
+# (a wall-clock bound on the whole exchange), a keyed route, a DELETE's
+# closes. A request still waiting there is cut with `503 broker stopping`,
+# and the reply grace lets it write that answer before the join gives up at
+# the deadline. A wait begun before the signal ends within its own timeout,
+# each of which is shorter than the deadline (tests/test_broker.py). The
+# final state write follows the join, inside STOP_RESERVE_S.
+#
+# So the broker unit's `TimeoutStopSec` (nixos-config
+# modules/nixos/research-broker.nix) must be at least
+# STOP_BUDGET_S + STOP_RESERVE_S = 375 s. The unit asserts that at
+# evaluation, reading these two lines (overlays/source-mcp-servers.nix), so
+# keep each a plain `NAME = <seconds>` line. No other constant enters it: a
+# wait added later is clamped by construction and cannot outgrow the stop
+# timeout, which a hand-kept sum of timeouts did in four review rounds.
+#
+# The size is a choice, not a bound anything depends on: the serve-out
+# (150 s) plus one act taken as it ends (2 s read grace, 35 s slot wait, 3 s
+# capability read, 165 s act) and its reply grace fit, so that act normally
+# finishes instead of being cut.
+STOP_BUDGET_S = 360.0
+STOP_REPLY_GRACE_S = 2.0
+# The final state write (temp file, fsync, rename; §2.5 caps) after the join.
+STOP_RESERVE_S = 15.0

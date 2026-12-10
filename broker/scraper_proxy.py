@@ -12,15 +12,18 @@ passes here first (docs/egress-broker.md §0.1, §3):
 """
 from __future__ import annotations
 
+import http.client
 import json
+import math
 import re
+import socket
 import threading
 import time
-import urllib.error
-import urllib.request
-from dataclasses import dataclass
+import urllib.parse
+from dataclasses import dataclass, field
+from email.message import Message
 
-from broker import config
+from broker import config, stopclock
 from broker.runs import RouteError, Run, log
 from scraper import urlpolicy
 
@@ -67,6 +70,71 @@ def parse_capability(health) -> Capability | None:
     return Capability(nav_gate=True, body_max=cap, boot_id=boot)
 
 
+class _DeadlineSocket(socket.socket):
+    """A TCP socket whose every connect, send and receive ends by ONE
+    wall-clock deadline: each operation gets what is left of it as its
+    timeout. urllib's `timeout` bounds each socket operation on its own, so
+    a peer trickling its reply held a call far past it (review round 4: a
+    /health sending its 16 bytes 0.15 s apart held a 0.3 s read for 2.4 s)."""
+
+    deadline = math.inf
+
+    def _arm(self) -> None:
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("deadline passed")
+        self.settimeout(left)
+
+    def connect(self, address) -> None:
+        self._arm()
+        super().connect(address)
+
+    def recv(self, *args, **kwargs):
+        self._arm()
+        return super().recv(*args, **kwargs)
+
+    def recv_into(self, *args, **kwargs):
+        self._arm()
+        return super().recv_into(*args, **kwargs)
+
+    def send(self, *args, **kwargs):
+        self._arm()
+        return super().send(*args, **kwargs)
+
+    def sendall(self, *args, **kwargs):
+        self._arm()   # since 3.5 one timeout bounds the whole sendall
+        return super().sendall(*args, **kwargs)
+
+
+class _Connection(http.client.HTTPConnection):
+    """Plain HTTP to the fixed loopback scraper, on a _DeadlineSocket."""
+
+    def __init__(self, host: str, port: int, deadline: float):
+        super().__init__(host, port)
+        self._deadline = deadline
+
+    def connect(self) -> None:
+        family = socket.AF_INET6 if ":" in self.host else socket.AF_INET
+        sock = _DeadlineSocket(family, socket.SOCK_STREAM)
+        sock.deadline = self._deadline
+        try:
+            sock.connect((self.host, self.port))
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+@dataclass
+class _Flight:
+    """One /health read in progress, and the answer every waiter takes."""
+
+    gen: int
+    done: threading.Event = field(default_factory=threading.Event)
+    cap: Capability | None = None
+
+
 class Scraper:
     """HTTP client for the scraper API (host loopback hostfwd)."""
 
@@ -74,38 +142,114 @@ class Scraper:
                  token_file: str = config.SCRAPER_TOKEN_FILE):
         self.base = base
         self.token_file = token_file
-        self._cap: Capability | None = None
+        # The broker's drain deadline (server.Broker sets its own); never
+        # started here, so a bare client clamps nothing.
+        self.stop = stopclock.StopClock()
+        # Guards the four fields below; no I/O happens under it.
         self._cap_lock = threading.Lock()
+        self._cap: Capability | None = None
+        self._gen = 0                    # bumped whenever the cached cap is dropped
+        self._flight: _Flight | None = None
+        self._failed_until = 0.0         # time.monotonic(); a failed read is remembered
+
+    def _exchange(self, method: str, path: str, body: bytes | None, headers: dict,
+                  timeout_s: float, limit: int) -> tuple[int, Message, bytes]:
+        """One HTTP exchange, all of it inside min(timeout_s, the stop cut).
+        No answer is OSError / http.client.HTTPException; a stop cut already
+        come is RouteError `stopping`, and nothing is sent."""
+        if self.stop.cut():
+            raise stopclock.stopping()
+        deadline = self.stop.until(time.monotonic() + timeout_s)
+        url = urllib.parse.urlsplit(self.base)
+        conn = _Connection(url.hostname or "127.0.0.1", url.port or 80, deadline)
+        try:
+            conn.request(method, path, body=body, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, resp.headers, resp.read(limit)
+        finally:
+            conn.close()
 
     def capability(self) -> Capability:
         """The scraper's capability, read once per incarnation: dropped when
         a reply names another boot (or none) and on a connection failure.
-        Unreadable means RouteError 502, never a guess (§12.4)."""
+        Unreadable means RouteError 502, never a guess (§12.4).
+
+        Single-flight: one /health read at a time, made outside the lock, and
+        every request that needs the capability meanwhile takes its answer.
+        Reading under the lock queued them instead, each behind the last
+        one's read (review round 4: an act waited out eight stalled reads).
+        A failed read is remembered for SCRAPER_HEALTH_FAILURE_TTL_S."""
         with self._cap_lock:
-            if self._cap is None:
-                try:
-                    with urllib.request.urlopen(  # nosec B310 - fixed http://127.0.0.1 base  # arftl-allow: suppression-marker
-                            self.base + "/health", timeout=config.SCRAPER_HEALTH_TIMEOUT_S) as resp:
-                        cap = parse_capability(json.loads(resp.read(64 * 1024)))
-                except (urllib.error.URLError, OSError, TimeoutError, ValueError):
-                    cap = None   # unreachable or not JSON: unknown, refused just below
+            if self._cap is not None:
+                return self._cap
+            if time.monotonic() < self._failed_until:
+                raise RouteError(502, "scraper unavailable", "scraper_down")
+            flight = self._flight
+            lead = flight is None
+            if flight is None:
+                flight = self._flight = _Flight(self._gen)
+        if lead:
+            self._lead(flight)
+        else:
+            flight.done.wait(self.stop.left(config.SCRAPER_HEALTH_TIMEOUT_S))
+        if flight.cap is None:
+            if self.stop.cut():
+                raise stopclock.stopping()
+            raise RouteError(502, "scraper unavailable", "scraper_down")
+        return flight.cap
+
+    def _lead(self, flight: _Flight) -> None:
+        cap = None
+        try:
+            cap = self._read_health()
+        finally:
+            with self._cap_lock:
+                self._flight = None
+                flight.cap = cap
                 if cap is None:
-                    log("scraper capability=unknown")
-                    raise RouteError(502, "scraper unavailable", "scraper_down")
-                log("scraper nav-gate=absent" if not cap.nav_gate else
-                    f"scraper nav-gate=present policy-body-max={cap.body_max}")
-                self._cap = cap
-            return self._cap
+                    if not self.stop.cut():
+                        self._failed_until = time.monotonic() + config.SCRAPER_HEALTH_FAILURE_TTL_S
+                elif flight.gen == self._gen:
+                    # Dropped while the read was out (a reply named another
+                    # boot): the answer serves its waiters, never the cache.
+                    self._cap = cap
+            flight.done.set()
+        if cap is None:
+            if not self.stop.cut():
+                log("scraper capability=unknown")
+            return
+        log("scraper nav-gate=absent" if not cap.nav_gate else
+            f"scraper nav-gate=present policy-body-max={cap.body_max}")
+
+    def _read_health(self) -> Capability | None:
+        """GET /health, parsed closed; None if unreadable or unknown."""
+        try:
+            status, _headers, raw = self._exchange(
+                "GET", "/health", None, {}, config.SCRAPER_HEALTH_TIMEOUT_S, 64 * 1024)
+        except (OSError, http.client.HTTPException):
+            return None   # unreachable: unknown, refused by the caller
+        if status != 200:
+            return None
+        try:
+            return parse_capability(json.loads(raw))
+        except ValueError:
+            return None   # not JSON: unknown
+
+    def _drop(self) -> None:
+        """Drop the cached capability (caller holds _cap_lock)."""
+        self._cap = None
+        self._gen += 1
 
     def forget_capability(self) -> None:
         """Drop the cached capability; the next request reads /health again."""
         with self._cap_lock:
-            self._cap = None
+            self._drop()
+            self._failed_until = 0.0
 
     def _saw(self, boot: str | None) -> None:
         with self._cap_lock:
             if self._cap is not None and (boot or "") != self._cap.boot_id:
-                self._cap = None
+                self._drop()
 
     def _token(self) -> str:
         # Re-read per request: the host rotates it on demand.
@@ -119,25 +263,18 @@ class Scraper:
         token = self._token()
         if not token:
             raise RouteError(502, "scraper unavailable (no bearer)", "scraper_down")
-        req = urllib.request.Request(
-            self.base + path, data=json.dumps(payload).encode("utf-8"), method="POST",
-            headers={"Content-Type": "application/json",
-                     "Authorization": f"Bearer {token}"})
         try:
-            # B310 warns about urlopen with a caller-influenced scheme. The URL
-            # here is built from a hardcoded http://127.0.0.1 base plus a fixed
-            # route path, so file:// and friends are unreachable by construction;
-            # the model never supplies any part of it.
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # nosec B310 - fixed http://127.0.0.1 base  # arftl-allow: suppression-marker
-                status, raw = resp.status, resp.read(MAX_SCRAPER_REPLY_BYTES + 1)
-                self._saw(resp.headers.get("X-Scraper-Boot"))
-        except urllib.error.HTTPError as e:
-            status, raw = e.code, e.read(4096)
-            self._saw(e.headers.get("X-Scraper-Boot"))
-        except (urllib.error.URLError, OSError, TimeoutError):
+            status, headers, raw = self._exchange(
+                "POST", path, json.dumps(payload).encode("utf-8"),
+                {"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
+                timeout_s, MAX_SCRAPER_REPLY_BYTES + 1)
+        except (OSError, http.client.HTTPException):
+            if self.stop.cut():
+                raise stopclock.stopping() from None
             with self._cap_lock:
-                self._cap = None   # it may come back as another incarnation
+                self._drop()   # it may come back as another incarnation
             raise RouteError(502, "scraper unavailable", "scraper_down") from None
+        self._saw(headers.get("X-Scraper-Boot"))
         if len(raw) > MAX_SCRAPER_REPLY_BYTES:
             raise RouteError(502, "scraper response too large", "scraper_error")
         try:
@@ -428,16 +565,20 @@ def session_op(scraper: Scraper, run: Run, sid: str, op: str, req: dict, owner_o
     return _strip(out)
 
 
-def close_all(scraper: Scraper, run: Run) -> None:
+def close_all(scraper: Scraper, run: Run, deadline: float | None = None) -> None:
     """Run end: close the run's sessions (the scraper's idle TTL is the backstop).
 
-    All of them share ONE `SCRAPER_TIMEOUT_S["close"]`: a retirement can be
-    the request a terminal stop joins last (§12.2 step 4), and closing N
-    sessions at a full timeout apiece made its tail N closes long."""
+    All of them share ONE close deadline (time.monotonic), by default
+    `SCRAPER_TIMEOUT_S["close"]` from now: closing N sessions at a full
+    timeout apiece made a retirement N closes long. A DELETE that retires
+    several registrations of one run id passes one deadline to all of them
+    (`Broker.deregister`), and in a drain each close is clamped to the stop
+    deadline as well (`Scraper.post`)."""
     with run.lock:
         sids = list(run.sessions)
         run.sessions.clear()
-    deadline = time.monotonic() + config.SCRAPER_TIMEOUT_S["close"]
+    if deadline is None:
+        deadline = time.monotonic() + config.SCRAPER_TIMEOUT_S["close"]
     for sid in sids:
         # Best-effort by design (the scraper's idle TTL is the backstop), but
         # not silent: a scraper that is refusing closes is worth seeing in the

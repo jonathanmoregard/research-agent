@@ -1493,3 +1493,308 @@ def test_credentials_and_tokens_are_redacted_by_the_vm_listener(env, capsys):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# --- review round 4 (PR 54): one enforced stop deadline -------------------------------
+#
+# The terminal stop used to be bounded by a hand-kept sum of per-step socket
+# timeouts, and every review round found a term it missed. Now SIGTERM fixes
+# one deadline and every wait in the drain is clamped to it (§12.2 step 4).
+# Timeouts below are scaled-down stand-ins for the production values.
+
+T = 0.3          # stands in for SCRAPER_HEALTH_TIMEOUT_S (3 s)
+SLACK = 0.4
+
+
+def test_requests_queued_on_a_capability_read_share_it(env, monkeypatch):
+    """Round 4 finding 1. `capability()` read /health while holding the lock
+    every open/act/intercept queues on, and cached no failure, so 4 intercepts
+    and 3 opens ahead of an act made the act wait out 8 stalled reads. One read
+    is in flight at a time and every waiter takes its answer."""
+    monkeypatch.setattr(config, "SCRAPER_HEALTH_TIMEOUT_S", T)
+    tok = env.register(prompt_urls=["https://shop.example/", "https://spa.example/"])
+    s = _open(env, tok)                     # healthy read, capability cached
+    env.scraper.replies["/intercept"] = (200, {
+        "status": "ok", "requested_url": "https://spa.example/",
+        "final_url": "https://spa.example/", "captured": [], "links": []})
+    handler = env.scraper.RequestHandlerClass
+    orig_get = handler.do_GET
+    seen = {"n": 0}
+    count_lock = threading.Lock()
+
+    def do_get(self):
+        with count_lock:
+            seen["n"] += 1
+            k = seen["n"]
+        if k <= 7:
+            time.sleep(1.0)                 # the broker gives up at T: no answer
+            return
+        orig_get(self)
+
+    monkeypatch.setattr(handler, "do_GET", do_get)
+    env.app.scraper.forget_capability()     # what a failed post or a new boot does
+    results: dict[str, tuple[int, float]] = {}
+
+    def call(name, path, body):
+        t0 = time.monotonic()
+        status, _reply = env.vm(tok, path, body)
+        results[name] = (status, time.monotonic() - t0)
+
+    jobs = [(f"intercept{i}", "/v1/scraper/intercept",
+             {"url": "https://spa.example/", "capture_patterns": ["/api"]}) for i in range(4)]
+    jobs += [(f"open{i}", "/v1/scraper/session/open", {"url": "https://shop.example/"})
+             for i in range(3)]
+    jobs.append(("act", s + "/act", {"actions": [{"type": "click", "target": {"ref": "e1"}}]}))
+    threads = []
+    for name, path, body in jobs:
+        t = threading.Thread(target=call, args=(name, path, body))
+        t.start()
+        threads.append(t)
+        time.sleep(0.02)                    # all eight queued before the first read ends
+    for t in threads:
+        t.join(30)
+    _status, elapsed = results["act"]
+    assert elapsed <= T + SLACK, (
+        f"act spent {elapsed:.2f}s in capability(), one read is {T}s ({results})")
+    assert seen["n"] == 1, f"{seen['n']} /health reads for one stalled scraper"
+
+
+def test_a_failed_capability_read_is_remembered_briefly(env, monkeypatch):
+    """The failure is cached for SCRAPER_HEALTH_FAILURE_TTL_S, so requests
+    arriving just after a stalled read fail at once instead of each starting
+    a read of their own; after it, the next request reads again."""
+    monkeypatch.setattr(config, "SCRAPER_HEALTH_TIMEOUT_S", T)
+    monkeypatch.setattr(config, "SCRAPER_HEALTH_FAILURE_TTL_S", 0.5)
+    env.scraper.health = None               # /health 404: unknown
+    client = env.app.scraper
+    with pytest.raises(server.RouteError):
+        client.capability()
+    assert env.scraper.health_gets == 1
+    t0 = time.monotonic()
+    with pytest.raises(server.RouteError):
+        client.capability()
+    assert time.monotonic() - t0 < 0.1 and env.scraper.health_gets == 1
+    time.sleep(0.6)
+    env.scraper.health = new_scraper_health(env.scraper.boot)
+    assert client.capability().nav_gate and env.scraper.health_gets == 2
+
+
+def test_one_delete_retires_every_registration_within_one_close_timeout(env, monkeypatch):
+    """Round 4 finding 3. A retried attempt registers the same run id again,
+    and the scraper's per-run cap admits a session on each registration. One
+    DELETE retired them one after another, each with its own close timeout;
+    they now share one."""
+    close_timeout = 0.5                     # stands in for 135 s
+    monkeypatch.setitem(config.SCRAPER_TIMEOUT_S, "close", close_timeout)
+    tok1 = env.register(prompt_urls=["https://shop.example/"])
+    _open(env, tok1)                        # attempt 1: session ab*8
+    tok2 = env.register(prompt_urls=["https://shop.example/"])  # attempt 2, same run id
+    env.scraper.replies["/session/open"] = (200, {
+        "status": "ok", "session_id": "cd" * 8, "final_url": "https://shop.example/",
+        "snapshot": "", "links": []})
+    assert env.vm(tok2, "/v1/scraper/session/open", {"url": "https://shop.example/"})[0] == 200
+    assert len(env.app.registry.by_run_id(RUN_A)) == 2
+    env.scraper.delays["/session/close"] = 3.0   # a stalled scraper
+    t0 = time.monotonic()
+    status, reply = env.app.handle_admin("DELETE", f"/admin/runs/{RUN_A}", {})
+    elapsed = time.monotonic() - t0
+    assert status == 200 and len(reply["summaries"]) == 2
+    assert elapsed <= close_timeout + SLACK, (
+        f"one DELETE took {elapsed:.2f}s = {elapsed / close_timeout:.1f} close timeouts")
+
+
+def _trickle(body: bytes, gap: float):
+    def send(self):
+        if self.command == "POST":
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.flush()
+        try:
+            for b in body:
+                time.sleep(gap)             # each gap under the timeout
+                self.wfile.write(bytes([b]))
+                self.wfile.flush()
+        except OSError:
+            pass                            # the broker hung up: what we want
+    return send
+
+
+def test_the_capability_read_is_bounded_by_wall_clock(env, monkeypatch):
+    """urllib's timeout bounds each socket operation, not the read: a /health
+    trickling its 16 bytes 0.15 s apart held capability() for 2.4 s against
+    a 0.3 s timeout."""
+    monkeypatch.setattr(config, "SCRAPER_HEALTH_TIMEOUT_S", T)
+    monkeypatch.setattr(env.scraper.RequestHandlerClass, "do_GET",
+                        _trickle(b'{"status": "ok"}', 0.15))
+    env.app.scraper.forget_capability()
+    t0 = time.monotonic()
+    try:
+        outcome = env.app.scraper.capability()
+    except server.RouteError as e:
+        outcome = e
+    elapsed = time.monotonic() - t0
+    assert elapsed <= T + SLACK, f"capability() took {elapsed:.2f}s with a {T}s timeout"
+    # It missed its deadline, so the capability is unknown: refused, never a guess.
+    assert isinstance(outcome, server.RouteError) and outcome.status == 502, outcome
+
+
+def test_a_scraper_call_is_bounded_by_wall_clock(env, monkeypatch):
+    """The same for every scraper post: its route timeout is the whole call."""
+    monkeypatch.setitem(config.SCRAPER_TIMEOUT_S, "render", T)
+    monkeypatch.setattr(env.scraper.RequestHandlerClass, "do_POST",
+                        _trickle(json.dumps(_page("https://x.example/")[1]).encode(), 0.05))
+    tok = env.register(prompt_urls=["https://x.example/"])
+    t0 = time.monotonic()
+    status, reply = env.vm(tok, "/v1/scraper/render", {"url": "https://x.example/"})
+    elapsed = time.monotonic() - t0
+    assert elapsed <= T + SLACK, f"render took {elapsed:.2f}s with a {T}s timeout"
+    assert status == 502, reply
+
+
+def _stop_soon(env, monkeypatch, budget=1.0, grace=0.2):
+    monkeypatch.setattr(config, "STOP_BUDGET_S", budget)
+    monkeypatch.setattr(config, "STOP_REPLY_GRACE_S", grace)
+    env.app.begin_stop()
+    return time.monotonic() + budget - grace   # where every request wait ends
+
+
+def test_every_request_wait_ends_at_the_stop_cut(env, monkeypatch):
+    """Once a stop has begun, no wait a request makes outlives the stop
+    deadline less the reply grace: the slot wait, the capability read, a
+    scraper call, a keyed route, a DELETE's closes. Each is stalled far past
+    the deadline here, and each answers by the cut with a clean error (503
+    `stopping` where the stop is what ended it), never a SIGKILL."""
+    for name in ("SCRAPER_HEALTH_TIMEOUT_S", "ROUTE_SLOT_WAIT_S"):
+        monkeypatch.setattr(config, name, 30.0)
+    for route in ("render", "close", "act", "screenshot"):
+        monkeypatch.setitem(config.SCRAPER_TIMEOUT_S, route, 30.0)
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    other = env.register(run_id=RUN_B, prompt_urls=["https://shop.example/"])
+    _open(env, other)                       # a session for the DELETE to close
+    env.scraper.delays.update({"/session/screenshot": 30.0, "/session/close": 30.0})
+    monkeypatch.setattr(env.scraper.RequestHandlerClass, "do_GET",
+                        lambda self: time.sleep(30.0))
+    env.app.scraper.forget_capability()
+    for _ in range(config.UPSTREAM_CONCURRENCY):   # every render slot is taken
+        env.app._sems["render"].acquire()
+    seen_timeouts = []
+
+    def keyed(method, url, headers, body, timeout, impersonate):
+        seen_timeouts.append(timeout)
+        time.sleep(timeout)                 # an upstream that answers nothing
+        raise server.upstream.TransportError("timeout")
+
+    env.app.transport = keyed
+    budget, grace = 1.0, 0.2
+    _stop_soon(env, monkeypatch, budget, grace)
+    results: dict[str, tuple] = {}
+
+    def call(name, fn):
+        t0 = time.monotonic()
+        out = fn()
+        results[name] = (out, time.monotonic() - t0)
+
+    calls = {
+        "slot": lambda: env.vm(tok, "/v1/scraper/render", {"url": "https://shop.example/"}),
+        "capability": lambda: env.vm(tok, s + "/act", {"actions": [
+            {"type": "click", "target": {"ref": "e1"}}]}),
+        "post": lambda: env.vm(tok, s + "/screenshot", {}),
+        "keyed": lambda: env.vm(tok, "/v1/exa/search", {"query": "x"}),
+        "delete": lambda: env.app.handle_admin("DELETE", f"/admin/runs/{RUN_B}", {}),
+    }
+    threads = [threading.Thread(target=call, args=item) for item in calls.items()]
+    try:
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(40)
+    finally:
+        for _ in range(config.UPSTREAM_CONCURRENCY):
+            env.app._sems["render"].release()
+    for name, (_out, elapsed) in results.items():
+        assert elapsed <= budget - grace + SLACK, (name, f"{elapsed:.2f}s", results)
+    assert set(results) == set(calls), results
+    for name in ("slot", "capability", "post"):
+        (status, reply), _ = results[name]
+        assert (status, reply.get("error", "")[:15]) == (503, "broker stopping"), (name, reply)
+    assert results["keyed"][0][0] == 502 and max(seen_timeouts) <= budget - grace, seen_timeouts
+    assert results["delete"][0][0] == 200
+
+
+def test_the_join_gives_up_at_the_deadline(env):
+    """`server_close()` joined every request thread with no bound. The join
+    now ends at the stop deadline whatever a handler is doing, and reports
+    the requests it abandoned; their threads are daemons, so the process
+    can still exit and the final state write still runs."""
+    release = threading.Event()
+
+    class Stuck(server.VMHandler):
+        def _handle(self):
+            if not self._received():
+                return
+            release.wait(30)
+            self._reply(200, {"status": "ok"})
+
+        do_GET = do_POST = _handle
+
+    vm = socket.create_server(("127.0.0.1", 0))
+    srv = server.make_server(vm, Stuck, env.app)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02},
+                     daemon=True).start()
+    c = socket.create_connection(("127.0.0.1", vm.getsockname()[1]), timeout=5)
+    try:
+        c.sendall(b"GET /v1/health HTTP/1.0\r\n\r\n")
+        time.sleep(0.2)                     # received: the handler is now blocked
+        srv.shutdown()
+        t0 = time.monotonic()
+        left = srv.join_requests(t0 + 0.3)
+        assert time.monotonic() - t0 < 0.3 + SLACK
+        assert left == 1
+    finally:
+        release.set()
+        c.close()
+        srv.server_close()
+
+
+def test_the_serve_out_ends_before_the_stop_deadline():
+    """The serve-out and the read grace are spent before requests are cut,
+    with room left for a reply; TimeoutStopSec covers STOP_BUDGET_S plus
+    STOP_RESERVE_S (nixos-config asserts that sum)."""
+    assert config.DRAIN_RUNS_BUDGET_S + config.DRAIN_READ_GRACE_S + config.STOP_REPLY_GRACE_S \
+        < config.STOP_BUDGET_S
+    assert config.STOP_RESERVE_S > 0 and config.STOP_REPLY_GRACE_S > 0
+
+
+def test_a_wait_begun_before_the_signal_ends_before_the_cut():
+    """The stop clamps every wait a request starts once the drain has begun;
+    one already running at the signal ends by its own timeout. Each single
+    timeout must therefore be shorter than the cut. One term each, never a
+    sum: a request's later waits start after the signal and are clamped."""
+    cut = config.STOP_BUDGET_S - config.STOP_REPLY_GRACE_S
+    waits = {"ROUTE_SLOT_WAIT_S": config.ROUTE_SLOT_WAIT_S,
+             "KEYED_ROUTE_DEADLINE_S": config.KEYED_ROUTE_DEADLINE_S,
+             "SCRAPER_HEALTH_TIMEOUT_S": config.SCRAPER_HEALTH_TIMEOUT_S,
+             "MARKETPLACE_MIN_INTERVAL_S x slots": (
+                 config.MARKETPLACE_MIN_INTERVAL_S * config.UPSTREAM_CONCURRENCY),
+             **{f"SCRAPER_TIMEOUT_S[{k}]": v for k, v in config.SCRAPER_TIMEOUT_S.items()}}
+    for name, wait in waits.items():
+        assert wait < cut, (name, wait, cut)
+
+
+def test_a_pacing_wait_never_runs_past_the_route_deadline(env):
+    """A marketplace's pacing wait is one of the waits the stop deadline
+    clamps (through the route deadline): it ends there, and the send after
+    it is refused as a timeout instead of going out late."""
+    tok = env.register()
+    run = env.app.registry.lookup(tok)
+    run.market_last["tradera"] = 100.0      # a send just now: 2 s to wait
+    slept: list[float] = []
+    ctx = server.upstream.Ctx(run=run, creds=dict(CREDS), transport=env.transport,
+                              deadline=100.5, sleep=slept.append, clock=lambda: 100.0)
+    with pytest.raises(server.RouteError) as e:
+        marketplaces.tradera_search(ctx, {"query": "a"})
+    assert e.value.status == 504 and slept == [0.5], (e.value.status, slept)
+    assert env.transport.calls == []

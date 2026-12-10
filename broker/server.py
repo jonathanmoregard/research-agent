@@ -37,13 +37,17 @@ Lifecycle (docs/egress-broker.md §12.2). Code is a pinned store path
     until they deregister, up to DRAIN_RUNS_BUDGET_S, refusing new ones
     with `503 stopping`, and logs `runs drained` or `DROPPING n run(s)`.
   The drain:
+      0. fix ONE deadline, STOP_BUDGET_S from the signal; from here every
+         wait a request starts ends by it (less the reply grace), and a
+         request still waiting there is cut with `503 broker stopping`;
       1. persist the run registry to $STATE_DIRECTORY at once, before any
          waiting, so a SIGKILL at TimeoutStopSec leaves state at most one
          drain stale instead of gone;
       2. stop accepting at once (systemd keeps queueing on the held
          sockets, so nothing is refused);
-      3. finish in-flight requests (never orphan a scraper command);
-      4. persist again, then exit 0.
+      3. finish in-flight requests, joined until the deadline;
+      4. persist again, then exit 0. TimeoutStopSec covers STOP_BUDGET_S +
+         STOP_RESERVE_S, so this write always runs.
 """
 from __future__ import annotations
 
@@ -73,7 +77,8 @@ import threading  # noqa: E402
 import time  # noqa: E402
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer  # noqa: E402
 
-from broker import config, marketplaces, scraper_proxy, search, trademark, upstream  # noqa: E402
+from broker import (  # noqa: E402
+    config, marketplaces, scraper_proxy, search, stopclock, trademark, upstream)
 from broker.runs import Registry, RouteError, Run, finite, log  # noqa: E402
 from scraper import urlpolicy  # noqa: E402
 
@@ -103,7 +108,11 @@ class Broker:
                  sleep=time.sleep):
         self.creds = creds
         self.transport = transport
+        # The drain's one deadline (§12.2 step 4), shared with the scraper
+        # client so its reads and calls are clamped to it too.
+        self.stop = stopclock.StopClock()
         self.scraper = scraper or scraper_proxy.Scraper()
+        self.scraper.stop = self.stop
         self.registry = registry or Registry()
         self.state_dir = state_dir
         self.code_root = code_root
@@ -163,7 +172,8 @@ class Broker:
         if path in KEYED_ROUTES:
             name, fn = KEYED_ROUTES[path]
             ctx = upstream.Ctx(run=run, creds=self.creds, transport=self.transport,
-                               deadline=time.monotonic() + config.KEYED_ROUTE_DEADLINE_S,
+                               deadline=self.stop.until(
+                                   time.monotonic() + config.KEYED_ROUTE_DEADLINE_S),
                                sleep=self.sleep)
             return self._limited(name, lambda: fn(ctx, body))
         sp, sc = scraper_proxy, self.scraper
@@ -184,7 +194,9 @@ class Broker:
 
     def _limited(self, name: str, fn):
         sem = self._sems[name]
-        if not sem.acquire(timeout=config.ROUTE_SLOT_WAIT_S):
+        if not sem.acquire(timeout=self.stop.left(config.ROUTE_SLOT_WAIT_S)):
+            if self.stop.cut():
+                raise stopclock.stopping()
             raise RouteError(503, f"{name}: broker busy, retry shortly", "busy")
         try:
             return fn()
@@ -249,6 +261,10 @@ class Broker:
         with self._admission:
             self.stopping = True
 
+    def begin_stop(self) -> None:
+        """A drain has begun: fix its one deadline (§12.2 step 4)."""
+        self.stop.start(config.STOP_BUDGET_S, config.STOP_REPLY_GRACE_S)
+
     def _register_admitted(self, body: dict | None) -> tuple[int, dict]:
         if not isinstance(body, dict):
             return 400, {"status": "error", "error": "bad json"}
@@ -271,11 +287,15 @@ class Broker:
         return 200, {"status": "ok", "token": token}
 
     def deregister(self, run_id: str) -> list[dict]:
-        return [self._retire(run) for run in self.registry.by_run_id(run_id)]
+        # One close deadline for every registration of the run id: a retried
+        # attempt registers the id again, and retiring each with a close
+        # timeout of its own made one DELETE several closes long.
+        deadline = time.monotonic() + config.SCRAPER_TIMEOUT_S["close"]
+        return [self._retire(run, deadline) for run in self.registry.by_run_id(run_id)]
 
-    def _retire(self, run: Run) -> dict:
+    def _retire(self, run: Run, deadline: float | None = None) -> dict:
         self.registry.remove(run)
-        scraper_proxy.close_all(self.scraper, run)
+        scraper_proxy.close_all(self.scraper, run, deadline)
         summary = run.summary()
         log("run summary " + json.dumps(summary, sort_keys=True))
         return summary
@@ -456,22 +476,44 @@ class AdminHandler(_Handler):
 
 
 class _Draining:
-    # Non-daemon request threads + block_on_close: server_close() waits for
-    # every in-flight request, so a drain never orphans a scraper command.
+    # The drain joins every in-flight request with `join_requests`, until the
+    # stop deadline and no longer: a request still running there is
+    # abandoned, never waited on into systemd's SIGKILL, which would take the
+    # final state write with it. Every wait a request starts in a drain is
+    # clamped to that deadline (§12.2 step 4), so one is abandoned only if
+    # something unclamped holds it. The threads are daemons so an abandoned
+    # one cannot hold the exit either; server_close() joins nothing.
     # "In flight" means fully received: a connection still sending its
     # request is tracked separately and cut by the drain (cut_unfinished),
-    # or server_close() would wait on whoever opens a socket and goes quiet
-    # (the 15 s read timeout) or trickles bytes (forever).
-    daemon_threads = False
-    block_on_close = True
+    # or the join would wait on whoever opens a socket and goes quiet (the
+    # 15 s read timeout) or trickles bytes (forever).
+    daemon_threads = True
+    block_on_close = False
 
     def __init__(self, *args, **kwargs):
         self._unfinished: set = set()
         self._cut: set = set()
         self._conn_lock = threading.Lock()
         self._cutting = False
+        self._requests: list[threading.Thread] = []
         super().__init__(*args, **kwargs)
 
+    def process_request(self, request, client_address) -> None:
+        t = threading.Thread(target=self.process_request_thread,
+                             args=(request, client_address), daemon=True)
+        with self._conn_lock:
+            self._requests = [r for r in self._requests if r.is_alive()]
+            self._requests.append(t)
+        t.start()
+
+    def join_requests(self, deadline: float) -> int:
+        """Join the request threads until `deadline` (time.monotonic);
+        returns how many are still running."""
+        with self._conn_lock:
+            threads = list(self._requests)
+        for t in threads:
+            t.join(max(0.0, deadline - time.monotonic()))
+        return sum(t.is_alive() for t in threads)
 
     def reading(self, conn) -> None:
         with self._conn_lock:
@@ -660,8 +702,11 @@ def serve(app: Broker, socks: dict[str, socket.socket]) -> int:
                 break
             log(f"signal {int(signal.SIGHUP)}: code unchanged "
                 f"({app.loaded_digest[:12]}), still serving")
-    # Persist first: everything below can outlast TimeoutStopSec, and a
-    # SIGKILL then must cost at most the drain's progress, not the registry.
+    # The one deadline first: everything below, and every wait a request
+    # starts from here, ends by it (§12.2 step 4).
+    app.begin_stop()
+    # Persist next: a SIGKILL must cost at most the drain's progress, never
+    # the registry.
     _save(app)
     # SIGTERM is a STOP, never a handover (§12.2). Under store-pinned code a
     # code change reaches us as SIGHUP (`reloadIfChanged`); a SIGTERM means
@@ -682,14 +727,17 @@ def serve(app: Broker, socks: dict[str, socket.socket]) -> int:
         s.shutdown()          # stop accepting at once; systemd queues new connections
     # Requests still arriving get a short grace, then are cut; only fully
     # received requests are in flight and worth the join below.
-    deadline = time.monotonic() + config.DRAIN_READ_GRACE_S
-    while any(s.unfinished() for s in servers) and time.monotonic() < deadline:
+    grace = app.stop.until(time.monotonic() + config.DRAIN_READ_GRACE_S)
+    while any(s.unfinished() for s in servers) and time.monotonic() < grace:
         time.sleep(0.05)
     cut = sum(s.cut_unfinished() for s in servers)
     if cut:
         log(f"drain: cut {cut} connection(s) that never finished their request")
     for s in servers:
-        s.server_close()      # joins in-flight request threads (bounded by route timeouts)
+        s.server_close()      # the listening socket; joins nothing
+    left = sum(s.join_requests(app.stop.deadline) for s in servers)
+    if left:
+        log(f"drain: abandoned {left} request(s) still running at the stop deadline")
     _save(app)                # the handover includes work finished during the drain
     log("drained, exiting")
     return 0
@@ -706,18 +754,19 @@ def _serve_runs_out(app: Broker) -> None:
     """A terminal stop's wait: keep serving until the registry empties,
     bounded by DRAIN_RUNS_BUDGET_S, and say which way it ended."""
     app.stop_admitting()
-    deadline = time.monotonic() + config.DRAIN_RUNS_BUDGET_S
+    start = time.monotonic()
+    deadline = app.stop.until(start + config.DRAIN_RUNS_BUDGET_S)
     left = app.registry.active()
     if left:
         log(f"terminal stop: serving {left} registered run(s) out, "
             f"up to {config.DRAIN_RUNS_BUDGET_S:.0f}s")
     while left and time.monotonic() < deadline:
-        time.sleep(0.2)
+        time.sleep(min(0.2, max(0.0, deadline - time.monotonic())))
         left = app.registry.active()
     # Loud either way: a drop here is the one case §12.6's gate exists to
     # prevent, so it must never be inferable only from a later error.
     log(f"terminal stop: {'runs drained' if not left else f'DROPPING {left} run(s)'}"
-        f" after {config.DRAIN_RUNS_BUDGET_S - max(deadline - time.monotonic(), 0):.1f}s")
+        f" after {time.monotonic() - start:.1f}s")
 
 
 def main() -> int:

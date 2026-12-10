@@ -53,8 +53,16 @@ os.execv(sys.executable, [sys.executable, "-I", "-B", sys.argv[1]])
 class SlowScraper(http.server.ThreadingHTTPServer):
     def __init__(self, delay):
         self.hits = []
+        self.health_gets = 0
 
         class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(h):  # a capability read: as slow as everything else
+                self.health_gets += 1
+                time.sleep(delay)
+                h.send_response(404)
+                h.send_header("Content-Length", "0")
+                h.end_headers()
+
             def do_POST(h):
                 n = int(h.headers.get("Content-Length", "0"))
                 body = json.loads(h.rfile.read(n))
@@ -619,3 +627,67 @@ def test_admin_health_reports_location_independent_code_hash(rig, tmp_path):
     assert code_digest(str(copy)) == code_digest(str(REPO))
     p.send_signal(signal.SIGTERM)
     assert p.wait(10) == 0
+
+
+def test_a_terminal_stop_with_every_wait_stalled_ends_by_its_deadline(tmp_path):
+    """Round 4 (PR 54): the stop is bounded by ONE deadline the broker
+    enforces, not by a sum of timeouts kept by hand. The run never
+    deregisters, so the serve-out runs its full budget, and during it the
+    run makes requests whose every wait stalls far past the deadline: four
+    renders at the scraper, a fifth for their slot, an open in its
+    capability read. The process still exits 0 by STOP_BUDGET_S, every
+    request gets a clean `503 broker stopping` reply rather than a reset,
+    and the state is saved again after the join."""
+    budget, grace = 4.0, 0.5
+    rig = Rig(tmp_path, delay=60, config={
+        "STOP_BUDGET_S": budget, "STOP_REPLY_GRACE_S": grace, "DRAIN_RUNS_BUDGET_S": 1.5,
+        "SCRAPER_HEALTH_TIMEOUT_S": 60.0, "ROUTE_SLOT_WAIT_S": 60.0})
+    try:
+        p = rig.start()
+        token = rig.register()  # never deregistered: the serve-out runs its budget
+        assert rig.admin_call("GET", "/admin/health")[0] == 200   # serving
+        t0 = time.monotonic()
+        p.send_signal(signal.SIGTERM)
+        time.sleep(0.2)
+        out = {}
+
+        def call(name, path, body):
+            try:
+                out[name] = rig.post(path, body, token)
+            except (http.client.HTTPException, OSError) as e:
+                out[name] = e
+
+        jobs = [(f"render{i}", "/v1/scraper/render", {"url": "https://start.example/"})
+                for i in range(5)]
+        jobs.append(("open", "/v1/scraper/session/open", {"url": "https://start.example/"}))
+        threads = [threading.Thread(target=call, args=job, daemon=True) for job in jobs]
+        for t in threads:
+            t.start()
+        settle = time.monotonic() + 1.0
+        while (len(rig.scraper.hits) < 4 or not rig.scraper.health_gets) \
+                and time.monotonic() < settle:
+            time.sleep(0.02)
+        assert len(rig.scraper.hits) == 4 and rig.scraper.health_gets == 1
+        assert p.poll() is None, "the serve-out must still be serving"
+        try:
+            p.wait(budget + 10)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(5)
+            raise AssertionError(f"stop took over {budget + 10}s: {p.stderr.read()!r}") from None
+        took = time.monotonic() - t0
+        for t in threads:
+            t.join(5)
+        err = p.stderr.read()
+        assert p.returncode == 0, err
+        assert took <= budget + 1.0, f"stop took {took:.1f}s against a {budget}s deadline: {err}"
+        for name, _path, _body in jobs:
+            reply = out.get(name)
+            assert isinstance(reply, tuple) and reply[0] == 503, (name, reply, err)
+            assert reply[1]["error"].startswith("broker stopping"), (name, reply)
+        assert "terminal stop: DROPPING 1 run(s)" in err, err
+        assert err.count("state saved: 1 run(s)") == 2, err
+        assert err.index("DROPPING") < err.rindex("state saved") < err.index("drained, exiting")
+        assert "abandon" not in err, err
+    finally:
+        rig.close()
