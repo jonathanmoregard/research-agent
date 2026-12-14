@@ -82,18 +82,14 @@ class Run:
     def spend(self, route: str) -> None:
         self.charge(route)
 
-    def spend_browser(self, actions: int, typed: int = 0, drags: int = 0,
-                      xy: int = 0) -> None:
-        self.charge(None, actions, typed, drags, xy)
-
     def charge(self, route: str | None, actions: int = 0, typed: int = 0,
                drags: int = 0, xy: int = 0) -> None:
         """Charge one call of `route` (None: no call) with its browser
         actions, typed chars and coordinate use, all or nothing: every limit
         is checked before anything is counted, so a refused call costs
-        nothing. Charged last, after every local check, right before the
-        send (scraper_proxy), so it is the quota check concurrent requests
-        meet too."""
+        nothing. A scraper call is charged only by
+        scraper_proxy.Scraper.send_for_run, after every local check, so it
+        is the quota check concurrent requests meet too."""
         with self.lock:
             if route is not None:
                 limit = config.ROUTE_BUDGETS[route][self.depth]

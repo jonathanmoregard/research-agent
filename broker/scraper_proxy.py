@@ -55,6 +55,18 @@ class Capability:
     boot_id: str
 
 
+@dataclass(frozen=True)
+class Cost:
+    """What one scraper call charges its run (Run.charge): a call of
+    `route` (None: no call), browser actions, typed chars, coordinate use."""
+
+    route: str | None
+    actions: int = 0
+    typed: int = 0
+    drags: int = 0
+    xy: int = 0
+
+
 def parse_capability(health) -> Capability | None:
     """Closed reading of a /health body: this branch's scraper, main's, or
     None (unknown, so the caller fails closed). Only the named fields count."""
@@ -260,17 +272,27 @@ class Scraper:
             return ""
 
     def bearer(self) -> str:
-        """The bearer, read now; 502 without one. A route that charges the
-        run reads it first and sends with it, so a call that cannot be sent
-        costs nothing."""
+        """The bearer, read now; 502 without one."""
         token = self._token()
         if not token:
             raise RouteError(502, "scraper unavailable (no bearer)", "scraper_down")
         return token
 
-    def post(self, path: str, payload: dict, timeout_s: float,
-             token: str = "") -> tuple[int, dict]:
-        token = token or self.bearer()
+    def send_for_run(self, run: Run, cost: Cost, path: str, payload: dict,
+                     timeout_s: float) -> tuple[int, dict]:
+        """The one way a run's call reaches the scraper: the bearer, then the
+        charge under `run.lock`, refused if the run has retired, then the
+        post. A call that cannot be sent costs nothing, and one whose run
+        ended (close_all marks it under the same lock) reaches nothing."""
+        token = self.bearer()
+        with run.lock:
+            if run.retired:
+                raise RouteError(401, RUN_GONE, "unauthenticated")
+            run.charge(cost.route, cost.actions, cost.typed, cost.drags, cost.xy)
+        return self._post(path, payload, timeout_s, token)
+
+    def _post(self, path: str, payload: dict, timeout_s: float,
+              token: str) -> tuple[int, dict]:
         try:
             status, headers, raw = self._exchange(
                 "POST", path, json.dumps(payload).encode("utf-8"),
@@ -420,10 +442,9 @@ def _strip(out: dict) -> dict:
 def render(scraper: Scraper, run: Run, req: dict) -> dict:
     url = _gate(run, req.get("url"), "render_page")
     timeout_ms = _timeout(req)
-    bearer = scraper.bearer()
-    run.spend("render")
-    status, out = scraper.post("/render", {"url": url, "timeout_ms": timeout_ms},
-                               config.SCRAPER_TIMEOUT_S["render"], bearer)
+    status, out = scraper.send_for_run(run, Cost("render"), "/render",
+                                       {"url": url, "timeout_ms": timeout_ms},
+                                       config.SCRAPER_TIMEOUT_S["render"])
     out = _ok_or_raise(status, out)
     # Never harvested: requested_url (model-authored).
     _harvest(run, out, [out.get("text"), out.get("html")])
@@ -453,13 +474,8 @@ def intercept(scraper: Scraper, run: Run, req: dict) -> dict:
     payload = {"url": url, "actions": actions, "capture_patterns": patterns,
                "timeout_ms": timeout_ms, "run_id": run.run_id}
     _with_nav_policy(scraper, run, payload, [url])
-    # Charged once every local check has passed, right before the send: a
-    # request refused here (bad input, too large for the scraper, scraper
-    # unreadable, no bearer) costs nothing.
-    bearer = scraper.bearer()
-    run.charge("render", len(actions), typed)
-    status, out = scraper.post("/intercept", payload, config.SCRAPER_TIMEOUT_S["intercept"],
-                               bearer)
+    status, out = scraper.send_for_run(run, Cost("render", len(actions), typed), "/intercept",
+                                       payload, config.SCRAPER_TIMEOUT_S["intercept"])
     out = _ok_or_raise(status, out)
     texts: list[str] = []
     urls: list[str] = []
@@ -493,10 +509,8 @@ def session_open(scraper: Scraper, run: Run, req: dict) -> dict:
     payload = {"url": url, "viewport": viewport, "timeout_ms": timeout_ms,
                "run_id": run.run_id}
     _with_nav_policy(scraper, run, payload, [url])
-    bearer = scraper.bearer()
-    run.charge("browse", 1)
-    status, out = scraper.post("/session/open", payload, config.SCRAPER_TIMEOUT_S["open"],
-                               bearer)
+    status, out = scraper.send_for_run(run, Cost("browse", 1), "/session/open", payload,
+                                       config.SCRAPER_TIMEOUT_S["open"])
     out = _ok_or_raise(status, out)
     sid = out.get("session_id")
     if isinstance(sid, str) and len(sid) == 16 and set(sid) <= _SID_CHARS:
@@ -552,10 +566,9 @@ def session_act(scraper: Scraper, run: Run, sid: str, req: dict, owner_of) -> di
     drags, xy = _count_targets(actions)
     payload = {"actions": actions, "run_id": run.run_id}
     _with_nav_policy(scraper, run, payload, gotos)
-    bearer = scraper.bearer()
-    run.charge("browse", len(actions), typed, drags, xy)
-    status, out = scraper.post(f"/session/{sid}/act", payload, config.SCRAPER_TIMEOUT_S["act"],
-                               bearer)
+    status, out = scraper.send_for_run(run, Cost("browse", len(actions), typed, drags, xy),
+                                       f"/session/{sid}/act", payload,
+                                       config.SCRAPER_TIMEOUT_S["act"])
     if _session_gone(status, out):
         with run.lock:
             run.sessions.pop(sid, None)
@@ -567,18 +580,16 @@ def session_act(scraper: Scraper, run: Run, sid: str, req: dict, owner_of) -> di
 def session_op(scraper: Scraper, run: Run, sid: str, op: str, req: dict, owner_of) -> dict:
     _own_session(run, sid, owner_of)
     payload: dict = {"run_id": run.run_id}  # from the token, never the body
-    bearer = scraper.bearer()
     if op == "screenshot":
-        run.spend_browser(1)
         payload["full_page"] = req.get("full_page") is True
     elif op == "save_artifact":
         name = req.get("name")
         if not isinstance(name, str) or not name:
             raise RouteError(400, "name is required", "bad_request")
-        run.spend_browser(1)
         payload["name"] = name
-    status, out = scraper.post(f"/session/{sid}/{op}", payload, config.SCRAPER_TIMEOUT_S[op],
-                               bearer)
+    status, out = scraper.send_for_run(run, Cost(None, 0 if op == "close" else 1),
+                                       f"/session/{sid}/{op}", payload,
+                                       config.SCRAPER_TIMEOUT_S[op])
     # A close the scraper refused leaves the session open there, so the run
     # keeps it (to close again, and for close_all at run end); one the
     # scraper no longer has is gone either way.
@@ -599,7 +610,7 @@ def close_all(scraper: Scraper, run: Run, deadline: float | None = None) -> None
     timeout apiece made a retirement N closes long. A DELETE that retires
     several registrations of one run id passes one deadline to all of them
     (`Broker.deregister`), and in a drain each close is clamped to the stop
-    deadline as well (`Scraper.post`).
+    deadline as well (`Scraper._exchange`).
 
     Marks the run retired under the same lock it takes the sids under, so
     an open still at the scraper closes its own sid (session_open)."""
@@ -624,8 +635,9 @@ def _close(scraper: Scraper, run: Run, sid: str, deadline: float) -> None:
     if left <= 0:
         log(f"close_all: sid={sid} close skipped: close timeout spent")
         return
-    try:
-        status, out = scraper.post(f"/session/{sid}/close", {"run_id": run.run_id}, left)
+    try:   # uncharged, and past the retired check: the run has ended
+        status, out = scraper._post(f"/session/{sid}/close", {"run_id": run.run_id}, left,
+                                    scraper.bearer())
     except RouteError as e:
         log(f"close_all: sid={sid} close failed: {e.status} {e.reason}")
         return

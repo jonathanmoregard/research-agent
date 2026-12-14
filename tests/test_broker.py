@@ -2265,6 +2265,54 @@ def test_a_scraper_call_with_no_bearer_charges_nothing(env):
     assert counts() == before
 
 
+def test_bad_input_is_refused_before_the_bearer_and_costs_nothing(env):
+    """UDd. A nameless save_artifact read the bearer first: with none it
+    answered 502 for what is the caller's 400."""
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    run = env.app.registry.lookup(tok)
+    (env.tmp / "scraper-token").write_text("")
+    before = run.browser_actions
+    status, reply = env.vm(tok, s + "/save_artifact", {})
+    assert (status, reply.get("error")) == (400, "name is required")
+    assert run.browser_actions == before
+
+
+def test_a_send_after_retirement_is_refused_under_the_run_lock(env, monkeypatch):
+    """Arch 21. A save that passed its ownership check while its run was
+    being retired reached a session the retirement had already closed. The
+    retired check is taken under the lock the charge is, after the bearer:
+    a send that finds its run retired costs nothing and reaches nothing."""
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    run = env.app.registry.lookup(tok)
+    arrived, release = threading.Event(), threading.Event()
+    real = env.app.scraper.bearer
+
+    def bearer():
+        if threading.current_thread().name == "saver":
+            arrived.set()
+            release.wait()          # the finally below always sets it
+        return real()
+
+    monkeypatch.setattr(env.app.scraper, "bearer", bearer)
+    env.scraper.requests.clear()
+    before = run.browser_actions
+    out = {}
+    t = threading.Thread(name="saver", target=lambda: out.update(
+        r=env.vm(tok, s + "/save_artifact", {"name": "a"})))
+    t.start()
+    try:
+        assert arrived.wait(5)
+        assert env.app.handle_admin("DELETE", f"/admin/runs/{RUN_A}", {})[0] == 200
+    finally:
+        release.set()
+    t.join(5)
+    assert out["r"] == (401, {"status": "error", "error": server.RUN_GONE})
+    assert [p for p, *_ in env.scraper.requests] == [f"/session/{'ab' * 8}/close"]
+    assert run.browser_actions == before
+
+
 def test_a_bounded_save_returns_by_its_deadline(env, monkeypatch):
     real_fdopen = os.fdopen
     release = threading.Event()
