@@ -1329,6 +1329,20 @@ def test_a_marketplace_closed_during_the_pacing_wait_sends_nothing(env):
     assert len(env.transport.calls) == n
 
 
+def test_a_ledger_replayed_past_a_smaller_cap_stays_full(env, monkeypatch):
+    """CnVmP: a successor with a smaller ledger cap (a broker update) fills
+    the ledger while replaying the saved URLs. The saved `ledger_full`
+    (false: the old cap was never reached) must not clear that."""
+    tok = env.register()
+    env.app.registry.lookup(tok).harvest([f"https://x.example/{i}" for i in range(5)])
+    env.app.save_state()
+    monkeypatch.setattr(config, "LEDGER_MAX_URLS", 3)
+    fresh = server.Broker(dict(CREDS), transport=env.transport, scraper=env.app.scraper,
+                          registry=Registry(), state_dir=str(env.tmp))
+    fresh.load_state()
+    assert fresh.registry.lookup(tok).ledger.full
+
+
 def test_marketplace_pacing_survives_a_handover(env):
     tok = env.register()
     run = env.app.registry.lookup(tok)

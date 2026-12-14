@@ -403,7 +403,8 @@ class Broker:
                 run = Run(run_id=r["run_id"], token_hash=r["token_hash"], depth=r["depth"],
                           provider=r["provider"], created=r["created"], expires=r["expires"])
                 run.ledger.add_urls(r.get("ledger") or [])
-                run.ledger.full = bool(r.get("ledger_full"))
+                # Or, never assign: replay past a smaller cap set it already.
+                run.ledger.full = run.ledger.full or bool(r.get("ledger_full"))
                 run.budgets.update(r.get("budgets") or {})
                 run.typed_chars = int(r.get("typed_chars", 0))
                 run.browser_actions = int(r.get("browser_actions", 0))
