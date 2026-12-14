@@ -54,11 +54,15 @@ class SlowScraper(http.server.ThreadingHTTPServer):
     def __init__(self, delay):
         self.hits = []
         self.health_gets = 0
+        # A capability read answers at once unless a test stalls it: every
+        # registration reads it (§12.4). 404 is "unknown", which admits the
+        # run; render, the route these tests drive, does not need it.
+        self.health_delay = 0.0
 
         class H(http.server.BaseHTTPRequestHandler):
-            def do_GET(h):  # a capability read: as slow as everything else
+            def do_GET(h):
                 self.health_gets += 1
-                time.sleep(delay)
+                time.sleep(self.health_delay)
                 h.send_response(404)
                 h.send_header("Content-Length", "0")
                 h.end_headers()
@@ -654,10 +658,12 @@ def test_a_terminal_stop_with_every_wait_stalled_ends_by_its_deadline(tmp_path):
     budget, grace = 4.0, 0.5
     rig = Rig(tmp_path, delay=60, config={
         "STOP_BUDGET_S": budget, "STOP_REPLY_GRACE_S": grace, "DRAIN_RUNS_BUDGET_S": 1.5,
-        "SCRAPER_HEALTH_TIMEOUT_S": 60.0, "ROUTE_SLOT_WAIT_S": 60.0})
+        "SCRAPER_HEALTH_TIMEOUT_S": 60.0, "ROUTE_SLOT_WAIT_S": 60.0,
+        "SCRAPER_HEALTH_FAILURE_TTL_S": 0.0})
     try:
         p = rig.start()
         token = rig.register()  # never deregistered: the serve-out runs its budget
+        rig.scraper.health_delay = 60  # from here the open's capability read stalls
         assert rig.admin_call("GET", "/admin/health")[0] == 200   # serving
         t0 = time.monotonic()
         p.send_signal(signal.SIGTERM)
@@ -677,10 +683,11 @@ def test_a_terminal_stop_with_every_wait_stalled_ends_by_its_deadline(tmp_path):
         for t in threads:
             t.start()
         settle = time.monotonic() + 1.0
-        while (len(rig.scraper.hits) < 4 or not rig.scraper.health_gets) \
+        while (len(rig.scraper.hits) < 4 or rig.scraper.health_gets < 2) \
                 and time.monotonic() < settle:
             time.sleep(0.02)
-        assert len(rig.scraper.hits) == 4 and rig.scraper.health_gets == 1
+        # One read by the registration, one by the open, stalled.
+        assert len(rig.scraper.hits) == 4 and rig.scraper.health_gets == 2
         assert p.poll() is None, "the serve-out must still be serving"
         try:
             p.wait(budget + 10)

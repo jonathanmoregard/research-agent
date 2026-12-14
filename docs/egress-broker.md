@@ -2056,6 +2056,20 @@ would have come back "verified" without having been tested. Run T1 before trusti
     `stopping` and never passed on; any other 503 stays `status-503`, and every other
     registration failure still fails closed in both eras. A broker that stops after a token was
     issued (the guest is running) changes nothing: the fallback is decided before ssh only.
+  - **A broker whose scraper is pre-broker** (added 2026-12-14): the skew between a pin bump and
+    the scraper VM's roll, when a new guest meets main's scraper, which has no nav gate. The
+    broker reads the scraper's capability (`/health`, below) before it admits a run, and while
+    that capability says "no nav gate" it refuses the registration with
+    `503 {"error":"scraper-pre-broker"}`, the same way it refuses with `stopping`. A cached
+    "no nav gate" is read afresh before each refusal: a refused run makes no scraper call through
+    the broker, so no reply would ever drop it after the roll. An **unknown** capability (probe
+    failed, malformed) does not refuse: the routes that need the gate refuse it per call (502),
+    and refusing the run would turn a scraper outage into a search outage in `broker-only`. The
+    MCP matches the token exactly, beside `stopping`, and takes the same fallback with its own
+    reason: `mode=legacy reason=scraper-pre-broker` in the transition era (then
+    `closed reason=legacy-no-keys` without keys), and after the restart grace
+    `mode=closed reason=scraper-pre-broker` in `broker-only`. So a broker-mode run never runs
+    without the nav gate; the skew window is served in legacy, which is today's exposure.
   - A probe that gets ssh rc 255 (or times out) is a transport failure and follows the dial's own
     rc=255 policy: wait for sshd, re-ask on the next attempt.
   - **Every attempt decides afresh** (fixed 2026-12-01): an rc=255 re-dial re-reads the era file
@@ -2324,7 +2338,9 @@ would have come back "verified" without having been tested. Run T1 before trusti
       risks dropping the gate of a scraper that has one. Log: `scraper capability=unknown`.
 
     **The skew window therefore works, but with no nav gate** (the same exposure as main, which
-    has none). The nixos roll orders the research VM's *roll* after the scraper's, which keeps
+    has none). *Amended 2026-12-14:* a NEW run is no longer admitted in broker mode in that window
+    (`scraper-pre-broker`, above); it takes legacy. What follows still holds for a run registered
+    before the scraper went back to main's code, and is what the old-scraper sizing is kept for. The nixos roll orders the research VM's *roll* after the scraper's, which keeps
     the window short in the common case, but it does not close it: any other start of the
     research VM (its healthcheck watchdog, `Restart=always`, an operator restart, a host boot)
     boots the new guest whatever the scraper runs. The broker tolerates that skew by design, and
@@ -2668,8 +2684,8 @@ gates themselves stand.
    `/admin/health` `code_root` = `readlink -f /etc/research-broker/code` = the bump's src. "The
    scraper roll finished (`/health` hash = checkout)" becomes `readlink current == readlink booted`
    for **both** VMs. Add: `server.log` shows no `reason=guest-pre-broker` dial *after* the research
-   VM's roll (before it, those lines are the expected skew, and every one of them must have
-   succeeded).
+   VM's roll, and no `reason=scraper-pre-broker` dial *after* the scraper VM's roll (before them,
+   those lines are the expected skew, and every one of them must have succeeded).
 3. **code⁻¹ is a pin revert** (a nixos-config revert of bump 1), not a revert on research-agent
    `main`. The switch stops the removed broker units; the service stop is a SIGTERM, i.e. the
    terminal drain (§12.2), so "the code-watch oneshot sees `broker/` vanish" in step 2's rollback

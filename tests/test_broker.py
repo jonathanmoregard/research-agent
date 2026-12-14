@@ -64,6 +64,18 @@ def as_main_scraper(fake) -> None:
     fake.boot, fake.health, fake.body_max = None, {"status": "ok"}, MAIN_SCRAPER_BODY_MAX
 
 
+def register_then_main(env, **kw) -> str:
+    """A run the broker admitted, then main's scraper under it: the broker
+    refuses new runs on a pre-broker scraper (§12.4), so a run meets one
+    only when the scraper went back to main's code after it registered
+    (a roll-back). The broker has learned it, as main's boot-less reply
+    would teach it."""
+    tok = env.register(**kw)
+    as_main_scraper(env.scraper)
+    env.app.scraper.forget_capability()
+    return tok
+
+
 class FakeScraper(http.server.ThreadingHTTPServer):
     """Scraper stub: records (path, body); replies from self.replies[path]."""
 
@@ -768,8 +780,7 @@ def test_a_main_scraper_gets_bodies_within_its_64k_cap(env, capsys):
     ledger URLs lost every open/act/intercept until the scraper rolled.
     Against main the policy is trimmed so the whole body fits 64 KiB; main
     ignores the key, and the key is still there (see the stale-cache tests)."""
-    as_main_scraper(env.scraper)
-    tok = env.register(prompt_urls=["https://shop.example/"])
+    tok = register_then_main(env, prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
     env.app.registry.lookup(tok).harvest([_shop_link(i) for i in range(config.NAV_POLICY_MAX_URLS)])
     replies = _three_policy_calls(env, tok, s)
@@ -784,8 +795,7 @@ def test_a_main_scraper_gets_bodies_within_its_64k_cap(env, capsys):
 
 
 def test_a_body_too_large_for_a_main_scraper_is_refused_before_sending(env):
-    as_main_scraper(env.scraper)
-    tok = env.register(prompt_urls=["https://shop.example/"])
+    tok = register_then_main(env, prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
     env.scraper.requests.clear()
     status, reply = env.vm(tok, s + "/act", {"actions": [
@@ -831,6 +841,42 @@ def test_an_unknown_scraper_capability_fails_closed(env, capsys, health):
     assert "scraper capability=unknown" in capsys.readouterr().err
 
 
+def _register_body(run_id=RUN_A):
+    return {"run_id": run_id, "depth": "normal", "provider": "claude",
+            "prompt_urls": [], "ttl_s": 600}
+
+
+def test_a_registration_is_refused_while_the_scraper_has_no_nav_gate(env):
+    """§12.4 skew: a pre-broker scraper (main's: no nav gate) must not get a
+    broker-mode run. The refusal is one closed token, like `stopping`, so the
+    MCP's not-serving fallback takes legacy in the transition era."""
+    as_main_scraper(env.scraper)
+    status, reply = env.app.handle_admin("POST", "/admin/runs", _register_body())
+    assert (status, reply) == (503, {"status": "error", "error": "scraper-pre-broker"})
+    assert env.app.registry.active() == 0
+
+
+def test_a_registration_rereads_a_cached_pre_broker_capability(env):
+    """Refused runs make no scraper calls through the broker, so no reply
+    would ever drop a cached "main": the refusal reads /health afresh, and
+    the first registration after the scraper's roll is admitted."""
+    as_main_scraper(env.scraper)
+    assert env.app.handle_admin("POST", "/admin/runs", _register_body())[0] == 503
+    env.scraper.boot = "c0de" * 8          # the roll, with no call in between
+    env.scraper.health, env.scraper.body_max = new_scraper_health(env.scraper.boot), None
+    status, reply = env.app.handle_admin("POST", "/admin/runs", _register_body())
+    assert status == 200, reply
+
+
+def test_a_registration_is_admitted_while_the_scraper_capability_is_unknown(env):
+    """Unknown is not "pre-broker": the routes that need the gate already
+    refuse per call (502), and refusing the run would turn a scraper outage
+    into a search outage in `broker-only`."""
+    env.scraper.health = None               # /health 404
+    status, reply = env.app.handle_admin("POST", "/admin/runs", _register_body())
+    assert status == 200, reply
+
+
 def _click(env, tok, s):
     assert env.vm(tok, s + "/act", {"actions": [{"type": "click", "target": {"ref": "e1"}}]})[0] == 200
     return env.scraper.requests[-1][1]
@@ -859,8 +905,7 @@ def test_a_roll_forward_with_a_stale_cache_still_sends_the_policy(env):
     It must still carry nav_policy, or the new scraper reads it as legacy and
     the session is ungated for life. Stale means a trimmed policy (fails
     closed); the reply's boot drops the cache, and the next call is full."""
-    as_main_scraper(env.scraper)
-    tok = env.register(prompt_urls=["https://shop.example/"])
+    tok = register_then_main(env, prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
     env.app.registry.lookup(tok).harvest([_shop_link(i) for i in range(2000)])
     env.scraper.replies["/intercept"] = (200, {"status": "ok", "captured": []})
@@ -1926,8 +1971,7 @@ def test_a_zero_scroll_and_the_shortest_wait_are_still_accepted(env):
 
 
 def _act_too_big_for_main(env):
-    as_main_scraper(env.scraper)            # the skew window: 64 KiB body cap
-    tok = env.register(prompt_urls=["https://shop.example/"])
+    tok = register_then_main(env, prompt_urls=["https://shop.example/"])  # 64 KiB body cap
     s = _open(env, tok)
     big = [{"type": "click", "target": {"selector": "#" + "x" * 3300}} for _ in range(20)]
     return tok, s, big
@@ -1946,8 +1990,7 @@ def test_an_act_the_broker_refuses_locally_is_not_charged(env):
 
 
 def test_an_intercept_the_broker_refuses_locally_is_not_charged(env):
-    as_main_scraper(env.scraper)
-    tok = env.register(prompt_urls=["https://shop.example/"])
+    tok = register_then_main(env, prompt_urls=["https://shop.example/"])
     run = env.app.registry.lookup(tok)
     actions = [{"type": "click", "selector": "#" + "x" * 2100} for _ in range(32)]
     status, _ = env.vm(tok, "/v1/scraper/intercept",

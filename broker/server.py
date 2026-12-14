@@ -248,15 +248,32 @@ class Broker:
         # A drain is under way: serve the runs already registered, refuse
         # new ones. Without this a terminal stop's wait for an empty
         # registry could be held open indefinitely by fresh arrivals, and a
-        # run admitted here would be orphaned seconds later anyway. The MCP
-        # matches exactly `stopping` (docs §12.4): in the transition era,
-        # where code⁻¹ runs, it takes legacy for that attempt; in
-        # `broker-only` it waits the restart grace for a successor, then
-        # fails closed.
+        # run admitted here would be orphaned seconds later anyway. A
+        # pre-broker scraper is refused the same way. The MCP matches each
+        # token exactly (docs §12.4): in the transition era, where code⁻¹
+        # and the scraper's roll run, it takes legacy for that attempt; in
+        # `broker-only` it waits the restart grace, then fails closed. No
+        # I/O under `_admission`: the capability read comes first.
+        if self._scraper_pre_broker():
+            return 503, {"status": "error", "error": "scraper-pre-broker"}
         with self._admission:
             if self.stopping:
                 return 503, {"status": "error", "error": "stopping"}
             return self._register_admitted(body)
+
+    def _scraper_pre_broker(self) -> bool:
+        """Is the running scraper known to be a pre-broker one (no nav gate,
+        §12.4)? A cached "pre-broker" is read afresh before it refuses: a
+        refused run makes no scraper call through the broker, so no reply
+        would ever drop it after the scraper's roll. Unknown is not
+        pre-broker: the routes that need the gate refuse it per call."""
+        try:
+            if self.scraper.capability().nav_gate:
+                return False
+            self.scraper.forget_capability()
+            return not self.scraper.capability().nav_gate
+        except RouteError:
+            return False
 
     def stop_admitting(self) -> None:
         """Refuse new registrations from now on (a drain, §12.2)."""

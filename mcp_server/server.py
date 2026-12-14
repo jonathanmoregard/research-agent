@@ -794,8 +794,10 @@ def _broker_admin(method: str, path: str, body: dict | None, *,
         raise _BrokerUnavailable("io") from None
     finally:
         conn.close()
-    if status == 503 and len(raw) <= _BROKER_REPLY_CAP and _says_stopping(raw):
-        raise _BrokerUnavailable("stopping")
+    refusal = _not_serving_refusal(raw) if status == 503 and len(raw) <= _BROKER_REPLY_CAP \
+        else None
+    if refusal:
+        raise _BrokerUnavailable(refusal)
     if status != 200 or len(raw) > _BROKER_REPLY_CAP:
         raise _BrokerUnavailable(f"status-{status}")
     try:
@@ -807,24 +809,31 @@ def _broker_admin(method: str, path: str, body: dict | None, *,
     return reply
 
 
-def _says_stopping(raw: bytes) -> bool:
-    """Is this 503 body the broker's terminal serve-out refusal, exactly?
+# The broker's not-serving refusals of a registration (broker/server.py
+# `_register`): it is draining (`stopping`), or its scraper has no nav gate
+# yet (`scraper-pre-broker`, the skew before the scraper's roll).
+_BROKER_REFUSALS = ("stopping", "scraper-pre-broker")
 
-    The body is matched against one token and never passed on (closed
-    vocabulary): anything else, malformed included, stays `status-503`."""
+
+def _not_serving_refusal(raw: bytes) -> str | None:
+    """Which not-serving refusal is this 503 body, exactly, if any?
+
+    The body is matched against the fixed tokens and never passed on
+    (closed vocabulary): the token returned is our own constant, and
+    anything else, malformed included, is None and stays `status-503`."""
     try:
         reply = json.loads(raw)
     except (json.JSONDecodeError, UnicodeDecodeError):
-        return False
-    return isinstance(reply, dict) and reply.get("error") == "stopping"
+        return None
+    error = reply.get("error") if isinstance(reply, dict) else None
+    return next((t for t in _BROKER_REFUSALS if error == t), None)
 
 
-# A broker that is not serving: refusing registrations while it serves its
-# registered runs out before exiting (`stopping`, broker/server.py
-# `_serve_runs_out`), or gone or cut before it answered (`unreachable`, `io`).
-# Every other registration failure is a broker that IS there and said no, and
-# fails closed in every era.
-_BROKER_NOT_SERVING = frozenset({"stopping", "unreachable", "io"})
+# A broker that is not serving: refusing registrations (`_BROKER_REFUSALS`),
+# or gone or cut before it answered (`unreachable`, `io`). Every other
+# registration failure is a broker that IS there and said no, and fails
+# closed in every era.
+_BROKER_NOT_SERVING = frozenset({*_BROKER_REFUSALS, "unreachable", "io"})
 
 
 def _fit_prompt_urls(urls: list[str]) -> list[str]:
@@ -1035,10 +1044,11 @@ def _decide_attempt(report_id: str, provider: str, full_prompt: str, *,
                               report_id, mode, reason, era)
                     raise
                 # Listening when the era was read, not serving now: a terminal
-                # serve-out (code⁻¹, T6b) or an exit. In the transition era
-                # that is the state `no-broker` covers, so legacy; a stopping
-                # broker must cost no call (§12.6). `broker-only` already rode
-                # out the restart grace: closed.
+                # serve-out (code⁻¹, T6b), an exit, or a scraper not rolled
+                # yet (no nav gate). In the transition era that is the state
+                # `no-broker` covers, so legacy; a stopping broker must cost
+                # no call (§12.6). `broker-only` already rode out the restart
+                # grace: closed.
                 _LOG.warning("broker not serving id=%s cause=%s era=%s",
                              report_id, cause, era)
                 if cause == "io":
@@ -1046,7 +1056,8 @@ def _decide_attempt(report_id: str, provider: str, full_prompt: str, *,
                     # the orphan so it cannot hold a serve-out open.
                     _broker_deregister(report_id)
                 mode = "closed" if era == "broker-only" else "legacy"
-                reason = "broker-stopping"
+                reason = "scraper-pre-broker" if cause == "scraper-pre-broker" \
+                    else "broker-stopping"
         payload = ""
         try:
             _, now, _ = _read_era()

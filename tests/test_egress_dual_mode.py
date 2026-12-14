@@ -750,6 +750,37 @@ def test_transition_era_takes_legacy_from_a_stopping_broker(dial, era):
     assert f"mode=legacy reason=broker-stopping era={era or 'absent'}" in dial.mode_line()
 
 
+SCRAPER_PRE_BROKER = (503, {"status": "error", "error": "scraper-pre-broker"})
+
+
+@pytest.mark.parametrize("era", ["legacy-ok", None])
+def test_transition_era_takes_legacy_from_a_broker_whose_scraper_is_pre_broker(dial, era):
+    """The broker refuses a run while its scraper has no nav gate (skew:
+    new guest, scraper not rolled yet). Same fallback as `stopping`."""
+    if era:
+        dial.era.write_text(era + "\n")
+    b = dial.broker(respond=lambda m: SCRAPER_PRE_BROKER if m == "POST" else None)
+    try:
+        rc, _ = dial.run()
+    finally:
+        b.shutdown()
+    assert rc == 0 and len(dial.calls) == 1
+    _legacy_fields_shipped(dial)
+    assert f"mode=legacy reason=scraper-pre-broker era={era or 'absent'}" in dial.mode_line()
+
+
+def test_broker_only_with_a_pre_broker_scraper_fails_closed(dial):
+    dial.era.write_text("broker-only\n")
+    b = dial.broker(respond=lambda m: SCRAPER_PRE_BROKER if m == "POST" else None)
+    try:
+        with pytest.raises(server._BrokerUnavailable, match="^scraper-pre-broker$"):
+            dial.run()
+    finally:
+        b.shutdown()
+    assert dial.calls == [] and dial.keyring_calls == []
+    assert "mode=closed reason=scraper-pre-broker era=broker-only" in dial.mode_line()
+
+
 def test_transition_era_stopping_broker_with_no_keys_fails_closed(dial, monkeypatch):
     dial.era.write_text("legacy-ok\n")
     for k in KEY_ENV:
