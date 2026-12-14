@@ -2070,6 +2070,16 @@ would have come back "verified" without having been tested. Run T1 before trusti
     `closed reason=legacy-no-keys` without keys), and after the restart grace
     `mode=closed reason=scraper-pre-broker` in `broker-only`. So a broker-mode run never runs
     without the nav gate; the skew window is served in legacy, which is today's exposure.
+    **`GET /admin/health` reports that same reading** (added 2026-12-14) as
+    `"scraper_capability"`, exactly one of `"broker"` (nav gate present: runs are admitted),
+    `"legacy"` (pre-broker scraper: registrations get `scraper-pre-broker`) or `"unknown"`
+    (`/health` unreachable, stalled, malformed, or a value outside that reading). The broker
+    names each value from its capability cache and never passes the cached field through. Health
+    takes the same bounded, single-flight read registration does, so a stalled scraper costs it at
+    most `SCRAPER_HEALTH_TIMEOUT_S` (3 s) and answers `unknown`; a cached `legacy` is read afresh
+    first, so health turns `broker` on the first read after the scraper's roll. G3 (nixos-config
+    #444) requires `broker`; the switchover lane expects `legacy` before the scraper VM rolls.
+    The other fields are unchanged: `status`, `active_runs`, `code`, `code_root`.
   - A probe that gets ssh rc 255 (or times out) is a transport failure and follows the dial's own
     rc=255 policy: wait for sshd, re-ask on the next attempt.
   - **Every attempt decides afresh** (fixed 2026-12-01): an rc=255 re-dial re-reads the era file

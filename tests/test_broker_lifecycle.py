@@ -663,8 +663,10 @@ def test_a_terminal_stop_with_every_wait_stalled_ends_by_its_deadline(tmp_path):
     try:
         p = rig.start()
         token = rig.register()  # never deregistered: the serve-out runs its budget
+        # Serving. Health reads the scraper capability too (404: unknown), so
+        # it is asked before the stall.
+        assert rig.admin_call("GET", "/admin/health")[0] == 200
         rig.scraper.health_delay = 60  # from here the open's capability read stalls
-        assert rig.admin_call("GET", "/admin/health")[0] == 200   # serving
         t0 = time.monotonic()
         p.send_signal(signal.SIGTERM)
         time.sleep(0.2)
@@ -683,11 +685,11 @@ def test_a_terminal_stop_with_every_wait_stalled_ends_by_its_deadline(tmp_path):
         for t in threads:
             t.start()
         settle = time.monotonic() + 1.0
-        while (len(rig.scraper.hits) < 4 or rig.scraper.health_gets < 2) \
+        while (len(rig.scraper.hits) < 4 or rig.scraper.health_gets < 3) \
                 and time.monotonic() < settle:
             time.sleep(0.02)
-        # One read by the registration, one by the open, stalled.
-        assert len(rig.scraper.hits) == 4 and rig.scraper.health_gets == 2
+        # One read by the registration, one by health, one by the open, stalled.
+        assert len(rig.scraper.hits) == 4 and rig.scraper.health_gets == 3
         assert p.poll() is None, "the serve-out must still be serving"
         try:
             p.wait(budget + 10)

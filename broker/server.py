@@ -236,7 +236,8 @@ class Broker:
     def handle_admin(self, method: str, path: str, body: dict | None) -> tuple[int, dict]:
         if method == "GET" and path == "/admin/health":
             return 200, {"status": "ok", "active_runs": self.registry.active(),
-                         "code": self.loaded_digest, "code_root": self.loaded_root}
+                         "code": self.loaded_digest, "code_root": self.loaded_root,
+                         "scraper_capability": self._scraper_capability()}
         if method == "POST" and path == "/admin/runs":
             return self._register(body)
         m = _ADMIN_RUN_PATH.match(path)
@@ -254,26 +255,36 @@ class Broker:
         # and the scraper's roll run, it takes legacy for that attempt; in
         # `broker-only` it waits the restart grace, then fails closed. No
         # I/O under `_admission`: the capability read comes first.
-        if self._scraper_pre_broker():
+        if self._scraper_capability() == "legacy":
             return 503, {"status": "error", "error": "scraper-pre-broker"}
         with self._admission:
             if self.stopping:
                 return 503, {"status": "error", "error": "stopping"}
             return self._register_admitted(body)
 
-    def _scraper_pre_broker(self) -> bool:
-        """Is the running scraper known to be a pre-broker one (no nav gate,
-        §12.4)? A cached "pre-broker" is read afresh before it refuses: a
-        refused run makes no scraper call through the broker, so no reply
-        would ever drop it after the scraper's roll. Unknown is not
-        pre-broker: the routes that need the gate refuse it per call."""
+    def _scraper_capability(self) -> str:
+        """The running scraper's capability as one of "broker" (nav gate,
+        §12.4), "legacy" (pre-broker: no nav gate) or "unknown".
+        Registration refuses on "legacy"; /admin/health reports it (G3).
+
+        A cached "legacy" is read afresh before it is believed: a refused run
+        makes no scraper call through the broker, so no reply would ever drop
+        it after the scraper's roll. Unknown is not legacy: the routes that
+        need the gate refuse it per call. Each read is the bounded,
+        single-flight capability read. The values are named, never passed
+        through: a nav_gate that is not a bool is "unknown"."""
         try:
-            if self.scraper.capability().nav_gate:
-                return False
+            if self.scraper.capability().nav_gate is True:
+                return "broker"
             self.scraper.forget_capability()
-            return not self.scraper.capability().nav_gate
+            nav_gate = self.scraper.capability().nav_gate
         except RouteError:
-            return False
+            return "unknown"
+        if nav_gate is True:
+            return "broker"
+        if nav_gate is False:
+            return "legacy"
+        return "unknown"
 
     def stop_admitting(self) -> None:
         """Refuse new registrations from now on (a drain, §12.2)."""

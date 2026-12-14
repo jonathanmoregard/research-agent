@@ -877,6 +877,60 @@ def test_a_registration_is_admitted_while_the_scraper_capability_is_unknown(env)
     assert status == 200, reply
 
 
+def _health_capability(env) -> str:
+    status, reply = env.app.handle_admin("GET", "/admin/health", None)
+    assert status == 200, reply
+    return reply["scraper_capability"]
+
+
+def test_health_reports_a_nav_gated_scraper_as_broker(env):
+    """G3 (nixos-config #444) asks the broker live: `broker` means the
+    scraper behind it gates navigations, so broker-mode runs are admitted."""
+    assert _health_capability(env) == "broker"
+
+
+def test_health_reports_a_pre_broker_scraper_as_legacy(env):
+    """The switchover lane expects `legacy` before the scraper VM rolls."""
+    as_main_scraper(env.scraper)
+    assert _health_capability(env) == "legacy"
+
+
+def test_health_reports_an_unreadable_scraper_as_unknown(env):
+    env.scraper.health = None               # /health 404
+    assert _health_capability(env) == "unknown"
+
+
+def test_health_rereads_a_cached_pre_broker_capability(env):
+    """A cached "legacy" is not trusted: once the scraper has rolled, health
+    says so on its next read, with no scraper call in between."""
+    as_main_scraper(env.scraper)
+    assert _health_capability(env) == "legacy"
+    env.scraper.boot = "c0de" * 8
+    env.scraper.health, env.scraper.body_max = new_scraper_health(env.scraper.boot), None
+    assert _health_capability(env) == "broker"
+
+
+def test_health_names_the_capability_and_never_passes_it_through(env, monkeypatch):
+    """Only the named values cross: a capability value outside True/False
+    (truthy or not) is `unknown`, never `broker` and never echoed."""
+    for odd in ("yes", 1, None):
+        cap = scraper_proxy.Capability(nav_gate=odd, body_max=64 * 1024, boot_id="")
+        monkeypatch.setattr(env.app.scraper, "capability", lambda cap=cap: cap)
+        assert _health_capability(env) == "unknown", odd
+
+
+def test_health_does_not_block_on_a_stalled_scraper(env, monkeypatch):
+    """A scraper that accepts and never answers costs health one bounded
+    capability read, the one registration already makes."""
+    monkeypatch.setattr(config, "SCRAPER_HEALTH_TIMEOUT_S", T)
+    handler = env.scraper.RequestHandlerClass
+    monkeypatch.setattr(handler, "do_GET", lambda self: time.sleep(3.0))
+    env.app.scraper.forget_capability()
+    t0 = time.monotonic()
+    assert _health_capability(env) == "unknown"
+    assert time.monotonic() - t0 <= T + SLACK
+
+
 def _click(env, tok, s):
     assert env.vm(tok, s + "/act", {"actions": [{"type": "click", "target": {"ref": "e1"}}]})[0] == 200
     return env.scraper.requests[-1][1]
