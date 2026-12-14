@@ -50,6 +50,8 @@ Lifecycle (docs/egress-broker.md §12.2). Code is a pinned store path
          TimeoutStopSec covers STOP_BUDGET_S + STOP_RESERVE_S, so this
          write always runs. A SIGKILL before it (an OOM kill) costs the
          registry: the successor starts empty and those runs fail closed.
+         A save that fails or overruns its reserve exits 1, not 0, so
+         systemd records the failed handover or stop.
 """
 from __future__ import annotations
 
@@ -151,16 +153,31 @@ class Broker:
         return text
 
     # --- VM listener ----------------------------------------------------------
-    def handle_vm(self, method: str, path: str, auth: str, body: dict | None
-                  ) -> tuple[int, dict, Run | None, str]:
-        """Returns (status, reply, run, reason)."""
+    def vm_refusal(self, method: str, path: str, auth: str
+                   ) -> tuple[int, dict, None, str] | None:
+        """The answer a VM request gets from its request line and headers
+        alone (health, 404, 401), or None if it needs its body: a caller
+        with no run behind it is answered before its body is read."""
         if method == "GET" and path == "/v1/health":
             return 200, {"status": "ok"}, None, ""
         if method != "POST" or not (path in KEYED_ROUTES or path.startswith("/v1/scraper/")):
             return 404, {"status": "error", "error": "not found"}, None, "not_found"
+        if self._run_of(auth) is None:
+            return 401, {"status": "error", "error": RUN_GONE}, None, "unauthenticated"
+        return None
+
+    def _run_of(self, auth: str) -> Run | None:
         token = auth[len("Bearer "):].strip() if auth.startswith("Bearer ") else ""
-        run = self.registry.lookup(token) if token else None
-        if run is None:
+        return self.registry.lookup(token) if token else None
+
+    def handle_vm(self, method: str, path: str, auth: str, body: dict | None
+                  ) -> tuple[int, dict, Run | None, str]:
+        """Returns (status, reply, run, reason)."""
+        refusal = self.vm_refusal(method, path, auth)
+        if refusal is not None:
+            return refusal
+        run = self._run_of(auth)
+        if run is None:  # revoked or expired since the headers were checked
             return 401, {"status": "error", "error": RUN_GONE}, None, "unauthenticated"
         if body is None:
             return 400, {"status": "error", "error": "bad json"}, run, "bad_request"
@@ -494,20 +511,31 @@ class VMHandler(_Handler):
     def _handle(self) -> None:
         t0 = time.monotonic()
         path = self.path.split("?", 1)[0]
-        big = path.endswith("/act") or path == "/v1/scraper/intercept"
-        body = self._body(config.MAX_BROWSER_BODY_BYTES if big else config.MAX_BODY_BYTES) \
-            if self.command == "POST" else {}
+        auth = self.headers.get("Authorization", "")
+        # A call with no run behind it is answered from its headers: its
+        # body is never read, so it holds this thread for no read timeout.
+        # The unread body is why the connection then closes.
+        answer = self.app.vm_refusal(self.command, path, auth)
+        body = None
+        if answer is None:
+            big = path.endswith("/act") or path == "/v1/scraper/intercept"
+            body = self._body(config.MAX_BROWSER_BODY_BYTES if big else config.MAX_BODY_BYTES)
+        else:
+            self.close_connection = True
         if not self._received():
             return
-        status, reply, run, reason = self.app.handle_vm(
-            self.command, path, self.headers.get("Authorization", ""), body)
-        self._reply(status, reply)
-        if path != "/v1/health":
-            detail = reply.get("error", "") if status != 200 else ""
-            log(f"run={run.run_id if run else '-'} {self.command} {path} {status} "
-                f"reason={reason or '-'} upstream={reply.get('upstream_status', '-')} "
-                f"ms={int((time.monotonic() - t0) * 1000)}"
-                + (f" detail={self.app.scrub(str(detail))[:300]!r}" if detail else ""))
+        status, reply, run, reason = answer or self.app.handle_vm(self.command, path, auth, body)
+        # Logged even when the reply cannot be written (the client left):
+        # runbook item 6 counts these lines (§12.6).
+        try:
+            self._reply(status, reply)
+        finally:
+            if path != "/v1/health":
+                detail = reply.get("error", "") if status != 200 else ""
+                log(f"run={run.run_id if run else '-'} {self.command} {path} {status} "
+                    f"reason={reason or '-'} upstream={reply.get('upstream_status', '-')} "
+                    f"ms={int((time.monotonic() - t0) * 1000)}"
+                    + (f" detail={self.app.scrub(str(detail))[:300]!r}" if detail else ""))
 
     do_GET = do_POST = do_DELETE = _handle
 
@@ -537,8 +565,14 @@ class _Draining:
     # 15 s read timeout) or trickles bytes (forever).
     daemon_threads = True
     block_on_close = False
+    # Connection threads this listener may run at once; None: no cap. Set
+    # on the VM listener only (make_server); past it a new connection is
+    # closed at once, never queued on a thread.
+    conn_slots: threading.BoundedSemaphore | None = None
 
     def __init__(self, *args, **kwargs):
+        self._refused = 0
+        self._refused_logged = -math.inf
         self._unfinished: set = set()
         self._cut: set = set()
         self._conn_lock = threading.Lock()
@@ -547,12 +581,43 @@ class _Draining:
         super().__init__(*args, **kwargs)
 
     def process_request(self, request, client_address) -> None:
-        t = threading.Thread(target=self.process_request_thread,
-                             args=(request, client_address), daemon=True)
+        slots = self.conn_slots
+        if slots is not None and not slots.acquire(blocking=False):
+            self._refuse(request)
+            return
+        t = threading.Thread(target=self._serve_one, args=(request, client_address, slots),
+                             daemon=True)
         with self._conn_lock:
             self._requests = [r for r in self._requests if r.is_alive()]
             self._requests.append(t)
-        t.start()
+        try:
+            t.start()
+        except BaseException:
+            # No thread (TasksMax): socketserver closes the connection; the
+            # slot it would have held is given back.
+            if slots is not None:
+                slots.release()
+            raise
+
+    def _serve_one(self, request, client_address, slots) -> None:
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            if slots is not None:
+                slots.release()
+
+    def _refuse(self, request) -> None:
+        """Close a connection over the cap; say so at most every 10 s, so a
+        flood of them cannot flood the journal too."""
+        self.shutdown_request(request)
+        now = time.monotonic()
+        with self._conn_lock:
+            self._refused += 1
+            if now - self._refused_logged < 10.0:
+                return
+            n, self._refused, self._refused_logged = self._refused, 0, now
+        log(f"vm listener full ({config.VM_MAX_CONNECTIONS} connections): "
+            f"closed {n} new connection(s)")
 
     def join_requests(self, deadline: float) -> int:
         """Join the request threads until `deadline` (time.monotonic);
@@ -623,6 +688,8 @@ def make_server(sock: socket.socket, handler: type[_Handler], app: Broker):
     srv.socket.close()
     srv.socket = sock
     srv.server_address = sock.getsockname()
+    if issubclass(handler, VMHandler):
+        srv.conn_slots = threading.BoundedSemaphore(config.VM_MAX_CONNECTIONS)
     return srv
 
 
@@ -788,9 +855,11 @@ def serve(app: Broker, socks: dict[str, socket.socket]) -> int:
     # The one state save: the handover includes work finished during the
     # drain. Inside STOP_RESERVE_S, never past the deadline plus that
     # reserve, which is what TimeoutStopSec covers.
-    _save(app, min(time.monotonic(), app.stop.deadline) + config.STOP_RESERVE_S)
+    # Exit 1 when it failed or overran: the successor may start without the
+    # runs, and systemd should record that rather than a clean stop.
+    saved = _save(app, min(time.monotonic(), app.stop.deadline) + config.STOP_RESERVE_S)
     log("drained, exiting")
-    return 0
+    return 0 if saved else 1
 
 
 def _save(app: Broker, deadline: float | None = None) -> bool:

@@ -741,8 +741,33 @@ def test_a_stalled_state_save_does_not_hold_the_stop_past_its_reserve(tmp_path):
             raise
         took = time.monotonic() - t0
         err = p.stderr.read()
-        assert p.returncode == 0, err
+        assert p.returncode == 1, err       # the state may be lost: a failed stop
         assert took <= reserve + 1.0, f"stop took {took:.1f}s against a {reserve}s reserve: {err}"
         assert "state save not finished by its deadline" in err, err
+    finally:
+        rig.close()
+
+
+def test_a_reload_whose_state_save_fails_exits_non_zero(tmp_path):
+    """Arch 20 (review round 8). The handover is the one save; when it fails
+    the successor starts without the runs, so the exit says so and systemd
+    records the unit failed, instead of a clean 0 over a stranded registry."""
+    rig = Rig(tmp_path, delay=0.05, config={
+        "STOP_BUDGET_S": 2.0, "STOP_REPLY_GRACE_S": 0.2, "STOP_RESERVE_S": 1.0})
+    srv = rig.code / "broker" / "server.py"
+    text = srv.read_text()
+    anchor = "        fd, tmp = tempfile.mkstemp(dir=self.state_dir, prefix=\".runs.\")  # 0600\n"
+    assert anchor in text
+    srv.write_text(text.replace(anchor, "        raise OSError(28, 'No space left on device')\n"
+                                + anchor))
+    try:
+        p = rig.start()
+        rig.register()
+        rig.change_code()
+        p.send_signal(signal.SIGHUP)
+        rc = p.wait(10)
+        err = p.stderr.read()
+        assert "state save failed: OSError" in err, err
+        assert rc == 1, (rc, err)
     finally:
         rig.close()

@@ -130,7 +130,7 @@ class FakeScraper(http.server.ThreadingHTTPServer):
                 if key in stub.gates:
                     arrived, release = stub.gates[key]
                     arrived.set()
-                    release.wait(10)
+                    release.wait()          # every gating test sets it in a finally
                 status, reply = stub.replies.get(key, (200, {"status": "ok"}))
                 self._send(status, reply)
 
@@ -1464,7 +1464,7 @@ def test_a_registration_cannot_land_after_the_terminal_drain_saw_none(env, monke
 
     def slow_register(*a, **kw):
         entered.set()
-        release.wait(5)
+        release.wait()                      # set below, in a finally
         return real(*a, **kw)
 
     monkeypatch.setattr(env.app.registry, "register", slow_register)
@@ -1476,15 +1476,18 @@ def test_a_registration_cannot_land_after_the_terminal_drain_saw_none(env, monke
         "POST", "/admin/runs", {"run_id": RUN_A, "depth": "normal", "prompt_urls": [],
                                 "ttl_s": 600})))
     t.start()
-    assert entered.wait(5)
-    def terminal_stop():
-        env.app.stop_admitting()            # what `serve` does as the drain begins
-        server._serve_runs_out(env.app)
+    try:
+        assert entered.wait(5)
 
-    drain = threading.Thread(target=terminal_stop)
-    drain.start()
-    time.sleep(0.2)
-    release.set()
+        def terminal_stop():
+            env.app.stop_admitting()        # what `serve` does as the drain begins
+            server._serve_runs_out(env.app)
+
+        drain = threading.Thread(target=terminal_stop)
+        drain.start()
+        time.sleep(0.2)
+    finally:
+        release.set()
     t.join(5)
     drain.join(5)
     end = [line for line in lines if line.startswith("terminal stop: ")][-1]
@@ -2199,7 +2202,7 @@ def test_a_mint_queued_behind_a_refused_mint_is_not_sent(env):
         if url == marketplaces.EBAY_TOKEN_URL:
             mints.append(url)
             arrived.set()
-            release.wait(5)
+            release.wait()                  # the test's finally always sets it
             return 429, b'{"error": "rate"}'
         return 200, b'{"itemSummaries": []}'
 
@@ -2338,3 +2341,135 @@ def test_the_per_url_overhead_the_bound_assumes_holds(length):
         tracemalloc.stop()
     overhead = (retained - led.text_bytes) / len(led)
     assert overhead <= config.LEDGER_URL_OVERHEAD_B, overhead
+
+
+# --- review round 8 (PR 54): the VM listener ------------------------------------
+
+def _serve_vm(app, handler=None):
+    srv = server.make_server(socket.create_server(("127.0.0.1", 0), backlog=64),
+                             handler or server.VMHandler, app)
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02},
+                     daemon=True).start()
+    return srv
+
+
+def test_a_call_whose_reply_fails_is_still_logged(env, monkeypatch):
+    """UD8. Runbook item 6 counts `401 reason=unauthenticated` lines in the
+    journal; a client gone before the reply (the write raises) skipped them."""
+    lines: list[str] = []
+    monkeypatch.setattr(server, "log", lines.append)
+
+    class Gone(server.VMHandler):
+        def _reply(self, status, body):
+            raise BrokenPipeError(32, "Broken pipe")
+
+    srv = _serve_vm(env.app, Gone)
+    body = b'{"query": "x"}'
+    c = socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=5)
+    try:
+        c.sendall(b"POST /v1/exa/search HTTP/1.0\r\nAuthorization: Bearer not-a-token\r\n"
+                  b"Content-Length: %d\r\n\r\n" % len(body) + body)
+        c.recv(1)                           # EOF once the handler has finished
+    finally:
+        c.close()
+        srv.shutdown()
+        srv.server_close()
+    assert any("POST /v1/exa/search 401 reason=unauthenticated" in ln for ln in lines), lines
+
+
+@pytest.mark.parametrize("auth", [b"", b"Authorization: Bearer not-a-token\r\n"])
+def test_an_unauthenticated_call_is_answered_from_its_headers(env, auth):
+    """Arch 5. A call with no run behind it is refused before its body is
+    read: a client that declares a large body and sends a little of it is
+    answered at once, and holds no thread for the read timeout."""
+    srv = _serve_vm(env.app)
+    c = socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=5)
+    try:
+        c.sendall(b"POST /v1/scraper/session/abababababababab/act HTTP/1.0\r\n" + auth
+                  + b"Content-Length: 200000\r\n\r\n" + b"x" * 1000)
+        c.settimeout(2.0)
+        head = c.recv(64)
+    finally:
+        c.close()
+        srv.shutdown()
+        srv.server_close()
+    assert head.startswith(b"HTTP/1.0 401 "), head
+
+
+def test_the_vm_listener_caps_its_concurrent_connections(env, monkeypatch):
+    """Arch 5. Every accepted connection is a thread; past the cap a new one
+    is closed at once instead, and a freed slot serves again."""
+    cap = 4
+    monkeypatch.setattr(config, "VM_MAX_CONNECTIONS", cap, raising=False)
+    srv = _serve_vm(env.app)
+    port = srv.server_address[1]
+    idle = [socket.create_connection(("127.0.0.1", port), timeout=5) for _ in range(cap + 6)]
+    try:
+        time.sleep(0.5)                     # accepted; the first `cap` wait for headers
+        closed = []
+        for c in idle:
+            c.settimeout(0.2)
+            try:
+                closed.append(c.recv(1) == b"")
+            except TimeoutError:
+                closed.append(False)
+        assert closed == [False] * cap + [True] * 6, closed
+        for c in idle[:cap]:
+            c.close()                       # EOF: their handlers end, slots free
+        time.sleep(0.3)
+        c = socket.create_connection(("127.0.0.1", port), timeout=5)
+        c.sendall(b"GET /v1/health HTTP/1.0\r\n\r\n")
+        head = c.recv(64)
+        c.close()
+        assert head.startswith(b"HTTP/1.0 200 "), head
+    finally:
+        for c in idle:
+            c.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+UNIT_TASKS_MAX = 64   # research-broker.service TasksMax (nixos-config; §2.2)
+
+
+def test_the_vm_connection_cap_fits_between_the_route_slots_and_the_task_limit():
+    """The cap must take every route slot busy plus the session ops no slot
+    limits, and leave the unit's task limit room for everything else: the
+    fixed threads, the drain's save, admin requests and a libcurl resolver
+    thread per keyed call in flight. Past TasksMax no thread starts at all,
+    so a cap above it would cap nothing."""
+    slots = len(config.ROUTE_BUDGETS) * config.UPSTREAM_CONCURRENCY
+    keyed = len(server.KEYED_ROUTES) * config.UPSTREAM_CONCURRENCY
+    fixed = 5             # main, two accept loops, the sweep, the state save
+    assert config.VM_MAX_CONNECTIONS >= slots + 4
+    assert config.VM_MAX_CONNECTIONS + keyed + fixed + 4 <= UNIT_TASKS_MAX
+
+
+def test_a_connection_thread_that_cannot_start_gives_its_slot_back(env, monkeypatch):
+    """At the unit's task limit a thread does not start; the connection is
+    closed, and the slot it took must not stay taken for good."""
+    monkeypatch.setattr(config, "VM_MAX_CONNECTIONS", 1)
+    srv = _serve_vm(env.app)
+    port = srv.server_address[1]
+    real = threading.Thread.start
+    failed = []
+
+    def start(self):
+        if getattr(self, "_target", None) == srv._serve_one and not failed:
+            failed.append(1)
+            raise RuntimeError("can't start new thread")
+        return real(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    try:
+        first = socket.create_connection(("127.0.0.1", port), timeout=5)
+        assert first.recv(1) == b""         # closed: no thread to serve it
+        first.close()
+        c = socket.create_connection(("127.0.0.1", port), timeout=5)
+        c.sendall(b"GET /v1/health HTTP/1.0\r\n\r\n")
+        head = c.recv(64)
+        c.close()
+        assert failed and head.startswith(b"HTTP/1.0 200 "), head
+    finally:
+        srv.shutdown()
+        srv.server_close()

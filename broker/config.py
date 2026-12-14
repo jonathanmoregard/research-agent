@@ -100,6 +100,17 @@ SHIM_KEYED_TIMEOUT_S = 45.0
 # scraper route's HTTP wait starts after it. In a drain the stop deadline
 # below clamps both.
 ROUTE_SLOT_WAIT_S = 35.0
+# Connections the VM listener serves at once (one thread each); past it a
+# new connection is closed at once. A run token is checked from the headers,
+# so only a peer that sends them slowly can hold one for the 15 s read
+# timeout. 32 = every route slot busy (7 routes x UPSTREAM_CONCURRENCY = 28)
+# plus 4 for the session ops no slot limits (screenshot, save_artifact,
+# close) and /v1/health. It must stay well under the unit's TasksMax=64
+# (§2.2): the other 32 tasks are the main thread, both accept loops, the
+# sweep, the drain's state save, admin requests, and libcurl's resolver
+# thread for each keyed call in flight (up to 5 routes x 4 = 20). A VM flood
+# that used them all would starve registration and the handover save.
+VM_MAX_CONNECTIONS = 32
 # Scraper routes: broker -> scraper HTTP timeout per endpoint, for the whole
 # exchange (connect, send, every byte of the reply), not per socket operation.
 SCRAPER_TIMEOUT_S = {
