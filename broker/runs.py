@@ -138,7 +138,7 @@ class Run:
         """The snapshot sent with every open/act/intercept: the request's own
         URLs, then the newest ledger URLs, capped by count and by serialized
         size (`max_bytes`, what the request leaves of the scraper's body cap;
-        see scraper_proxy._with_nav_policy). Dropping the oldest fails closed:
+        see scraper_proxy._nav_policy). Dropping the oldest fails closed:
         a navigation to one of them is refused, never let through."""
         with self.lock:
             urls = [u for u in (urlpolicy.normalize(x) for x in extra) if u]

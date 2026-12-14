@@ -122,16 +122,9 @@ SCRAPER_TIMEOUT_S = {
     "save_artifact": 135.0,
     "close": 135.0,
 }
-# Reading the scraper's capability (GET /health, once per scraper
-# incarnation) before an open/act/intercept: it fits inside the shim's
-# margin over the scraper wait (tests/test_broker.py). One read is in flight
-# at a time, and every request that needs the capability meanwhile takes its
-# answer (scraper_proxy.Scraper.capability), so a request waits for one read,
-# never a queue of them.
+# Reading the scraper's capability (GET /health, uncached): once per
+# registration and once per /admin/health (scraper_proxy.Scraper.nav_gate).
 SCRAPER_HEALTH_TIMEOUT_S = 3.0
-# A failed read is remembered this long: requests meanwhile get `502 scraper
-# unavailable` at once instead of each waiting out a read of their own.
-SCRAPER_HEALTH_FAILURE_TTL_S = 2.0
 # What the shims wait for the broker (mirrored in agent/shims; tested).
 SHIM_SCRAPER_TIMEOUT_S = {
     "render": 115.0,
@@ -196,8 +189,8 @@ DRAIN_RUNS_BUDGET_S = 150.0
 # timeout, which a hand-kept sum of timeouts did in four review rounds.
 #
 # The size is a choice, not a bound anything depends on: the serve-out
-# (150 s) plus one act taken as it ends (2 s read grace, 35 s slot wait, 3 s
-# capability read, 165 s act) and its reply grace fit, so that act normally
+# (150 s) plus one act taken as it ends (2 s read grace, 35 s slot wait,
+# 165 s act) and its reply grace fit, so that act normally
 # finishes instead of being cut.
 STOP_BUDGET_S = 360.0
 STOP_REPLY_GRACE_S = 2.0

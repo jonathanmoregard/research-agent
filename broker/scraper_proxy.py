@@ -15,13 +15,10 @@ from __future__ import annotations
 import http.client
 import json
 import math
-import re
 import socket
-import threading
 import time
 import urllib.parse
-from dataclasses import dataclass, field
-from email.message import Message
+from dataclasses import dataclass
 
 from broker import config, stopclock
 from broker.runs import RUN_GONE, RouteError, Run, log
@@ -35,24 +32,9 @@ MAX_ACT_ACTIONS = 20
 _SID_CHARS = set("0123456789abcdef")
 
 
-# origin/main's scraper caps every body at 64 KiB and has no nav gate. The
-# broker meets it between a pin bump and the scraper VM's roll (§12.4).
-MAIN_SCRAPER_BODY_MAX = 64 * 1024
-_BOOT_RE = re.compile(r"[0-9a-f]{32}")
-
-
-@dataclass(frozen=True)
-class Capability:
-    """What the running scraper takes, read from its /health per incarnation.
-
-    nav_gate: it gates navigations against a sent nav_policy.
-    body_max: the largest open/act/intercept body it accepts.
-    boot_id:  its X-Scraper-Boot; "" for a scraper that predates this.
-    """
-
-    nav_gate: bool
-    body_max: int
-    boot_id: str
+# The body cap of the scraper's gated routes, a protocol constant of the route
+# (scraper/server.py MAX_POLICY_REQUEST_BYTES), never read from the scraper.
+POLICY_BODY_MAX = urlpolicy.POLICY_REQUEST_MAX_BYTES
 
 
 @dataclass(frozen=True)
@@ -65,21 +47,6 @@ class Cost:
     typed: int = 0
     drags: int = 0
     xy: int = 0
-
-
-def parse_capability(health) -> Capability | None:
-    """Closed reading of a /health body: this branch's scraper, main's, or
-    None (unknown, so the caller fails closed). Only the named fields count."""
-    if not isinstance(health, dict) or health.get("status") != "ok":
-        return None
-    if "nav_gate" not in health and "policy_body_max_bytes" not in health:
-        return Capability(nav_gate=False, body_max=MAIN_SCRAPER_BODY_MAX, boot_id="")
-    cap, boot = health.get("policy_body_max_bytes"), health.get("boot_id")
-    if health.get("nav_gate") is not True or not isinstance(cap, int) \
-            or not MAIN_SCRAPER_BODY_MAX <= cap <= 64 * 1024 * 1024 \
-            or not isinstance(boot, str) or not _BOOT_RE.fullmatch(boot):
-        return None
-    return Capability(nav_gate=True, body_max=cap, boot_id=boot)
 
 
 class _DeadlineSocket(socket.socket):
@@ -138,15 +105,6 @@ class _Connection(http.client.HTTPConnection):
         self.sock = sock
 
 
-@dataclass
-class _Flight:
-    """One /health read in progress, and the answer every waiter takes."""
-
-    gen: int
-    done: threading.Event = field(default_factory=threading.Event)
-    cap: Capability | None = None
-
-
 class Scraper:
     """HTTP client for the scraper API (host loopback hostfwd)."""
 
@@ -157,107 +115,52 @@ class Scraper:
         # The broker's drain deadline (server.Broker sets its own); never
         # started here, so a bare client clamps nothing.
         self.stop = stopclock.StopClock()
-        # Guards the four fields below; no I/O happens under it.
-        self._cap_lock = threading.Lock()
-        self._cap: Capability | None = None
-        self._gen = 0                    # bumped whenever the cached cap is dropped
-        self._flight: _Flight | None = None
-        self._failed_until = 0.0         # time.monotonic(); a failed read is remembered
 
     def _exchange(self, method: str, path: str, body: bytes | None, headers: dict,
-                  timeout_s: float, limit: int) -> tuple[int, Message, bytes]:
+                  timeout_s: float, limit: int) -> tuple[int, bool, bytes]:
         """One HTTP exchange, all of it inside min(timeout_s, the stop cut).
-        No answer is OSError / http.client.HTTPException; past the cut that
-        is at once, and nothing is sent."""
+        Returns (status, whether the reply named a scraper boot, body). No
+        answer is OSError / http.client.HTTPException; past the cut that is
+        at once, and nothing is sent.
+
+        A reply sent before the body was read (main's 404 for a gated route,
+        its 400 for a body over 64 KiB) is still read: the scraper may reset
+        the connection while the body is going out, after its answer."""
         deadline = self.stop.until(time.monotonic() + timeout_s)
         url = urllib.parse.urlsplit(self.base)
         conn = _Connection(url.hostname or "127.0.0.1", url.port or 80, deadline)
         try:
-            conn.request(method, path, body=body, headers=headers)
+            try:
+                conn.request(method, path, body=body, headers=headers)
+            except (BrokenPipeError, ConnectionResetError):
+                if conn.sock is None:
+                    raise
             resp = conn.getresponse()
-            return resp.status, resp.headers, resp.read(limit)
+            return resp.status, bool(resp.headers.get("X-Scraper-Boot")), resp.read(limit)
         finally:
             conn.close()
 
-    def capability(self) -> Capability:
-        """The scraper's capability, read once per incarnation: dropped when
-        a reply names another boot (or none) and on a connection failure.
-        Unreadable means RouteError 502, never a guess (§12.4).
-
-        Single-flight: one /health read at a time, made outside the lock, and
-        every request that needs the capability meanwhile takes its answer.
-        Reading under the lock queued them instead, each behind the last
-        one's read (review round 4: an act waited out eight stalled reads).
-        A failed read is remembered for SCRAPER_HEALTH_FAILURE_TTL_S."""
-        with self._cap_lock:
-            if self._cap is not None:
-                return self._cap
-            if time.monotonic() < self._failed_until:
-                raise RouteError(502, "scraper unavailable", "scraper_down")
-            flight = self._flight
-            lead = flight is None
-            if flight is None:
-                flight = self._flight = _Flight(self._gen)
-        if lead:
-            self._lead(flight)
-        else:
-            flight.done.wait(self.stop.left(config.SCRAPER_HEALTH_TIMEOUT_S))
-        if flight.cap is None:
-            raise RouteError(502, "scraper unavailable", "scraper_down")
-        return flight.cap
-
-    def _lead(self, flight: _Flight) -> None:
-        cap = None
+    def nav_gate(self) -> bool | None:
+        """One bounded GET /health, never cached: True for a scraper with the
+        gated routes, False for main's (no `nav_gate` field), None when it is
+        unreadable or anything else. Only the named field counts, and each
+        read is logged."""
         try:
-            cap = self._read_health()
-        finally:
-            with self._cap_lock:
-                self._flight = None
-                flight.cap = cap
-                if cap is None:
-                    if not self.stop.cut():
-                        self._failed_until = time.monotonic() + config.SCRAPER_HEALTH_FAILURE_TTL_S
-                elif flight.gen == self._gen:
-                    # Dropped while the read was out (a reply named another
-                    # boot): the answer serves its waiters, never the cache.
-                    self._cap = cap
-            flight.done.set()
-        if cap is None:
-            if not self.stop.cut():
-                log("scraper capability=unknown")
-            return
-        log("scraper nav-gate=absent" if not cap.nav_gate else
-            f"scraper nav-gate=present policy-body-max={cap.body_max}")
-
-    def _read_health(self) -> Capability | None:
-        """GET /health, parsed closed; None if unreadable or unknown."""
-        try:
-            status, _headers, raw = self._exchange(
+            status, _booted, raw = self._exchange(
                 "GET", "/health", None, {}, config.SCRAPER_HEALTH_TIMEOUT_S, 64 * 1024)
-        except (OSError, http.client.HTTPException):
-            return None   # unreachable: unknown, refused by the caller
-        if status != 200:
-            return None
-        try:
-            return parse_capability(json.loads(raw))
-        except ValueError:
-            return None   # not JSON: unknown
-
-    def _drop(self) -> None:
-        """Drop the cached capability (caller holds _cap_lock)."""
-        self._cap = None
-        self._gen += 1
-
-    def forget_capability(self) -> None:
-        """Drop the cached capability; the next request reads /health again."""
-        with self._cap_lock:
-            self._drop()
-            self._failed_until = 0.0
-
-    def _saw(self, boot: str | None) -> None:
-        with self._cap_lock:
-            if self._cap is not None and (boot or "") != self._cap.boot_id:
-                self._drop()
+            health = json.loads(raw) if status == 200 else None
+        except (OSError, http.client.HTTPException, ValueError):
+            health = None
+        gate = None
+        if isinstance(health, dict) and health.get("status") == "ok":
+            if "nav_gate" not in health:
+                gate = False
+            elif health["nav_gate"] is True:
+                gate = True
+        log("scraper capability=unknown" if gate is None else
+            f"scraper nav-gate=present policy-body-max={POLICY_BODY_MAX}" if gate else
+            "scraper nav-gate=absent")
+        return gate
 
     def _token(self) -> str:
         # Re-read per request: the host rotates it on demand.
@@ -275,37 +178,49 @@ class Scraper:
         return token
 
     def send_for_run(self, run: Run, cost: Cost, path: str, payload: dict,
-                     timeout_s: float) -> tuple[int, dict]:
+                     timeout_s: float, policy: dict | None = None) -> tuple[int, dict]:
         """The one way a run's call reaches the scraper: the bearer, then the
         charge under `run.lock`, refused if the run has retired, then the
         post. A call that cannot be sent costs nothing, and one whose run
-        ended (close_all marks it under the same lock) reaches nothing."""
+        ended (close_all marks it under the same lock) reaches nothing.
+
+        With a `policy`, the call goes to the gated route (/gated + path),
+        which runs it only under the nav gate. Main's scraper has no such
+        route and answers 404 with no boot header: the call is then sent
+        once more, on `path` without the policy, inside the same timeout
+        and charged once. An admitted run may be served by a legacy scraper
+        (a scraper rollback; §12.4, a recorded trade-off)."""
         token = self.bearer()
         with run.lock:
             if run.retired:
                 raise RouteError(401, RUN_GONE, "unauthenticated")
             run.charge(cost.route, cost.actions, cost.typed, cost.drags, cost.xy)
-        return self._post(path, payload, timeout_s, token)
+        if policy is None:
+            return self._post(path, payload, timeout_s, token)[:2]
+        deadline = time.monotonic() + timeout_s
+        status, out, booted = self._post("/gated" + path, dict(payload, nav_policy=policy),
+                                         timeout_s, token)
+        if status != 404 or booted:
+            return status, out
+        log(f"run={run.run_id} scraper has no gated routes: {path} sent ungated")
+        return self._post(path, payload, deadline - time.monotonic(), token)[:2]
 
     def _post(self, path: str, payload: dict, timeout_s: float,
-              token: str) -> tuple[int, dict]:
+              token: str) -> tuple[int, dict, bool]:
         try:
-            status, headers, raw = self._exchange(
+            status, booted, raw = self._exchange(
                 "POST", path, json.dumps(payload).encode("utf-8"),
                 {"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
                 timeout_s, MAX_SCRAPER_REPLY_BYTES + 1)
         except (OSError, http.client.HTTPException):
-            with self._cap_lock:
-                self._drop()   # it may come back as another incarnation
             raise RouteError(502, "scraper unavailable", "scraper_down") from None
-        self._saw(headers.get("X-Scraper-Boot"))
         if len(raw) > MAX_SCRAPER_REPLY_BYTES:
             raise RouteError(502, "scraper response too large", "scraper_error")
         try:
             body = json.loads(raw.decode("utf-8", errors="replace"))
         except json.JSONDecodeError:
             raise RouteError(502, "scraper returned non-json", "scraper_error") from None
-        return status, body if isinstance(body, dict) else {}
+        return status, body if isinstance(body, dict) else {}, booted
 
 
 def _ok(status: int, body: dict) -> bool:
@@ -381,34 +296,17 @@ def _typed(run: Run, fills: list[str], keys: list[str]) -> int:
 _EMPTY_POLICY_BYTES = len(json.dumps({"urls": [], "templates": True}).encode())
 
 
-def _with_nav_policy(scraper: Scraper, run: Run, payload: dict, extra: list[str]) -> None:
-    """Add the nav_policy, sized to what `payload` itself leaves of the body
-    cap the running scraper advertises. Measured, not a fixed reserve: the
-    broker accepts act/intercept bodies up to MAX_BROWSER_BODY_BYTES, and
-    `post` re-serializes them with ensure_ascii, which can triple non-ASCII
-    text. 64 bytes cover the `, "nav_policy": ` key the policy is added under.
-
-    The key goes on EVERY open/act/intercept, whatever the cached capability:
-    its presence is what tells a gated scraper this is a broker request
-    (sessions.nav_policy_of). Main's scraper (before its roll) ignores it and
-    gets one trimmed to its 64 KiB cap. A cache gone stale by a roll to a new
-    scraper therefore means a smaller snapshot, which fails closed; it never
-    means a request the new scraper reads as legacy and leaves ungated.
-
-    A request too large for the cached cap is measured once more against a
-    fresh /health before it is refused: a refused request reaches no
-    scraper, so no reply would ever name the new incarnation that a roll
-    put there, and the stale cap would go on refusing it."""
-    size = len(json.dumps(payload).encode()) + 64
-    cap = scraper.capability()
-    if cap.body_max - size < _EMPTY_POLICY_BYTES:
-        scraper.forget_capability()
-        cap = scraper.capability()
-    room = cap.body_max - size
+def _nav_policy(run: Run, payload: dict, extra: list[str]) -> dict:
+    """The run's nav_policy for a gated route, sized to what `payload` leaves
+    of the route's body cap. Measured, not a fixed reserve: the broker takes
+    act/intercept bodies up to MAX_BROWSER_BODY_BYTES, and `_post`
+    re-serializes them with ensure_ascii, which can triple non-ASCII text.
+    64 bytes cover the `, "nav_policy": ` key the policy is added under."""
+    room = POLICY_BODY_MAX - len(json.dumps(payload).encode()) - 64
     if room < _EMPTY_POLICY_BYTES:
-        raise RouteError(400, f"request too large for the scraper (max {cap.body_max} bytes)",
+        raise RouteError(400, f"request too large for the scraper (max {POLICY_BODY_MAX} bytes)",
                          "bad_request")
-    payload["nav_policy"] = run.nav_policy(extra, room)
+    return run.nav_policy(extra, room)
 
 
 def _harvest(run: Run, out: dict, texts: list[str]) -> None:
@@ -467,9 +365,9 @@ def intercept(scraper: Scraper, run: Run, req: dict) -> dict:
     timeout_ms = _timeout(req)
     payload = {"url": url, "actions": actions, "capture_patterns": patterns,
                "timeout_ms": timeout_ms, "run_id": run.run_id}
-    _with_nav_policy(scraper, run, payload, [url])
     status, out = scraper.send_for_run(run, Cost("render", len(actions), typed), "/intercept",
-                                       payload, config.SCRAPER_TIMEOUT_S["intercept"])
+                                       payload, config.SCRAPER_TIMEOUT_S["intercept"],
+                                       _nav_policy(run, payload, [url]))
     out = _ok_or_raise(status, out)
     texts: list[str] = []
     urls: list[str] = []
@@ -502,9 +400,9 @@ def session_open(scraper: Scraper, run: Run, req: dict) -> dict:
     timeout_ms = _timeout(req)
     payload = {"url": url, "viewport": viewport, "timeout_ms": timeout_ms,
                "run_id": run.run_id}
-    _with_nav_policy(scraper, run, payload, [url])
     status, out = scraper.send_for_run(run, Cost("browse", 1), "/session/open", payload,
-                                       config.SCRAPER_TIMEOUT_S["open"])
+                                       config.SCRAPER_TIMEOUT_S["open"],
+                                       _nav_policy(run, payload, [url]))
     out = _ok_or_raise(status, out)
     sid = out.get("session_id")
     if isinstance(sid, str) and len(sid) == 16 and set(sid) <= _SID_CHARS:
@@ -559,10 +457,10 @@ def session_act(scraper: Scraper, run: Run, sid: str, req: dict, owner_of) -> di
         raise RouteError(400, f"bad action number: {e}", "bad_request") from None
     drags, xy = _count_targets(actions)
     payload = {"actions": actions, "run_id": run.run_id}
-    _with_nav_policy(scraper, run, payload, gotos)
     status, out = scraper.send_for_run(run, Cost("browse", len(actions), typed, drags, xy),
                                        f"/session/{sid}/act", payload,
-                                       config.SCRAPER_TIMEOUT_S["act"])
+                                       config.SCRAPER_TIMEOUT_S["act"],
+                                       _nav_policy(run, payload, gotos))
     if _session_gone(status, out):
         with run.lock:
             run.sessions.pop(sid, None)
@@ -630,8 +528,8 @@ def _close(scraper: Scraper, run: Run, sid: str, deadline: float) -> None:
         log(f"close_all: sid={sid} close skipped: close timeout spent")
         return
     try:   # uncharged, and past the retired check: the run has ended
-        status, out = scraper._post(f"/session/{sid}/close", {"run_id": run.run_id}, left,
-                                    scraper.bearer())
+        status, out, _booted = scraper._post(f"/session/{sid}/close", {"run_id": run.run_id},
+                                             left, scraper.bearer())
     except RouteError as e:
         log(f"close_all: sid={sid} close failed: {e.status} {e.reason}")
         return

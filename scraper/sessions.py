@@ -151,17 +151,13 @@ def validate_actions(actions) -> str | None:
 
 
 def nav_policy_of(req: dict) -> dict | None:
-    """The request's `nav_policy`, or None for a legacy request.
+    """The command's `nav_policy`, or None for a legacy request.
 
-    The key's presence is what marks a broker request: the broker sends it
-    on every open, act and intercept, and a legacy shim never does. A
-    legacy request gets no nav gate, exactly main's behaviour, so in-flight
-    runs survive the scraper roll (docs/egress-broker.md §12.4). `run_id`
-    cannot be the marker: a current shim on the legacy path sends one too.
-    A present but malformed value is an empty policy (fail closed), never
-    legacy. Which callers can omit the key at all is a network property:
-    only a holder of the scraper bearer reaches this port, which in the
-    `broker-only` era is the broker alone (§12.4, §4.1).
+    Only the gated routes (/gated/..., scraper/server.py) put the key on a
+    worker command, and they require it; a legacy route never does, and
+    gets no nav gate, exactly main's behaviour, so in-flight runs survive
+    the scraper roll (docs/egress-broker.md §12.4). A present but malformed
+    value is an empty policy (fail closed), never legacy.
     """
     if "nav_policy" not in req:
         return None

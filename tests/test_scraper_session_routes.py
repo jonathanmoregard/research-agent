@@ -196,8 +196,8 @@ def test_open_with_malformed_run_id_is_still_400():
 def test_open_forwards_run_id_and_policy():
     _fake.cmds.clear()
     policy = {"urls": ["https://seen.test/"], "templates": True}
-    code, body = _post("/session/open", {"url": "https://example.com/", "run_id": RUN,
-                                         "nav_policy": policy})
+    code, body = _post("/gated/session/open", {"url": "https://example.com/", "run_id": RUN,
+                                               "nav_policy": policy})
     _assert(code == 200, f"{code}: {body}")
     _assert(_fake.cmds[-1]["nav_policy"] == policy and _fake.cmds[-1]["run_id"] == RUN,
             f"{_fake.cmds[-1]}")
@@ -341,10 +341,9 @@ def test_open_malformed_viewport_is_400():
 def test_act_oversized_body_is_400():
     """A body larger than the policy cap on act must return 400, not 200."""
     sid = "ab12" * 4
-    url = f"http://127.0.0.1:{_srv_port}/session/{sid}/act"
     import http.client
     conn = http.client.HTTPConnection("127.0.0.1", _srv_port, timeout=10)
-    conn.putrequest("POST", f"/session/{sid}/act")
+    conn.putrequest("POST", f"/gated/session/{sid}/act")
     conn.putheader("Content-Type", "application/json")
     # Declared length over the cap: refused before the body is read.
     conn.putheader("Content-Length", str(server.MAX_POLICY_REQUEST_BYTES + 1))
@@ -426,80 +425,110 @@ def test_artifacts_get_does_not_start_worker():
             "a real browser worker was started by the artifact pull")
 
 
-# ---- §12.4: the nav_policy key, not run_id, marks a broker request ----
+# ---- §12.4: the gated routes carry the nav gate; the legacy routes are main's ----
 
-def test_open_forwards_the_policy_key_only_when_the_request_has_one():
-    _fake.cmds.clear()
-    _post("/session/open", {"url": "https://example.com/", "run_id": RUN})
-    _assert("nav_policy" not in _fake.cmds[-1], f"legacy open got a policy: {_fake.cmds[-1]}")
-    _post("/session/open", {"url": "https://example.com/", "run_id": RUN, "nav_policy": None})
-    _assert("nav_policy" in _fake.cmds[-1], f"null policy dropped (would ungate): {_fake.cmds[-1]}")
+_GATED = (("/gated/session/open", {"url": "https://example.com/", "run_id": RUN}),
+          ("/gated/session/ab12ab12ab12ab12/act", {"actions": [], "run_id": RUN}),
+          ("/gated/intercept", {"url": "https://example.com/", "actions": [],
+                                "capture_patterns": [".*"], "run_id": RUN}))
 
 
-def test_intercept_route_hands_legacy_none_and_a_bad_policy_empty():
+def _intercepts(fn):
     seen = []
     real = server.intercept
-    server.intercept = lambda *a, **k: (seen.append(a[4] if len(a) > 4 else k.get("nav_policy"))
-                                        or {"status": "ok", "captured": []})
+    server.intercept = lambda *a, **k: (seen.append(a[4]), {"status": "ok", "captured": []})[1]
     try:
-        base = {"url": "https://example.com/", "actions": [], "capture_patterns": [".*"]}
-        _post("/intercept", base)
-        _post("/intercept", dict(base, nav_policy=None))
-        _post("/intercept", dict(base, nav_policy={"urls": ["https://a.test/"]}))
+        fn()
     finally:
         server.intercept = real
-    _assert(seen == [None, {}, {"urls": ["https://a.test/"]}], f"{seen}")
+    return seen
 
 
-# ---- capability: what the broker sizes against (docs §12.4 skew window) ----
+def test_a_gated_route_refuses_a_request_without_a_policy():
+    """A gated route never runs a request ungated: no policy (or one that is
+    not an object) is a 400, and nothing reaches the worker or the browser."""
+    for path, body in _GATED:
+        for bad in ({}, {"nav_policy": None}, {"nav_policy": ["https://a.test/"]}):
+            _fake.cmds.clear()
+            res = {}
+            seen = _intercepts(lambda: res.update(r=_post(path, dict(body, **bad))))
+            code, out = res["r"]
+            _assert(code == 400 and out.get("error") == "nav_policy is required",
+                    f"{path} {bad}: {code} {out}")
+            _assert(not _fake.cmds and not seen, f"{path} {bad} ran: {_fake.cmds} {seen}")
 
-def test_health_advertises_the_nav_gate_cap_and_boot_identity():
+
+def test_a_gated_route_hands_its_policy_to_the_gate():
+    policy = {"urls": ["https://a.test/"], "templates": True}
+    _fake.cmds.clear()
+    seen = _intercepts(lambda: [_post(path, dict(body, nav_policy=policy)) for path, body in _GATED])
+    _assert([c.get("nav_policy") for c in _fake.cmds] == [policy, policy], f"{_fake.cmds}")
+    _assert(seen == [policy], f"{seen}")
+
+
+def test_a_legacy_route_is_mains_and_never_gates():
+    """The legacy routes keep main's protocol for the shims of a run older
+    than the roll: no nav gate, a policy in the body ignored, main's 64 KiB
+    body cap."""
+    _fake.cmds.clear()
+    policy = {"urls": ["https://a.test/"]}
+    seen = _intercepts(lambda: [
+        _post("/session/open", {"url": "https://example.com/", "run_id": RUN, "nav_policy": policy}),
+        _post("/session/ab12ab12ab12ab12/act", {"actions": [], "nav_policy": policy}),
+        _post("/intercept", {"url": "https://example.com/", "actions": [],
+                             "capture_patterns": [".*"], "nav_policy": policy})])
+    _assert(all("nav_policy" not in c for c in _fake.cmds) and len(_fake.cmds) == 2, f"{_fake.cmds}")
+    _assert(seen == [None], f"{seen}")
+    big = {"url": "https://example.com/", "pad": "x" * server.MAX_REQUEST_BYTES}
+    code, out = _post("/session/open", big)
+    _assert(code == 400 and out.get("error") == "bad length", f"{code} {out}")
+
+
+def test_health_says_nav_gate_and_every_reply_names_the_boot():
+    """`nav_gate` is what registration and G3 read; the boot header on every
+    reply, a 404 included, is how the broker tells this scraper's 404 from
+    main's (main sends none)."""
     url = f"http://127.0.0.1:{_srv_port}/health"
     with urllib.request.urlopen(url) as r:
-        body, header = json.loads(r.read()), r.headers.get("X-Scraper-Boot")
+        body, boot = json.loads(r.read()), r.headers.get("X-Scraper-Boot")
     _assert(body.get("nav_gate") is True, f"nav_gate: {body}")
-    _assert(body.get("policy_body_max_bytes") == server.MAX_POLICY_REQUEST_BYTES, f"{body}")
-    boot = body.get("boot_id")
-    _assert(isinstance(boot, str) and len(boot) == 32 and int(boot, 16) >= 0, f"boot_id {boot!r}")
-    _assert(header == boot, f"/health header {header!r} != boot_id {boot!r}")
-    # Every reply names the incarnation, so the broker notices a roll.
-    req = urllib.request.Request(f"http://127.0.0.1:{_srv_port}/session/open",
-                                 data=json.dumps({"url": "https://example.com/"}).encode(),
-                                 method="POST", headers={"Authorization": BEARER})
-    with urllib.request.urlopen(req) as r:
-        _assert(r.headers.get("X-Scraper-Boot") == boot, "POST reply lacks the boot header")
+    _assert(isinstance(boot, str) and len(boot) == 32 and int(boot, 16) >= 0, f"boot {boot!r}")
+    req = urllib.request.Request(f"http://127.0.0.1:{_srv_port}/gated/nothing-here",
+                                 data=b"{}", method="POST", headers={"Authorization": BEARER})
+    try:
+        urllib.request.urlopen(req)
+        raise AssertionError("an unknown path answered 2xx")
+    except urllib.error.HTTPError as e:
+        _assert(e.code == 404 and e.headers.get("X-Scraper-Boot") == boot, f"{e.code} {e.headers}")
 
 
-def test_a_stale_main_capability_still_reaches_the_new_scraper_as_a_broker_request():
-    """R11 stale-cap window, hermetic: the broker last saw main's scraper
-    (cached nav-gate=absent), the scraper has rolled to this Handler, and no
-    call happened in between. open and intercept must still arrive carrying
-    nav_policy, so this scraper gates them (sessions.nav_policy_of), never
-    reads them as legacy."""
+def test_the_broker_reaches_this_scraper_on_its_gated_routes_only():
+    """Group A (review round 8), hermetic: whatever the broker read before,
+    its open, act and intercept reach this scraper on the gated routes with
+    the run's policy. No path exists on which this scraper could take a
+    broker request as legacy."""
     import time as _time
     from broker import scraper_proxy
     from broker.runs import Run
     client = scraper_proxy.Scraper(base=f"http://127.0.0.1:{_srv_port}",
                                    token_file=str(_TOKEN_FILE))
-    client._cap = scraper_proxy.Capability(False, scraper_proxy.MAIN_SCRAPER_BODY_MAX, "")
     now = _time.time()
     run = Run(run_id="d" * 32, token_hash="x", depth="normal", provider="claude",
               created=now, expires=now + 3600)
     entry = "https://example.com/start"
     run.ledger.add_url(entry)
     _fake.cmds.clear()
-    scraper_proxy.session_open(client, run, {"url": entry})
-    _assert(sessions.nav_policy_of(_fake.cmds[-1]) is not None,
-            f"open reached the new scraper as legacy: {sorted(_fake.cmds[-1])}")
-    client._cap = scraper_proxy.Capability(False, scraper_proxy.MAIN_SCRAPER_BODY_MAX, "")
-    seen = []
-    real = server.intercept
-    server.intercept = lambda *a, **k: (seen.append(a[4]), {"status": "ok", "captured": []})[1]
-    try:
+
+    def calls():
+        sid = scraper_proxy.session_open(client, run, {"url": entry})["session_id"]
+        scraper_proxy.session_act(client, run, sid, {"actions": [{"type": "goto", "url": entry}]},
+                                  lambda _sid: None)
         scraper_proxy.intercept(client, run, {"url": entry})
-    finally:
-        server.intercept = real
-    _assert(seen and seen[0] is not None, f"intercept reached the new scraper as legacy: {seen}")
+
+    seen = _intercepts(calls)
+    _assert([c["op"] for c in _fake.cmds] == ["open", "act"], f"{_fake.cmds}")
+    _assert(all(entry in c["nav_policy"]["urls"] for c in _fake.cmds), f"{_fake.cmds}")
+    _assert(len(seen) == 1 and entry in seen[0]["urls"], f"{seen}")
 
 
 # ---- the broker's policy fits the scraper's body cap (real client, real Handler) ----

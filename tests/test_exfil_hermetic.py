@@ -51,8 +51,7 @@ class RecordingScraper(http.server.ThreadingHTTPServer):
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
                 # This branch's scraper capability (scraper/server.py /health).
-                data = json.dumps({"status": "ok", "boot_id": "e" * 32, "nav_gate": True,
-                                   "policy_body_max_bytes": 4 * 1024 * 1024}).encode()
+                data = json.dumps({"status": "ok", "nav_gate": True}).encode()
                 self.send_response(200 if self.path == "/health" else 404)
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("X-Scraper-Boot", "e" * 32)

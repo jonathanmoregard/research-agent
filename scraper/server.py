@@ -8,17 +8,23 @@ POST /render
             "title", "html"}
           or {"status": "error", "error": "<short reason>"}
 
+POST /gated/session/open, /gated/session/<sid>/act, /gated/intercept
+    The broker's routes (docs/egress-broker.md §12.4): the legacy route's
+    body plus a required `nav_policy` object, which the nav gate enforces,
+    up to the policy body cap. A scraper without them (main) answers 404
+    with no X-Scraper-Boot header, which every reply here carries, so a
+    broker request can never run ungated on a scraper that has the gate.
+    /session/open, /session/<sid>/act and /intercept stay main's protocol
+    for the shims of runs older than the roll: no gate, 64 KiB bodies.
+
 GET /health → {"status": "ok", "code", "code_on_disk", "stale",
-               "open_sessions", "pending_artifacts",
-               "boot_id", "nav_gate", "policy_body_max_bytes"}
+               "open_sessions", "pending_artifacts", "nav_gate"}
     Unauthenticated. The drained roll (docs/egress-broker.md §12.3) reads
     it: `code` is the digest of the scraper code this process loaded,
     `code_on_disk` the same digest over the share now, `stale` their
     difference (the scraper checks its own code; root never hashes). It
     restarts only at 0 open sessions and 0 un-pulled artifacts. The broker
-    reads `nav_gate` and `policy_body_max_bytes` (the capability it sizes
-    open/act/intercept against) per `boot_id`, which every reply also
-    carries as the X-Scraper-Boot header.
+    reads `nav_gate` before it admits a run, and reports it to G3.
 
 Per-request isolation: each call launches a fresh chromium process via
 Playwright and tears it down. No shared browser, no shared context. A
@@ -47,8 +53,8 @@ import digest
 # the loaded modules, so the roll restarts us; never the other way round.
 _CHECKOUT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _LOADED_DIGEST = digest.scraper_digest(_CHECKOUT)
-# This process's identity, on /health and as X-Scraper-Boot on every reply:
-# the broker re-reads the capability below when it changes (§12.4).
+# This process's identity, as X-Scraper-Boot on every reply: main's scraper
+# sends none, which is how the broker tells main's 404 from this one (§12.4).
 _BOOT_ID = uuid.uuid4().hex
 
 from playwright.sync_api import Error as PWError
@@ -68,7 +74,6 @@ from sessions import (
     get_worker,
     open_session_count,
     nav_ledger,
-    nav_policy_of,
     nav_predicate,
     page_links,
     validate_actions,
@@ -81,9 +86,9 @@ TOKEN_FILE = os.environ.get("SCRAPER_TOKEN_FILE", "/etc/scraper/token")
 
 MAX_URL_LEN = 4096
 MAX_REQUEST_BYTES = urlpolicy.REQUEST_MAX_BYTES
-# /intercept, /session/open and act carry the run's URL snapshot
-# (`nav_policy`), so they get a larger body cap; the broker sizes the policy
-# to fit what the rest of the request leaves (broker/scraper_proxy.py).
+# The gated routes carry the run's URL snapshot (`nav_policy`), so they get a
+# larger body cap; the broker sizes the policy to fit what the rest of the
+# request leaves (broker/scraper_proxy.py).
 MAX_POLICY_REQUEST_BYTES = urlpolicy.POLICY_REQUEST_MAX_BYTES
 MAX_TIMEOUT_MS = 60_000
 DEFAULT_TIMEOUT_MS = 30_000
@@ -162,6 +167,7 @@ def _clamp_timeout(v) -> int:
 _SESSION_PATH = re.compile(
     r"^/session/([a-f0-9]{16})/(act|screenshot|save_artifact|close)$"
 )
+_GATED_ACT_PATH = re.compile(r"^/gated/session/([a-f0-9]{16})/act$")
 _ARTIFACTS_PATH = re.compile(r"^/artifacts/([a-f0-9]{32})$")
 
 
@@ -397,7 +403,7 @@ def intercept(
     compiled = [re.compile(p) for p in capture_patterns]
     # Defence in depth: the broker already snapped every number.
     actions = urlpolicy.normalize_intercept_actions(actions)
-    # None: a legacy request, no nav gate (sessions.nav_policy_of, §12.4).
+    # None: the legacy /intercept route, no nav gate (§12.4).
     ledger = nav_ledger(nav_policy)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
@@ -642,19 +648,36 @@ class Handler(BaseHTTPRequestHandler):
             return "host not allowed"
         return None
 
+    def _route_body(self, gated: bool) -> dict | None:
+        """An open/act/intercept body; None once a 400 has been answered. A
+        gated route takes the policy cap and requires `nav_policy`, an
+        object; a legacy route is main's: 64 KiB, and never gated."""
+        _length, req, err = self._read_body(
+            MAX_POLICY_REQUEST_BYTES if gated else MAX_REQUEST_BYTES)
+        if err is None and gated and not isinstance(req.get("nav_policy"), dict):
+            err = "nav_policy is required"
+        if err is not None or req is None:
+            self._json(400, {"status": "error", "error": err or "bad json"})
+            return None
+        return req
+
     def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         if self.path == "/render":
             self._do_render()
             return
-        if self.path == "/intercept":
-            self._do_intercept()
+        if self.path in ("/intercept", "/gated/intercept"):
+            self._do_intercept(gated=self.path != "/intercept")
             return
-        if self.path == "/session/open":
-            self._do_session_open()
+        if self.path in ("/session/open", "/gated/session/open"):
+            self._do_session_open(gated=self.path != "/session/open")
+            return
+        m = _GATED_ACT_PATH.match(self.path)
+        if m:
+            self._do_session_op(m.group(1), "act", gated=True)
             return
         m = _SESSION_PATH.match(self.path)
         if m:
-            self._do_session_op(m.group(1), m.group(2))
+            self._do_session_op(m.group(1), m.group(2), gated=False)
             return
         self._json(404, {"status": "error", "error": "not found"})
 
@@ -678,12 +701,11 @@ class Handler(BaseHTTPRequestHandler):
         out["status"] = "ok"
         self._json(200, out)
 
-    def _do_session_open(self) -> None:
+    def _do_session_open(self, gated: bool) -> None:
         if not self._check_auth():
             return
-        _length, req, err = self._read_body(MAX_POLICY_REQUEST_BYTES)
-        if err is not None or req is None:
-            self._json(400, {"status": "error", "error": err or "bad json"})
+        req = self._route_body(gated)
+        if req is None:
             return
         url = req.get("url")
         if not isinstance(url, str) or not url or len(url) > MAX_URL_LEN:
@@ -722,18 +744,22 @@ class Handler(BaseHTTPRequestHandler):
         # launch/observe slack so we outlast the worker, never abandon it.
         cmd = {"op": "open", "url": url, "viewport": viewport,
                "timeout_ms": timeout_ms, "run_id": run_id}
-        if "nav_policy" in req:  # absent = legacy, no nav gate (nav_policy_of)
+        if gated:  # the worker gates the session for life (sessions.nav_policy_of)
             cmd["nav_policy"] = req["nav_policy"]
         self._submit(cmd, timeout_s=timeout_ms / 1000 + 60)
 
-    def _do_session_op(self, sid: str, op: str) -> None:
+    def _do_session_op(self, sid: str, op: str, gated: bool) -> None:
         if not self._check_auth():
             return
-        _length, req, err = self._read_body(
-            MAX_POLICY_REQUEST_BYTES if op == "act" else MAX_REQUEST_BYTES)
-        if err is not None or req is None:
-            self._json(400, {"status": "error", "error": err or "bad json"})
-            return
+        if op == "act":
+            req = self._route_body(gated)
+            if req is None:
+                return
+        else:
+            _length, req, err = self._read_body()
+            if err is not None or req is None:
+                self._json(400, {"status": "error", "error": err or "bad json"})
+                return
         # A bound session's ops must name the run that opened it — the
         # worker refuses any other run with 403, and refuses an unnamed
         # caller too. Naming it is optional only because an unbound session
@@ -768,7 +794,7 @@ class Handler(BaseHTTPRequestHandler):
             cmd = {"op": "act", "session_id": sid, "actions": actions,
                    "timeout_ms": _clamp_timeout(req.get("timeout_ms")),
                    "run_id": run_id}
-            if "nav_policy" in req:  # absent = legacy (nav_policy_of)
+            if gated:
                 cmd["nav_policy"] = req["nav_policy"]
             self._submit(cmd, timeout_s=ACT_BUDGET_MS / 1000 + 30)
             return
@@ -845,12 +871,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._json(200, out)
 
-    def _do_intercept(self) -> None:
+    def _do_intercept(self, gated: bool) -> None:
         if not self._check_auth():
             return
-        _length, req, err = self._read_body(MAX_POLICY_REQUEST_BYTES)
-        if err is not None or req is None:
-            self._json(400, {"status": "error", "error": err or "bad json"})
+        req = self._route_body(gated)
+        if req is None:
             return
         url = req.get("url") or ""
         actions = req.get("actions") or []
@@ -874,7 +899,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             out = intercept(url, actions, capture_patterns, timeout_ms,
-                            nav_policy_of(req))
+                            req["nav_policy"] if gated else None)
         except BlockedDestination:
             self._json(400, {"status": "error",
                              "error": "host not allowed (redirected)"})
@@ -905,12 +930,9 @@ class Handler(BaseHTTPRequestHandler):
                 # Neither may boot the browser worker (or Playwright).
                 "open_sessions": open_session_count(),
                 "pending_artifacts": get_artifact_store().pending(),
-                # The capability the broker sizes its requests against. A
-                # scraper without these fields (main) has neither the nav
-                # gate nor the large policy body cap (docs §12.4).
-                "boot_id": _BOOT_ID,
+                # The broker admits a run only on a scraper with the gated
+                # routes; main's /health has no such field (docs §12.4).
                 "nav_gate": True,
-                "policy_body_max_bytes": MAX_POLICY_REQUEST_BYTES,
             })
             return
         m = _ARTIFACTS_PATH.match(self.path)

@@ -287,28 +287,14 @@ class Broker:
             return self._register_admitted(body)
 
     def _scraper_capability(self) -> str:
-        """The running scraper's capability as one of "broker" (nav gate,
-        §12.4), "legacy" (pre-broker: no nav gate) or "unknown".
-        Registration refuses on "legacy"; /admin/health reports it (G3).
-
-        A cached "legacy" is read afresh before it is believed: a refused run
-        makes no scraper call through the broker, so no reply would ever drop
-        it after the scraper's roll. Unknown is not legacy: the routes that
-        need the gate refuse it per call. Each read is the bounded,
-        single-flight capability read. The values are named, never passed
-        through: a nav_gate that is not a bool is "unknown"."""
-        try:
-            if self.scraper.capability().nav_gate is True:
-                return "broker"
-            self.scraper.forget_capability()
-            nav_gate = self.scraper.capability().nav_gate
-        except RouteError:
-            return "unknown"
-        if nav_gate is True:
-            return "broker"
-        if nav_gate is False:
-            return "legacy"
-        return "unknown"
+        """The running scraper's capability, read live (one bounded /health
+        read, never cached), as one of "broker" (the gated routes, §12.4),
+        "legacy" (pre-broker: no nav gate) or "unknown". Registration
+        refuses on "legacy"; /admin/health reports it (G3). Unknown is not
+        legacy: a gated route either runs a call under the gate or does not
+        exist."""
+        gate = self.scraper.nav_gate()
+        return "broker" if gate is True else "legacy" if gate is False else "unknown"
 
     def stop_admitting(self) -> None:
         """Refuse new registrations from now on (a drain, §12.2)."""

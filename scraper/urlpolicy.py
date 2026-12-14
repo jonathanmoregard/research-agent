@@ -33,8 +33,8 @@ from urllib.parse import parse_qsl, quote, unquote_plus, urlsplit, urlunsplit
 
 MAX_URL_LEN = 4096
 # Body caps of the scraper's HTTP API, here so the broker (the sender) and the
-# scraper (the receiver) read one number. /intercept, /session/open and act
-# carry the run's URL snapshot (`nav_policy`), so they get the larger cap.
+# scraper (the receiver) read one number. The gated routes (/gated/intercept,
+# /gated/session/open and act) carry the run's URL snapshot, so they get the larger cap.
 REQUEST_MAX_BYTES = 64 * 1024
 POLICY_REQUEST_MAX_BYTES = 4 * 1024 * 1024
 # Free template query: long enough for any product search, too short to

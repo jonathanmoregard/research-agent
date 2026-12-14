@@ -54,15 +54,12 @@ class SlowScraper(http.server.ThreadingHTTPServer):
     def __init__(self, delay):
         self.hits = []
         self.health_gets = 0
-        # A capability read answers at once unless a test stalls it: every
-        # registration reads it (§12.4). 404 is "unknown", which admits the
-        # run; render, the route these tests drive, does not need it.
-        self.health_delay = 0.0
 
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(h):
+                # Every registration reads the capability (§12.4): 404 is
+                # "unknown", which admits the run.
                 self.health_gets += 1
-                time.sleep(self.health_delay)
                 h.send_response(404)
                 h.send_header("Content-Length", "0")
                 h.end_headers()
@@ -651,22 +648,19 @@ def test_a_terminal_stop_with_every_wait_stalled_ends_by_its_deadline(tmp_path):
     enforces, not by a sum of timeouts kept by hand. The run never
     deregisters, so the serve-out runs its full budget, and during it the
     run makes requests whose every wait stalls far past the deadline: four
-    renders at the scraper, a fifth for their slot, an open in its
-    capability read. The process still exits 0 by STOP_BUDGET_S, every
+    renders at the scraper, a fifth for their slot, an open at the scraper.
+    The process still exits 0 by STOP_BUDGET_S, every
     request gets a clean `503 broker stopping` reply rather than a reset,
     and the state is saved once, after the join."""
     budget, grace = 4.0, 0.5
     rig = Rig(tmp_path, delay=60, config={
         "STOP_BUDGET_S": budget, "STOP_REPLY_GRACE_S": grace, "DRAIN_RUNS_BUDGET_S": 1.5,
-        "SCRAPER_HEALTH_TIMEOUT_S": 60.0, "ROUTE_SLOT_WAIT_S": 60.0,
-        "SCRAPER_HEALTH_FAILURE_TTL_S": 0.0})
+        "SCRAPER_HEALTH_TIMEOUT_S": 60.0, "ROUTE_SLOT_WAIT_S": 60.0})
     try:
         p = rig.start()
         token = rig.register()  # never deregistered: the serve-out runs its budget
-        # Serving. Health reads the scraper capability too (404: unknown), so
-        # it is asked before the stall.
+        # Serving. Health reads the scraper capability too (404: unknown).
         assert rig.admin_call("GET", "/admin/health")[0] == 200
-        rig.scraper.health_delay = 60  # from here the open's capability read stalls
         t0 = time.monotonic()
         p.send_signal(signal.SIGTERM)
         time.sleep(0.2)
@@ -685,11 +679,11 @@ def test_a_terminal_stop_with_every_wait_stalled_ends_by_its_deadline(tmp_path):
         for t in threads:
             t.start()
         settle = time.monotonic() + 1.0
-        while (len(rig.scraper.hits) < 4 or rig.scraper.health_gets < 3) \
-                and time.monotonic() < settle:
+        while len(rig.scraper.hits) < 5 and time.monotonic() < settle:
             time.sleep(0.02)
-        # One read by the registration, one by health, one by the open, stalled.
-        assert len(rig.scraper.hits) == 4 and rig.scraper.health_gets == 3
+        # Four renders and the open at the scraper; the fifth render waits for
+        # a slot. One /health read by the registration, one by health.
+        assert len(rig.scraper.hits) == 5 and rig.scraper.health_gets == 2
         assert p.poll() is None, "the serve-out must still be serving"
         try:
             p.wait(budget + 10)
