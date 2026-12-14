@@ -1151,6 +1151,47 @@ def test_state_survives_a_restart(env):
     assert not (env.tmp / server.STATE_FILE).exists()
 
 
+def _saved_run(state_dir) -> str:
+    a = server.Broker(dict(CREDS), registry=Registry(), state_dir=str(state_dir))
+    token, _run = a.registry.register(RUN_A, "normal", "claude", [], 600.0)
+    a.save_state()
+    return token
+
+
+def test_an_unclaimable_snapshot_is_never_adopted(tmp_path):
+    """Arch 19. A snapshot that could be read but not removed was adopted,
+    so the next start replayed it over this process's revocations. A start
+    adopts only what it claimed by rename; one that cannot claim starts
+    empty, and so does every later one."""
+    token = _saved_run(tmp_path)
+    os.chmod(tmp_path, 0o500)          # readable, not writable: no rename
+    try:
+        for _start in range(2):
+            b = server.Broker(dict(CREDS), registry=Registry(), state_dir=str(tmp_path))
+            b.load_state()
+            assert b.registry.lookup(token) is None
+        assert (tmp_path / server.STATE_FILE).exists()
+    finally:
+        os.chmod(tmp_path, 0o700)
+
+
+def test_a_start_that_fails_on_its_listeners_leaves_the_snapshot(tmp_path, monkeypatch):
+    """Group B (arch 3). The snapshot was consumed before the listeners
+    were checked; a start that then failed lost the runs for the next one."""
+    token = _saved_run(tmp_path)
+    monkeypatch.setenv("STATE_DIRECTORY", str(tmp_path))
+    monkeypatch.setattr(server.upstream, "load_credentials", lambda: dict(CREDS))
+    vm_only = {config.FD_NAME_VM: socket.create_server(("127.0.0.1", 0))}
+    monkeypatch.setattr(server, "inherited_sockets", lambda: vm_only)
+    try:
+        assert server.main() == 2
+    finally:
+        vm_only[config.FD_NAME_VM].close()
+    nxt = server.Broker(dict(CREDS), registry=Registry(), state_dir=str(tmp_path))
+    nxt.load_state()
+    assert nxt.registry.lookup(token) is not None
+
+
 def test_stale_code_never_refuses_a_registration(env, tmp_path):
     """§2.2/§12.2: reload is driven from outside (code-watch oneshot →
     SIGHUP), never by refusing a registration. The old exit-when-idle path

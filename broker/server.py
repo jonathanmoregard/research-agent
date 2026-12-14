@@ -97,6 +97,7 @@ _SESSION_PATH = re.compile(r"^/v1/scraper/session/([a-f0-9]{16})/(act|screenshot
 _ADMIN_RUN_PATH = re.compile(r"^/admin/runs/([a-f0-9]{32})$")
 _RUN_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 STATE_FILE = "runs.json"
+CLAIMED_FILE = "runs.claimed"   # the snapshot a start took (Broker.load_state)
 STATE_VERSION = 1
 MAX_PROMPT_URLS = urlpolicy.MAX_URLS_PER_TEXT
 
@@ -404,22 +405,25 @@ class Broker:
         return runs
 
     def load_state(self) -> None:
+        """Adopt the runs of the handover snapshot this start claimed: it is
+        renamed out of the way first and only the claimed copy is read, so
+        no snapshot is ever adopted twice. One that cannot be claimed is not
+        adopted at all: the start is empty, and so is every later one."""
         if not self.state_dir:
             return
-        path = os.path.join(self.state_dir, STATE_FILE)
+        claimed = os.path.join(self.state_dir, CLAIMED_FILE)
         try:
-            with open(path, encoding="utf-8") as f:
+            os.rename(os.path.join(self.state_dir, STATE_FILE), claimed)
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            log(f"state not claimed ({type(e).__name__}): starting empty")
+            return
+        try:
+            with open(claimed, encoding="utf-8") as f:
                 data = json.load(f)
         except (OSError, json.JSONDecodeError):
             return
-        finally:
-            try:
-                os.unlink(path)  # load once; a crash after this loses runs, not tokens
-            # The handover file is consumed, not required. If the unlink fails the
-            # only effect is that the next start re-reads it and drops everything
-            # already expired, which is harmless.
-            except OSError:  # arftl-allow: swallowed-exception
-                pass
         if not isinstance(data, dict) or data.get("version") != STATE_VERSION:
             return
         now = time.time()
@@ -773,6 +777,8 @@ def serve(app: Broker, socks: dict[str, socket.socket]) -> int:
 
     servers = [make_server(socks[config.FD_NAME_VM], VMHandler, app),
                make_server(socks[config.FD_NAME_ADMIN], AdminHandler, app)]
+    # Claimed only by a start that has both listeners, before either serves.
+    app.load_state()
     threads = [threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.5},
                                 daemon=True) for s in servers]
     for t in threads:
@@ -893,7 +899,7 @@ def _unlink_quietly(path: str) -> None:
     try:
         os.unlink(path)
     # A temp file that cannot be removed is litter in the state directory:
-    # load_state reads only runs.json, so it is never mistaken for state.
+    # load_state claims only runs.json, so it is never mistaken for state.
     except OSError:  # arftl-allow: swallowed-exception
         pass
 
@@ -924,7 +930,6 @@ def main() -> int:
                  loaded_digest=BOOT_DIGEST,
                  code_link=os.environ.get("RESEARCH_BROKER_CODE_LINK") or None,
                  loaded_root=os.environ.get("RESEARCH_BROKER_CODE_ROOT") or None)
-    app.load_state()
     socks = inherited_sockets() or _dev_sockets()
     missing = {config.FD_NAME_VM, config.FD_NAME_ADMIN} - set(socks)
     if missing:
