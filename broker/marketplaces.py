@@ -84,9 +84,13 @@ def pace(ctx: upstream.Ctx, market: str, name: str) -> None:
         slot = now + wait
         run.market_last[market] = slot
     if wait > 0:
-        ctx.sleep(wait)   # ends SEND_MARGIN_S or more before the deadline
+        ctx.sleep(wait)   # meant to end SEND_MARGIN_S or more before the deadline
         try:
             _refuse_if_closed(ctx, market, name)
+            # A late wake can leave too little time to send: refuse here,
+            # inside the rollback, not later in upstream.call.
+            if ctx.deadline - ctx.clock() <= upstream.SEND_MARGIN_S:
+                raise ctx.out_of_time()
         except RouteError:
             with run.lock:
                 if run.market_last.get(market) == slot:   # no later reservation
@@ -300,6 +304,9 @@ def filter_ebay_item(it, marketplace: str) -> dict:
 
 
 def _ebay_mint(ctx: upstream.Ctx) -> tuple[str, float]:
+    # Under EBAY_TOKEN.lock: a search queued behind a mint that closed eBay
+    # (it passed admit() before the close) must not mint into it again.
+    _refuse_if_closed(ctx, "ebay", "eBay")
     basic = base64.b64encode(
         f"{ctx.creds['ebay-client-id']}:{ctx.creds['ebay-client-secret']}".encode("utf-8")
     ).decode("ascii")

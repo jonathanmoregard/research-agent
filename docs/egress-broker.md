@@ -374,9 +374,14 @@ Run {
   characters long, and under the count alone 400 000 of them held 1.7 GiB (measured, review
   round 5). **Worst case per run:** the text cap plus `LEDGER_URL_OVERHEAD_B` (256 B: set slot,
   list slot, string header; measured 90-220 B) for each of the 400 000 URLs, 96 + 98 ≈ 194 MiB.
-  The two VM slots take ≈ 388 MiB, under half of the unit's `MemoryMax=1G`; the rest is request
-  buffers and the interpreter. `tests/test_broker.py` pins the bound, the measured overhead and a
-  maximum-length link farm filling the ledger inside it. At either cap new URLs are not added
+  Two live VM slots take ≈ 388 MiB, under half of the unit's `MemoryMax=1G`; the rest is request
+  buffers and the interpreter. That is the two-live-slot figure, not a bound on retained memory:
+  the broker does not cap how many runs are registered. A run whose DELETE never arrived (its MCP
+  process died first, or the best-effort DELETE failed) stays registered, ledger included, until
+  its TTL (`AGENT_TIMEOUT + 300`, 1800 s by default), while its slot flock is released at once,
+  so two new runs can run beside it. The worst case is therefore (2 + runs orphaned within one
+  TTL) × 194 MiB; one orphan already makes it ≈ 582 MiB. `tests/test_broker.py` pins the per-run
+  bound, the measured overhead and a maximum-length link farm filling the ledger inside it. At either cap new URLs are not added
   (fail closed: later fetches of unseen URLs are refused with reason `ledger_full`) and a
   warning is logged.
 - Lifetime is the run. **Amended by §12.2: the registry *is* persisted across a graceful
@@ -389,7 +394,8 @@ Run {
   Persistence covers **planned** restarts only, and only once the drain's one write has run. An
   ungraceful crash, or a SIGKILL during a drain before that write, still loses in-memory runs: the
   run's token becomes unknown, every broker tool answers "run not registered (broker restarted) —
-  finish with what you have", and the MCP server logs an infra failure. That is a broker bug when
+  finish with what you have", and the broker's journal logs `401 reason=unauthenticated` for
+  each such call (`server.log` does not). That is a broker bug when
   it happens, not a switchover effect (§12.7).
 
 ### 2.6 Failure behaviour
@@ -1843,9 +1849,22 @@ Algorithm:
      `ssh … agent@127.0.0.1 true` succeeds (bounded at 600 s).
    - Scraper: `GET 127.0.0.1:8123/health` is ok and reports `stale: false` (bounded at 600 s).
 6. **Release.** Let go of the roll lock and release the slot locks. Queued calls proceed.
-7. On timeout at step 5: keep the roll lock, leave the locks held, and notify through the existing
-   failure channel. Queued calls keep waiting (up to their 1800 s) rather than dial a dead VM.
-   This is the one path where a call could fail (see the limits table).
+7. **On a ready timeout at step 5: give up and release everything.** *Amended 2026-12-14
+   (nixos-config #444, `research-vm-roll.sh` `give_up`):* `readyTimeoutSeconds` (600 s) after
+   the restart began, the roll lets go of the roll lock, releases the slot locks, notifies through
+   the existing failure channel, arms its retry timer and fails its unit. It does the same at once
+   if the VM's unit goes `failed` during the wait, or if the guest that answers booted a runner
+   other than the one approved. `current` already names the approved runner (it is promoted
+   before the restart), so whatever starts the VM next boots it. With the roll lock gone the VM's
+   own watchdog stops skipping its probe and takes the VM over with its restart, cooldown and
+   give-up logic; the retry timer re-runs the roll, which checks afresh whether one is needed.
+   This is not a deferral: the 24 h pending notice does not apply, because the failure notifies
+   at once.
+
+   Queued calls proceed at once and reach a VM that may not answer yet. The roll used to keep its
+   lock and slots here so that they would wait instead; it no longer does, because holding the
+   set would run queued calls into their 1800 s lock-wait bound, where they fail `research
+   backend busy` anyway. This is the one path where a call can fail (see the limits table).
 
 **What a call sees:**
 - arriving during the roll: it waits on its lock poll for the restart time, ~30-90 s;
@@ -2720,7 +2739,13 @@ gates themselves stand.
    step 5). If a drain has no `state saved` line (it was SIGKILLed first, or the line is
    `state save failed` / `state save not finished`), the next broker started with no runs (or,
    for `not finished`, may have): every run the old one held failed closed with `run not
-   registered`, and those calls show as infra failures in `server.log`. Nothing to repair; the gate is that it is seen, not inferred later.
+   registered`. `server.log` does not record those calls: the shim returns a tool error, the
+   agent may finish and deliver a report, and the host logs nothing. The evidence is the
+   broker's journal: every VM call with an unknown token logs
+   `run=- POST <route> 401 reason=unauthenticated` (the VM handler's request log in
+   `broker/server.py`). That covers every call that reached the broker in the window but
+   carries no run id (attribute by time only), and it misses a run that made no call after the
+   restart. Nothing to repair; the gate is that it is seen, not inferred later.
 
 **Precondition on the whole runbook, added 2026-11-05:
 https://github.com/jonathanmoregard/research-agent/issues/52 lands first.** `_vm_lock` has no
@@ -2756,13 +2781,18 @@ for the whole switchover window, so a 60 s idle window remains possible. Each it
    key). Then a scraper `/health` via `10.0.2.2:8123` with `/etc/scraper/token`.
 3. **Broker path** (S2-S5):
    - register a probe run on the admin socket with `prompt_urls=["https://example.com/"]`;
+     a `503 {"error":"scraper-pre-broker"}` registration ends the broker path for that
+     iteration. While step 2 is between pin bump 1's switch and the scraper VM's roll
+     (`readlink current != readlink booted` on the scraper VM, which the probe reads each
+     iteration), the line is `ok=true mode=skew reason=scraper-pre-broker`. Once the roll has
+     finished, the same refusal is `ok=false`;
    - from inside the guest, `POST 10.0.2.2:8124/v1/scraper/render` for `https://example.com/`
      (expect ok);
    - the same for `https://example.com/?k=probe` (expect `403 not_in_ledger`);
    - one `POST /v1/ebay/search` with `limit=1` (free tier; Exa with `numResults=1` if eBay is
      not configured);
    - deregister.
-4. Release the slot and append a JSONL line: `step`, `ok`, `latency_ms`, `mode`.
+4. Release the slot and append a JSONL line: `step`, `ok`, `latency_ms`, `mode` (and `reason` on a `skew` line).
 
 **Where `server.log` lives (2026-12-05).** Every gate here that reads `server.log` means
 `~/.local/state/research-agent/server.log` (`$XDG_STATE_HOME/research-agent/server.log` when that
@@ -2786,7 +2816,10 @@ are the checks that read no log line (every live MCP PID carries a marker; the g
 switched-to code).
 
 **Acceptance for every step:**
-- zero `ok=false` probe lines from the start of the step to the end of its gate;
+- zero `ok=false` probe lines from the start of the step to the end of its gate (a
+  `mode=skew` line is not a failure; in step 2, G2's "probe clean on both paths" counts only
+  iterations after the scraper VM's roll, and at least one must have run the broker path);
+- zero `401 reason=unauthenticated` lines in the broker's journal in the same window;
 - zero `research` results with an infra error in `server.log` (and its rotations) in the same window;
 - real research calls made during the window succeed (latency allowed).
 
@@ -2812,7 +2845,7 @@ Forward fixes stay the default; rollback is for a gate that fails without a quic
 
 | Spot | Why | Closest achievable |
 |---|---|---|
-| Roll step 5 times out (the VM does not come back) | A broken guest config cannot serve calls; queued calls then hit their 1800 s lock bound. | The lane boots-tests the exact guest config first (T1, T4). Rollback is the drained revert. This is a failed deploy, not a switchover property. |
+| Roll step 5 times out (the VM does not come back) | A broken guest config cannot serve calls; the roll releases every slot (§12.3 step 7), so queued calls then reach a VM that does not answer. | The lane boots-tests the exact guest config first (T1, T4). Rollback is the drained revert. This is a failed deploy, not a switchover property. |
 | Old MCP process stuck in a wait longer than 1800 s | The old code caps lock wait at 1800 s. ~~The roll holds slots only for the restart (~90 s), so this cannot be reached unless step 5 stalls.~~ **That reasoning was wrong and b13g measured it wrong (2026-11-05):** a T1-stamped call waited **975.5 s** for its slot in a fully green run — 54% of the bound — while the T1 rolls held slots for only ~70 s. The cause is not the roll but `_vm_lock`'s lack of cross-process fairness (https://github.com/jonathanmoregard/research-agent/issues/52, pre-existing on `main`): the longest waiter backs off to a 5 s poll while fresh arrivals poll at 0.5 s, so arrival order is *inverted*. The call was issued when `legacy-mcp` was the only MCP running and got its slot ~16 min later, after `new-mcp` joined at T2. With more panes contending than the lane's four workers, the bound is reachable and the call then fails with `research backend busy`. | **Fixed for new servers, 2026-12-03 (#52):** admission is FIFO (§12.3, "Fair admission"), so a waiter is admitted before anyone who arrived after it, and a call can only run out its budget behind the runs already ahead of it. Old server processes keep polling the slots directly and can still jump the queue until their sessions reconnect; capacity stays N either way. The reverse also happened: against a head polling every 100 ms an old waiter was starved (close-out review finding 5). The head's slow poll (`RESEARCH_LOCK_HEAD_POLL_SECS`, §12.3 "Mixed versions") fixes that until the contract step. Its default, 2 s, was chosen from a sweep in which 5 s overcorrected. Previously: same as above, **plus**: the switchover does not cause this, but it does raise the contention that triggers it (two MCP generations plus a roll holding slots), so #52 should land before the live switchover rather than after. New `server.py` additionally extends its wait while a roll holds `/run/research-vm-roll/research-agent.lock` (a `LOCK_SH|LOCK_NB` probe, §12.3 step 3), which helps the roll case and not this one. |
 | ~~**A frozen (SIGSTOP) head of the admission queue**~~ **Fixed 2026-12-03** (close-out review finding 2) | A stopped process keeps its fds, so its queue entry stays locked. By locks alone every caller behind it read it as alive, and nobody was admitted, with every slot free, until the waiters ran out their budgets and failed `research backend busy`. ~~No flock-based design can tell frozen from slow, and a frozen slot holder has always had the same effect.~~ Both halves of that were wrong. The stamp tells frozen from slow (see the fix). And a frozen slot *holder* costs one slot, not all of them. | **Fixed:** waiters stamp their entries every tick, and a locked entry whose stamp is over 2 s old is passed over, not reaped. A stopped head now delays the callers behind it by about 2 s, and it gets its place back when it resumes (§12.3 "Fair admission"; regression tests `test_a_stopped_queue_head_does_not_starve_the_free_slots`, `test_a_frozen_head_is_passed_over_after_two_seconds_and_not_reaped`, `test_a_thawed_head_regains_its_place_ahead_of_later_arrivals`). |
 | **A stopped slot holder** (remaining limit, 2026-12-03) | A run stopped while it holds a slot keeps that slot: flock has no notion of a stopped owner, and taking a slot from a live process could put two runs on the VM. With `SLOTS=2` the other slot keeps serving, so capacity drops to N-1 until it resumes or dies. | Accepted and documented. It needs a stop signal to reach the MCP server: a debugger, an operator's `kill -STOP`, or possibly a job-control suspend (Ctrl-Z) of the owning session, if that signal reaches the server's process group (unverified). Nothing in either repo sends one. `kill -CONT` or killing the process frees the slot. **Not done:** setting SIGTSTP to `SIG_IGN` in the server would make Ctrl-Z harmless. That is a separate behaviour change, left for the user to decide. |

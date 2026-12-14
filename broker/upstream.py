@@ -155,12 +155,14 @@ def call(ctx: Ctx, api: str, method: str, url: str, headers: dict,
          body: bytes | None = None, impersonate: bool = False,
          cap_s: float = config.KEYED_UPSTREAM_TIMEOUT_S) -> tuple[int, bytes]:
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json", **headers}
+    timeout = ctx.remaining(cap_s)
     try:
-        return ctx.transport(method, url, headers, body, ctx.remaining(cap_s), impersonate)
+        return ctx.transport(method, url, headers, body, timeout, impersonate)
     except TransportError as e:
-        # No answer by the deadline: the stop's doing when the stop's cut was
-        # that deadline (a scraper call reports the same, Scraper.post).
-        if ctx.stop_bound() and ctx.deadline - ctx.clock() <= SEND_MARGIN_S:
+        # No answer by the deadline: the stop's doing when the stop's cut
+        # clamped the timeout that ran out (a scraper call reports the same,
+        # Scraper.post). Any other failure near the cut is the API's.
+        if str(e) == "timeout" and ctx.stop_bound() and timeout < cap_s:
             raise stopclock.stopping() from None
         raise RouteError(502, f"{api} {e}", "upstream") from None
 

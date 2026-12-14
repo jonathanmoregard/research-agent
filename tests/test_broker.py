@@ -85,6 +85,9 @@ class FakeScraper(http.server.ThreadingHTTPServer):
         # path key -> seconds to stall before replying. Empty by default, so a
         # test that does not ask for a delay behaves exactly as before.
         self.delays: dict[str, float] = {}
+        # path key -> (arrived, release): set `arrived` on receipt, reply once
+        # `release` is set. For a test that must act while a call is at the scraper.
+        self.gates: dict[str, tuple[threading.Event, threading.Event]] = {}
         # The scraper generation it plays. Default: this branch's scraper
         # (nav gate, 4 MiB policy cap). as_main_scraper() makes it origin/main's.
         self.boot: str | None = "b007" * 8
@@ -124,6 +127,10 @@ class FakeScraper(http.server.ThreadingHTTPServer):
                     key = "/session/" + key.rsplit("/", 1)[-1]
                 if key in stub.delays:
                     time.sleep(stub.delays[key])
+                if key in stub.gates:
+                    arrived, release = stub.gates[key]
+                    arrived.set()
+                    release.wait(10)
                 status, reply = stub.replies.get(key, (200, {"status": "ok"}))
                 self._send(status, reply)
 
@@ -2090,13 +2097,17 @@ def test_an_open_that_lands_after_its_run_retired_is_closed(env):
     env.scraper.replies["/session/open"] = (200, {"status": "ok", "session_id": sid,
                                                   "final_url": "https://shop.example/",
                                                   "snapshot": "", "links": []})
-    env.scraper.delays["/session/open"] = 0.6
+    arrived, release = threading.Event(), threading.Event()
+    env.scraper.gates["/session/open"] = (arrived, release)
     out = {}
     t = threading.Thread(target=lambda: out.update(
         open=env.vm(tok, "/v1/scraper/session/open", {"url": "https://shop.example/"})))
     t.start()
-    time.sleep(0.2)                         # the open is at the scraper
-    assert env.app.handle_admin("DELETE", f"/admin/runs/{RUN_A}", {})[0] == 200
+    try:
+        assert arrived.wait(5), "the open never reached the scraper"
+        assert env.app.handle_admin("DELETE", f"/admin/runs/{RUN_A}", {})[0] == 200
+    finally:
+        release.set()
     t.join(5)
     closes = [p for p, *_ in env.scraper.requests if p.endswith(f"{sid}/close")]
     assert closes, "the late session was never closed"
@@ -2131,6 +2142,124 @@ def test_a_keyed_timeout_on_its_own_deadline_stays_an_upstream_error(env, monkey
     env.app.transport = silent
     status, reply = env.vm(tok, "/v1/exa/search", {"query": "x"})
     assert (status, reply["error"]) == (502, "Exa timeout"), reply
+
+
+# --- review round 7 (PR 54, CodeRabbit) ----------------------------------------------
+
+@pytest.mark.parametrize("why", ["response too large", "network error"])
+def test_a_failure_near_the_cut_that_is_not_a_timeout_stays_the_apis(env, monkeypatch, why):
+    """CnVmf. Only a timeout the cut clamped is the stop's doing; an answer
+    too large, or a reset, that lands just before the cut is the API's."""
+    tok = env.register()
+
+    def fails_near_the_cut(method, url, headers, body, timeout, impersonate):
+        time.sleep(max(0.0, timeout - 0.4))
+        raise server.upstream.TransportError(why)
+
+    env.app.transport = fails_near_the_cut
+    _stop_soon(env, monkeypatch, budget=1.6, grace=0.2)
+    status, reply = env.vm(tok, "/v1/exa/search", {"query": "x"})
+    assert (status, reply.get("error")) == (502, f"Exa {why}"), reply
+
+
+def test_a_late_wake_past_the_send_margin_gives_its_pacing_slot_back(env):
+    """CnVl-. The wait woke 0.2 s late, too close to the deadline to send:
+    the refusal now comes inside pace's rollback, so the next real call is
+    not held behind a send that never happened."""
+    tok = env.register()
+    run = env.app.registry.lookup(tok)
+    run.market_last["tradera"] = 100.0      # the last real send
+    clock = {"t": 100.0}
+
+    def late_sleep(s):
+        clock["t"] += s + 0.2
+
+    ctx = server.upstream.Ctx(run=run, creds=dict(CREDS), transport=env.transport,
+                              deadline=102.6, sleep=late_sleep, clock=lambda: clock["t"])
+    with pytest.raises(server.RouteError) as e:
+        marketplaces.tradera_search(ctx, {"query": "a"})
+    assert e.value.status == 504 and env.transport.calls == []
+    assert run.market_last["tradera"] == 100.0
+    slept: list[float] = []
+    ctx2 = server.upstream.Ctx(run=run, creds=dict(CREDS), transport=env.transport,
+                               deadline=200.0, sleep=slept.append, clock=lambda: 102.2)
+    marketplaces.pace(ctx2, "tradera", "Tradera")
+    assert slept == [], f"a call 2.2 s after the last send waited {slept}"
+
+
+def test_a_mint_queued_behind_a_refused_mint_is_not_sent(env):
+    """CnVmE. B passed admit() while A's mint was out; A's 429 closed eBay,
+    and B, queued on the token cache's lock, must not mint into it again."""
+    tok = env.register()
+    run = env.app.registry.lookup(tok)
+    arrived, release = threading.Event(), threading.Event()
+    mints = []
+
+    def transport(method, url, headers, body, timeout, impersonate):
+        if url == marketplaces.EBAY_TOKEN_URL:
+            mints.append(url)
+            arrived.set()
+            release.wait(5)
+            return 429, b'{"error": "rate"}'
+        return 200, b'{"itemSummaries": []}'
+
+    out = {}
+
+    def search(name):
+        ctx = server.upstream.Ctx(run=run, creds=dict(CREDS), transport=transport,
+                                  deadline=time.monotonic() + 30, sleep=lambda s: None)
+        try:
+            marketplaces.ebay_search(ctx, {"query": name})
+            out[name] = 200
+        except server.RouteError as e:
+            out[name] = (e.status, e.reason)
+
+    a = threading.Thread(target=search, args=("a",))
+    b = threading.Thread(target=search, args=("b",))
+    a.start()
+    try:
+        assert arrived.wait(5), "A's mint never went out"
+        b.start()
+        stop = time.monotonic() + 5
+        while run.budgets["ebay"] < 2 and time.monotonic() < stop:
+            time.sleep(0.01)
+        assert run.budgets["ebay"] == 2, "B never passed admit()"
+    finally:
+        release.set()
+    a.join(5)
+    b.join(5)
+    assert len(mints) == 1, f"{len(mints)} mints"
+    assert out == {"a": (502, "upstream"), "b": (429, "market_closed")}, out
+
+
+def test_a_scraper_call_with_no_bearer_charges_nothing(env):
+    """CnVmH. Every charging route reads the bearer before it charges: with
+    none, the call is refused before anything is counted or sent."""
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    run = env.app.registry.lookup(tok)
+    (env.tmp / "scraper-token").write_text("")
+    env.scraper.requests.clear()
+
+    def counts():
+        return (dict(run.budgets), run.browser_actions, run.typed_chars)
+
+    before = counts()
+    calls = [
+        ("/v1/scraper/render", {"url": "https://shop.example/"}),
+        ("/v1/scraper/intercept", {"url": "https://shop.example/",
+                                   "actions": [{"type": "fill", "selector": "#a",
+                                                "text": "x"}]}),
+        ("/v1/scraper/session/open", {"url": "https://shop.example/"}),
+        (s + "/act", {"actions": [{"type": "click", "target": {"ref": "e1"}}]}),
+        (s + "/screenshot", {}),
+        (s + "/save_artifact", {"name": "a"}),
+    ]
+    for path, body in calls:
+        status, reply = env.vm(tok, path, body)
+        assert (status, reply.get("error")) == (502, "scraper unavailable (no bearer)"), path
+    assert env.scraper.requests == []
+    assert counts() == before
 
 
 def test_a_bounded_save_returns_by_its_deadline(env, monkeypatch):
