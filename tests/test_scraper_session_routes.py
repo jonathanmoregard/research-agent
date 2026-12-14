@@ -548,6 +548,51 @@ def test_the_broker_reaches_this_scraper_on_its_gated_routes_only():
     _assert(len(seen) == 1 and entry in seen[0]["urls"], f"{seen}")
 
 
+def test_a_broker_resend_that_meets_this_scraper_after_a_roll_runs_nothing():
+    """Review round 10: main's 404 on the gated route and the broker's
+    legacy resend are two connections. A scraper rolled to the gate between
+    them took the resend on its legacy route and ran it ungated (an open
+    gated for none of its life, an intercept with no policy). Here every
+    gated post meets main (404, no boot header) and every resend meets this
+    scraper: nothing may run, and the broker gets a refusal, not a 200."""
+    import time as _time
+    from broker import scraper_proxy
+    from broker.runs import Run, RouteError
+    client = scraper_proxy.Scraper(base=f"http://127.0.0.1:{_srv_port}",
+                                   token_file=str(_TOKEN_FILE))
+    real = client._exchange
+
+    def rolled(method, path, body, headers, timeout_s, limit):
+        if path.startswith("/gated/"):       # main's answer, before the roll
+            return 404, False, b'{"status": "error", "error": "not found"}'
+        return real(method, path, body, headers, timeout_s, limit)
+
+    client._exchange = rolled
+    now = _time.time()
+    run = Run(run_id="e" * 32, token_hash="x", depth="normal", provider="claude",
+              created=now, expires=now + 3600)
+    entry = "https://example.com/start"
+    run.ledger.add_url(entry)
+    run.sessions["ab12" * 4] = {"width": 1280, "height": 800}
+    _fake.cmds.clear()
+    refused = []
+
+    def calls():
+        for call in (lambda: scraper_proxy.session_open(client, run, {"url": entry}),
+                     lambda: scraper_proxy.session_act(
+                         client, run, "ab12" * 4,
+                         {"actions": [{"type": "goto", "url": entry}]}, lambda _sid: None),
+                     lambda: scraper_proxy.intercept(client, run, {"url": entry})):
+            try:
+                call()
+            except RouteError as e:
+                refused.append(e.status)
+
+    seen = _intercepts(calls)
+    _assert(not _fake.cmds and not seen, f"ran ungated: {_fake.cmds} {seen}")
+    _assert(len(refused) == 3, f"refusals {refused}")
+
+
 # ---- the broker's policy fits the scraper's body cap (real client, real Handler) ----
 
 def _shop_link(page: int, i: int) -> str:

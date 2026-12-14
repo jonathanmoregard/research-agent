@@ -16,7 +16,9 @@ POST /gated/session/open, /gated/session/<sid>/act, /gated/intercept
     broker request can never run ungated on a scraper that has the gate.
     /session/open, /session/<sid>/act and /intercept stay main's protocol
     for the shims of runs older than the roll: no gate, 64 KiB bodies, and
-    a body with a `nav_policy` key is 400: never run ungated.
+    a body with a `nav_policy` key is 400: never run ungated. The broker's
+    resend after main's 404 carries `nav_policy: null`, so if this scraper
+    rolled in between, it refuses the resend instead of running it.
 
 GET /health → {"status": "ok", "code", "code_on_disk", "stale",
                "open_sessions", "pending_artifacts", "nav_gate"}

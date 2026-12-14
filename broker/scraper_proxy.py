@@ -188,9 +188,12 @@ class Scraper:
         With a `policy`, the call goes to the gated route (/gated + path),
         which runs it only under the nav gate. Main's scraper has no such
         route and answers 404 with no boot header: the call is then sent
-        once more, on `path` without the policy, inside the same timeout
-        and charged once. An admitted run may be served by a legacy scraper
-        (a scraper rollback; §12.4, a recorded trade-off)."""
+        once more, on `path` with `nav_policy: null`, inside the same
+        timeout and charged once. Main ignores the key, so an admitted run
+        may be served by a legacy scraper (a scraper rollback; §12.4, a
+        recorded trade-off). A scraper with the gate refuses any
+        `nav_policy` on a legacy route and runs nothing, so one that rolled
+        in between the two sends never runs the resend ungated."""
         token = self.bearer()
         with run.lock:
             if run.retired:
@@ -206,7 +209,8 @@ class Scraper:
         if status != 404 or booted:
             return status, out
         log(f"run={run.run_id} scraper has no gated routes: {path} sent ungated")
-        return self._post(path, payload, deadline - time.monotonic(), token)[:2]
+        return self._post(path, dict(payload, nav_policy=None),
+                          deadline - time.monotonic(), token)[:2]
 
     def _post(self, path: str, payload: dict, timeout_s: float,
               token: str) -> tuple[int, dict, bool]:

@@ -336,7 +336,8 @@ The model has only MCP tools and scoped Write. It never sees env, argv or the ss
    if the MCP process dies. **A revocation survives a restart:** the broker writes `runs.json`
    once per drain, after its join (§12.2), and a DELETE takes the run out of the registry before
    its slow closes, so every DELETE answered before that write is in it. A DELETE never writes
-   state itself.
+   state itself. It names the run id, not the attempt, so a late one can also revoke the
+   retry of the same report (a known limitation, §7 item 13).
 5. **Host secret loading shrinks.** `mcp_server/server.py:_SECRET_ENV` and the secret-tool
    loop in `mcp_server/server.py:_secrets` drop the seven keys the broker now owns (`tavily-api-key`,
    `euipo-client-id/secret`, `ebay-client-id/secret`, `tradera-app-id/key`). Otherwise every
@@ -922,6 +923,18 @@ the existing nixos commits, the compatibility matrix, the drained VM and broker 
     including the broker.
 12. **Reports** go to the host and are scanned. That is not an attacker channel unless a report
     is published; remote markdown images (A10) remain a separate open item.
+13. **Known limitation: a late run-id DELETE can revoke the retry's bearer** (review rounds 9
+    and 10; kept for #54, decision 2026-12-15). Issuance is per SSH attempt, but cleanup names
+    the report: `DELETE /admin/runs/<id>` (`broker/server.py:Broker.deregister`) removes every
+    registration under that run id. An attempt's cleanup
+    (`mcp_server/server.py:_broker_deregister`) gives up after 5 s and does not retry, so one
+    delayed past that (queued through a reload, a stalled admin socket) can reach the broker
+    after the retry of the same report has registered, and it then revokes the retry's bearer
+    too: the retry's calls then answer `401 run not registered`. It fails closed: no authority
+    is widened, only the retry is lost. The planned fix, after the switchover, is
+    attempt-scoped cleanup by token: the MCP deletes the registration by the token it was
+    issued, and a run-id DELETE stays only for orphans. It changes the admin protocol, which
+    both broker generations must speak during a handover, so it is not made in #54.
 
 ---
 
@@ -2397,11 +2410,16 @@ would have come back "verified" without having been tested. Run T1 before trusti
     - **Main's scraper:** it answers the gated route 404 with no `X-Scraper-Boot` header, before
       reading the body, and runs nothing. The broker reads that answer even when main resets
       the connection while a large body is still going out. It then sends the call once more on
-      the legacy route without `nav_policy`, inside the same timeout and charged once
+      the legacy route with `nav_policy: null`, inside the same timeout and charged once
       (`broker/scraper_proxy.py:Scraper.send_for_run`), and logs
       `run=<id> scraper has no gated routes: <path> sent ungated`. That is the recorded
       trade-off: an admitted run may be served by a legacy scraper (a rollback under a running
       run), with today's exposure. A body over main's 64 KiB gets main's own `400 bad length`.
+    - The 404 and the resend are two connections, so the scraper can roll to the gate between
+      them. Main ignores the `nav_policy` key; a scraper with the gate refuses it on a legacy
+      route (`400 nav_policy needs the gated route`) and runs nothing. So the resend runs only
+      on a scraper without the gate, and a roll in between fails that one call; the run's next
+      call goes to the gated route (*added in review round 10*).
     - A 404 that names a boot is the gated scraper's own answer and is never resent.
 
     **The skew window therefore works, but with no nav gate** (the same exposure as main, which

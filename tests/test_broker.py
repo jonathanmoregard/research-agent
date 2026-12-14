@@ -817,9 +817,10 @@ def _three_policy_calls(env, tok, s):
 def test_an_admitted_run_on_a_main_scraper_is_served_on_its_legacy_route(env, capsys):
     """A scraper rollback under an admitted run: each gated call meets main's
     404 (no boot header) and never runs there; it is sent once more on its
-    legacy route without the policy, and charged once. The recorded
-    trade-off (decision 2026-12-14-54-r8-keep-tradeoffs): an admitted run
-    may be served by a legacy scraper."""
+    legacy route with `nav_policy: null` (main ignores the key; a scraper
+    with the gate refuses it), and charged once. The recorded trade-off
+    (decision 2026-12-14-54-r8-keep-tradeoffs): an admitted run may be
+    served by a legacy scraper."""
     tok = env.register(prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
     sid = s.rsplit("/", 1)[-1]
@@ -832,7 +833,8 @@ def test_an_admitted_run_on_a_main_scraper_is_served_on_its_legacy_route(env, ca
                                      "/gated/intercept"]
     assert [p for p, *_ in env.scraper.requests] == ["/session/open", f"/session/{sid}/act",
                                                      "/intercept"]
-    assert all("nav_policy" not in b for _p, b, _a in env.scraper.requests)
+    assert all("nav_policy" in b and b["nav_policy"] is None
+               for _p, b, _a in env.scraper.requests)
     after = (run.budgets["browse"], run.budgets["render"], run.browser_actions)
     assert after == (before[0] + 2, before[1] + 1, before[2] + 2)
     assert capsys.readouterr().err.count("scraper has no gated routes") == 3
