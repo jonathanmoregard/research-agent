@@ -29,7 +29,7 @@ import mcp_server.server as server
 def lockdir(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_VM_LOCK_PATH", tmp_path / "agent.lock")
     monkeypatch.setattr(server, "_VM_SLOTS", 2)
-    monkeypatch.setattr(server, "_ROLL_MARKER_PATH", tmp_path / "rolling")
+    monkeypatch.setattr(server, "_ROLL_LOCK_PATH", tmp_path / "research-agent.lock")
     monkeypatch.setattr(server, "_VM_LOCK_HEAD_POLL_SECS", 0.5, raising=False)
     return tmp_path
 

@@ -161,7 +161,7 @@ def one_slot(request, tmp_path, monkeypatch):
         monkeypatch.setattr(server, "_O_TMPFILE", 0)
     monkeypatch.setattr(server, "_VM_LOCK_PATH", tmp_path / "agent.lock")
     monkeypatch.setattr(server, "_VM_SLOTS", 1)
-    monkeypatch.setattr(server, "_ROLL_MARKER_PATH", tmp_path / "rolling")
+    monkeypatch.setattr(server, "_ROLL_LOCK_PATH", tmp_path / "research-agent.lock")
     monkeypatch.setattr(server, "_VM_LOCK_RNG", random.Random(7), raising=False)
 
 

@@ -1685,7 +1685,7 @@ source changes only with a switch, which re-links `current`. So:
   `/var/lib/microvms/<name>` that fires it. For the scraper this now also covers its code, since
   scraper code arrives only with its share. Depends on the §12.0 row that is still unverified —
   that a pure pin bump changes `current`. `restartIfChanged = false`, the slot hold, the scraper's
-  `open_sessions` / `pending_artifacts` idle criterion, the rolling marker and the release are all
+  `open_sessions` / `pending_artifacts` idle criterion, the roll lock (step 3) and the release are all
   unchanged.
 - **Removed in design**, each because the code a guest runs can no longer change without
   `current` changing first:
@@ -1827,17 +1827,23 @@ Algorithm:
    the pull follows the post-release injection scan, and under Lakera 429 backoff (observed: one
    success per 4-5 min fleet-wide) that scan alone routinely exceeds 300 s, so the window would
    have expired with screenshots still un-pulled and the restart would have dropped them.
-3. **Mark draining.** Touch `/run/research-agent/rolling`. nixos-A changes the watchdog
-   (`research-agent-microvm-healthcheck.nix`) to treat it like a fresh heartbeat (skip probe,
-   no strike), and the same for the scraper healthcheck.
+3. **Hold the roll lock.** *Amended 2026-12-14 (topwit simplification):* the marker file
+   `/run/research-agent/rolling` is gone; nothing writes it. Once every slot is held the roll takes
+   `flock -x` on `/run/research-vm-roll/<vm>.lock` (root-owned, 0644) and holds it until the slots
+   go back. A lock ends with its holder, so a killed roll leaves nothing to clean up. Readers probe
+   it with `LOCK_NB` and let go at once: each VM's watchdog skips its probe (no strike) while its
+   lock is busy, and `server.py` (`_rolling`, `_ROLL_LOCK_PATH`) opens
+   `research-agent.lock` read-only and tries `LOCK_SH|LOCK_NB`. `EWOULDBLOCK` means a roll is in
+   progress and extends the call's slot wait (below); a missing file or a probe that succeeds
+   means none.
 4. **Restart.** Run `systemctl restart microvm@<name>`. Graceful: the unit's own
    `ExecStop=microvm-shutdown`.
 5. **Wait for ready.**
    - Research VM: `ssh-keyscan -p 2223 127.0.0.1` returns an ed25519 key, then
      `ssh … agent@127.0.0.1 true` succeeds (bounded at 600 s).
    - Scraper: `GET 127.0.0.1:8123/health` is ok and reports `stale: false` (bounded at 600 s).
-6. **Release.** Remove the marker and release the slot locks. Queued calls proceed.
-7. On timeout at step 5: keep the marker, leave the locks held, and notify through the existing
+6. **Release.** Let go of the roll lock and release the slot locks. Queued calls proceed.
+7. On timeout at step 5: keep the roll lock, leave the locks held, and notify through the existing
    failure channel. Queued calls keep waiting (up to their 1800 s) rather than dial a dead VM.
    This is the one path where a call could fail (see the limits table).
 
@@ -1890,7 +1896,7 @@ can cost fairness but can never admit an extra run.
    a waiter jumps the line at most once, only at the moment it would otherwise give up. The slot
    flocks still bound capacity, and the mixed-version share is unaffected, since an old server's
    waiter never reaches this code.
-5. **Wait.** Fixed 100 ms tick. The 1800 s budget, the roll-marker extension and its ceiling, and
+5. **Wait.** Fixed 100 ms tick. The 1800 s budget, the roll-lock extension and its ceiling, and
    `_VMBusy` are unchanged. A caller that times out unlinks its entry first.
 
 The wait stays a poll rather than a blocking flock on purpose: `flock(2)` has no timeout and a
@@ -2807,7 +2813,7 @@ Forward fixes stay the default; rollback is for a gate that fails without a quic
 | Spot | Why | Closest achievable |
 |---|---|---|
 | Roll step 5 times out (the VM does not come back) | A broken guest config cannot serve calls; queued calls then hit their 1800 s lock bound. | The lane boots-tests the exact guest config first (T1, T4). Rollback is the drained revert. This is a failed deploy, not a switchover property. |
-| Old MCP process stuck in a wait longer than 1800 s | The old code caps lock wait at 1800 s. ~~The roll holds slots only for the restart (~90 s), so this cannot be reached unless step 5 stalls.~~ **That reasoning was wrong and b13g measured it wrong (2026-11-05):** a T1-stamped call waited **975.5 s** for its slot in a fully green run — 54% of the bound — while the T1 rolls held slots for only ~70 s. The cause is not the roll but `_vm_lock`'s lack of cross-process fairness (https://github.com/jonathanmoregard/research-agent/issues/52, pre-existing on `main`): the longest waiter backs off to a 5 s poll while fresh arrivals poll at 0.5 s, so arrival order is *inverted*. The call was issued when `legacy-mcp` was the only MCP running and got its slot ~16 min later, after `new-mcp` joined at T2. With more panes contending than the lane's four workers, the bound is reachable and the call then fails with `research backend busy`. | **Fixed for new servers, 2026-12-03 (#52):** admission is FIFO (§12.3, "Fair admission"), so a waiter is admitted before anyone who arrived after it, and a call can only run out its budget behind the runs already ahead of it. Old server processes keep polling the slots directly and can still jump the queue until their sessions reconnect; capacity stays N either way. The reverse also happened: against a head polling every 100 ms an old waiter was starved (close-out review finding 5). The head's slow poll (`RESEARCH_LOCK_HEAD_POLL_SECS`, §12.3 "Mixed versions") fixes that until the contract step. Its default, 2 s, was chosen from a sweep in which 5 s overcorrected. Previously: same as above, **plus**: the switchover does not cause this, but it does raise the contention that triggers it (two MCP generations plus a roll holding slots), so #52 should land before the live switchover rather than after. New `server.py` additionally extends its wait while `/run/research-agent/rolling` exists, which helps the roll case and not this one. |
+| Old MCP process stuck in a wait longer than 1800 s | The old code caps lock wait at 1800 s. ~~The roll holds slots only for the restart (~90 s), so this cannot be reached unless step 5 stalls.~~ **That reasoning was wrong and b13g measured it wrong (2026-11-05):** a T1-stamped call waited **975.5 s** for its slot in a fully green run — 54% of the bound — while the T1 rolls held slots for only ~70 s. The cause is not the roll but `_vm_lock`'s lack of cross-process fairness (https://github.com/jonathanmoregard/research-agent/issues/52, pre-existing on `main`): the longest waiter backs off to a 5 s poll while fresh arrivals poll at 0.5 s, so arrival order is *inverted*. The call was issued when `legacy-mcp` was the only MCP running and got its slot ~16 min later, after `new-mcp` joined at T2. With more panes contending than the lane's four workers, the bound is reachable and the call then fails with `research backend busy`. | **Fixed for new servers, 2026-12-03 (#52):** admission is FIFO (§12.3, "Fair admission"), so a waiter is admitted before anyone who arrived after it, and a call can only run out its budget behind the runs already ahead of it. Old server processes keep polling the slots directly and can still jump the queue until their sessions reconnect; capacity stays N either way. The reverse also happened: against a head polling every 100 ms an old waiter was starved (close-out review finding 5). The head's slow poll (`RESEARCH_LOCK_HEAD_POLL_SECS`, §12.3 "Mixed versions") fixes that until the contract step. Its default, 2 s, was chosen from a sweep in which 5 s overcorrected. Previously: same as above, **plus**: the switchover does not cause this, but it does raise the contention that triggers it (two MCP generations plus a roll holding slots), so #52 should land before the live switchover rather than after. New `server.py` additionally extends its wait while a roll holds `/run/research-vm-roll/research-agent.lock` (a `LOCK_SH|LOCK_NB` probe, §12.3 step 3), which helps the roll case and not this one. |
 | ~~**A frozen (SIGSTOP) head of the admission queue**~~ **Fixed 2026-12-03** (close-out review finding 2) | A stopped process keeps its fds, so its queue entry stays locked. By locks alone every caller behind it read it as alive, and nobody was admitted, with every slot free, until the waiters ran out their budgets and failed `research backend busy`. ~~No flock-based design can tell frozen from slow, and a frozen slot holder has always had the same effect.~~ Both halves of that were wrong. The stamp tells frozen from slow (see the fix). And a frozen slot *holder* costs one slot, not all of them. | **Fixed:** waiters stamp their entries every tick, and a locked entry whose stamp is over 2 s old is passed over, not reaped. A stopped head now delays the callers behind it by about 2 s, and it gets its place back when it resumes (§12.3 "Fair admission"; regression tests `test_a_stopped_queue_head_does_not_starve_the_free_slots`, `test_a_frozen_head_is_passed_over_after_two_seconds_and_not_reaped`, `test_a_thawed_head_regains_its_place_ahead_of_later_arrivals`). |
 | **A stopped slot holder** (remaining limit, 2026-12-03) | A run stopped while it holds a slot keeps that slot: flock has no notion of a stopped owner, and taking a slot from a live process could put two runs on the VM. With `SLOTS=2` the other slot keeps serving, so capacity drops to N-1 until it resumes or dies. | Accepted and documented. It needs a stop signal to reach the MCP server: a debugger, an operator's `kill -STOP`, or possibly a job-control suspend (Ctrl-Z) of the owning session, if that signal reaches the server's process group (unverified). Nothing in either repo sends one. `kill -CONT` or killing the process frees the slot. **Not done:** setting SIGTSTP to `SIG_IGN` in the server would make Ctrl-Z harmless. That is a separate behaviour change, left for the user to decide. |
 | A legacy process alive at nixos-B | Its runs need the keyed hosts and `:8123`, which B removes. | G3 makes B wait for it. Contract timing depends on the user's sessions ending: latency of the deploy, not downtime. |

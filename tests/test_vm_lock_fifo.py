@@ -195,8 +195,8 @@ class _PickRng:
 def sched(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_VM_LOCK_PATH", tmp_path / "agent.lock")
     monkeypatch.setattr(server, "_VM_SLOTS", 1)
-    # Never read the host's real roll marker.
-    monkeypatch.setattr(server, "_ROLL_MARKER_PATH", tmp_path / "rolling")
+    # Never probe the host's real roll lock.
+    monkeypatch.setattr(server, "_ROLL_LOCK_PATH", tmp_path / "research-agent.lock")
     monkeypatch.setattr(server, "_VM_LOCK_RNG", random.Random(0), raising=False)
     s = Sched()
     monkeypatch.setattr(server, "time", s.time)

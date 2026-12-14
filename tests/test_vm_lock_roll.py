@@ -1,18 +1,21 @@
 """§12.7: a call that arrives during a drained roll waits it out.
 
-The roll (nixos-A `research-vm-roll@`) holds every slot and touches
-/run/research-agent/rolling while it restarts a microVM. A call's own lock
-wait (_VM_LOCK_WAIT_SECS, 1800 s) must not be spent against the roll: while
-the marker exists the wait extends, so the call is delayed, not failed. A
-ceiling still bounds it, because a roll that times out at its ready check
-(§12.3 step 7) keeps the marker AND the slots; a call that then hangs
-forever is worse than one that fails with a clear reason.
+The roll (nixos-A `research-vm-roll@research-agent`) holds every slot and,
+while it holds them, `flock -x` on /run/research-vm-roll/research-agent.lock
+(root's, 0644). A call's own lock wait (_VM_LOCK_WAIT_SECS, 1800 s) must not
+be spent against the roll: while that lock is held the wait extends, so the
+call is delayed, not failed. The call probes it with LOCK_SH|LOCK_NB and lets
+go at once. A ceiling still bounds the wait, because a roll stuck at its
+ready check keeps the lock AND the slots; a call that then hangs forever is
+worse than one that fails with a clear reason.
 
 Times are scaled down (base wait, ceiling and release grace are module
 inputs); the shape is the production one: base < ceiling.
 """
 from __future__ import annotations
 
+import fcntl
+import os
 import threading
 import time
 
@@ -27,28 +30,37 @@ BASE, CEILING, GRACE = 0.3, 1.5, 0.4
 def roll(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_VM_LOCK_PATH", tmp_path / "agent.lock")
     monkeypatch.setattr(server, "_VM_SLOTS", 1)
-    marker = tmp_path / "rolling"
-    monkeypatch.setattr(server, "_ROLL_MARKER_PATH", marker)
+    lock = tmp_path / "research-agent.lock"
+    lock.touch(mode=0o644)              # nixos creates it; it outlives each roll
+    monkeypatch.setattr(server, "_ROLL_LOCK_PATH", lock)
     monkeypatch.setattr(server, "_ROLL_WAIT_CEILING_SECS", CEILING)
     monkeypatch.setattr(server, "_ROLL_RELEASE_GRACE_SECS", GRACE)
-    return marker
+    return lock
 
 
-def _roll_holds_slots(marker, unmark_at=None, release_at=None):
-    """The roll: every slot held and the marker set; step 6 removes the
-    marker, then releases the slots."""
+def _hold_roll_lock(lock):
+    """What the roll does: `flock -x` on its own fd, held until it closes."""
+    fd = os.open(lock, os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    return fd
+
+
+def _roll_holds_slots(lock, unlock_at=None, release_at=None):
+    """The roll: every slot held and the roll lock held; it lets go of the
+    lock, then releases the slots."""
     held, done = threading.Event(), threading.Event()
 
     def run():
         with server._vm_lock(5):
-            marker.touch()
+            fd = _hold_roll_lock(lock)
             held.set()
             t0 = time.monotonic()
-            if unmark_at is None:
+            if unlock_at is None:
                 done.wait(30)
+                os.close(fd)
                 return
-            time.sleep(unmark_at)
-            marker.unlink()
+            time.sleep(unlock_at)
+            os.close(fd)
             time.sleep(max(0.0, release_at - (time.monotonic() - t0)))
 
     t = threading.Thread(target=run, daemon=True)
@@ -57,8 +69,52 @@ def _roll_holds_slots(marker, unmark_at=None, release_at=None):
     return t, done
 
 
+def test_a_held_roll_lock_reads_as_a_roll(roll):
+    fd = _hold_roll_lock(roll)
+    try:
+        assert server._rolling()
+    finally:
+        os.close(fd)
+    assert not server._rolling()
+
+
+def test_an_unheld_roll_lock_is_no_roll(roll):
+    """The file outlives every roll: its existence says nothing."""
+    assert roll.exists() and not server._rolling()
+
+
+def test_a_missing_roll_lock_is_no_roll(roll):
+    roll.unlink()
+    assert not server._rolling()
+
+
+def test_the_probe_lets_go_at_once(roll):
+    """A probe must leave no lock or fd behind: a shared lock it kept would
+    make the roll's `flock -x` wait on the very calls it is draining."""
+    fds = len(os.listdir("/proc/self/fd"))
+    assert not server._rolling()
+    assert len(os.listdir("/proc/self/fd")) == fds
+    fd = os.open(roll, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)   # raises if the probe kept it
+    finally:
+        os.close(fd)
+
+
+def test_the_probe_needs_only_read_access(roll):
+    """The lock is root's, 0644: the MCP (the host user) can only read it."""
+    roll.chmod(0o444)
+    fd = os.open(roll, os.O_RDONLY)     # flock needs no write access
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    try:
+        assert server._rolling()
+    finally:
+        os.close(fd)
+    assert not server._rolling()
+
+
 def test_a_call_during_a_roll_waits_past_its_own_budget_and_gets_the_slot(roll):
-    t, _ = _roll_holds_slots(roll, unmark_at=0.9, release_at=1.0)
+    t, _ = _roll_holds_slots(roll, unlock_at=0.9, release_at=1.0)
     t0 = time.monotonic()
     with server._vm_lock(BASE):
         waited = time.monotonic() - t0
@@ -66,37 +122,37 @@ def test_a_call_during_a_roll_waits_past_its_own_budget_and_gets_the_slot(roll):
     assert BASE + 0.5 < waited < CEILING, waited  # delayed past BASE, not failed
 
 
-def test_the_slot_release_after_the_marker_goes_gets_the_whole_grace(roll):
-    """Step 6 removes the marker, then releases the slots: the grace runs
-    from when the call last saw the marker, so a release GRACE/2 after it
-    is waited for wherever the marker's removal falls. Here it goes just
+def test_the_slot_release_after_the_lock_goes_gets_the_whole_grace(roll):
+    """The roll lets go of its lock, then releases the slots: the grace runs
+    from when the call last saw the lock held, so a release GRACE/2 after it
+    is waited for wherever the lock's release falls. Here it goes just
     before the call's extended deadline (BASE + GRACE), the case a grace
     counted from that deadline alone cuts to nothing; the release is kept
     off every deadline so the outcome is not a race."""
-    unmark = BASE + GRACE - 0.05
-    t, _ = _roll_holds_slots(roll, unmark_at=unmark, release_at=unmark + GRACE / 2)
+    unlock = BASE + GRACE - 0.05
+    t, _ = _roll_holds_slots(roll, unlock_at=unlock, release_at=unlock + GRACE / 2)
     t0 = time.monotonic()
     with server._vm_lock(BASE):
         waited = time.monotonic() - t0
     t.join(5)
-    assert unmark < waited < unmark + GRACE, waited
+    assert unlock < waited < unlock + GRACE, waited
 
 
-def test_a_roll_that_unmarks_before_the_first_deadline_still_gets_the_grace(roll):
-    """The marker goes before the call's own deadline (BASE) and the slots
+def test_a_roll_that_lets_go_before_the_first_deadline_still_gets_the_grace(roll):
+    """The lock goes before the call's own deadline (BASE) and the slots
     are released after it: the call saw the roll while it waited, so the
     grace from that sighting covers the release."""
-    unmark = BASE - 0.1
-    t, _ = _roll_holds_slots(roll, unmark_at=unmark, release_at=unmark + GRACE / 2)
+    unlock = BASE - 0.1
+    t, _ = _roll_holds_slots(roll, unlock_at=unlock, release_at=unlock + GRACE / 2)
     t0 = time.monotonic()
     with server._vm_lock(BASE):
         waited = time.monotonic() - t0
     t.join(5)
-    assert BASE < waited < unmark + GRACE, waited
+    assert BASE < waited < unlock + GRACE, waited
 
 
 def test_a_stuck_roll_still_hits_the_ceiling_with_a_clear_reason(roll):
-    t, done = _roll_holds_slots(roll)  # step 7: marker and slots stay
+    t, done = _roll_holds_slots(roll)  # stuck at its ready check: lock and slots stay
     t0 = time.monotonic()
     try:
         with pytest.raises(server._VMBusy) as e:

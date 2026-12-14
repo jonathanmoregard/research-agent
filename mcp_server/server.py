@@ -1357,35 +1357,50 @@ def _read_secs(
     return clamped
 
 
-# §12.7: while nixos-A's drained roll holds every slot it touches this
-# marker; a call's own budget must not be spent against the roll.
-_ROLL_MARKER_PATH = Path("/run/research-agent/rolling")
-# Total wait ceiling while a roll is marked. The marked phase is bounded by
-# the roll itself (scraperQuietSeconds 300 s, restart, ready check 600 s),
+# §12.7: while nixos-A's drained roll of the research VM holds every slot it
+# holds `flock -x` on this root-owned (0644) file; a call's own budget must
+# not be spent against the roll. The file outlives rolls: only a held lock
+# means a roll, and the lock ends with its holder however the holder ends.
+_ROLL_LOCK_PATH = Path("/run/research-vm-roll/research-agent.lock")
+# Total wait ceiling while a roll is seen. The roll bounds itself
+# (slotWaitSeconds, scraperQuietSeconds 300 s, restart, ready check 600 s),
 # so 3600 s total gives a call that already waited its 1800 s that whole
-# phase again with room to spare. Only the §12.3 step-7 path (ready check
-# timed out, marker and slots kept) reaches it, and there a clear failure
-# beats a call that hangs forever. An input, not a fitted criterion.
+# phase again with room to spare. Only a roll that holds on past its own
+# caps reaches it, and there a clear failure beats a call that hangs
+# forever. An input, not a fitted criterion.
 _ROLL_WAIT_CEILING_SECS = _read_secs(
     os.environ.get("RESEARCH_ROLL_WAIT_CEILING_SECS"), 3600.0,
     lo=0.0, hi=6 * 3600.0, name="RESEARCH_ROLL_WAIT_CEILING_SECS")
-# Step 6 removes the marker, then releases the slots: a call that sees the
-# marker gone keeps polling this long for the release.
+# The roll lets go of the lock, then releases the slots: a call that sees
+# the lock free again keeps polling this long for the release.
 _ROLL_RELEASE_GRACE_SECS = 30.0
 
 
 def _rolling() -> bool:
+    """Is a roll holding `_ROLL_LOCK_PATH`? A LOCK_SH|LOCK_NB probe on a
+    read-only fd, let go at once. Missing or unreadable file: no roll."""
     try:
-        return _ROLL_MARKER_PATH.exists()
+        fd = os.open(_ROLL_LOCK_PATH, os.O_RDONLY | os.O_CLOEXEC)
     except OSError:
         return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
 
 
 class _VMBusy(Exception):
     """Raised when the cross-process VM lock can't be acquired in time.
 
-    `during_roll`: the wait was extended for a marked roll and still ran
-    out (the roll is stuck), so the caller can say so."""
+    `during_roll`: the wait was extended for a roll seen holding its lock
+    and still ran out (the roll is stuck), so the caller can say so."""
 
     def __init__(self, during_roll: bool = False):
         super().__init__("roll" if during_roll else "busy")
@@ -1713,7 +1728,7 @@ def _vm_lock(wait_secs: float):
     the deadline the caller tries once more, head or not (a bounded
     one-time jump of the line); then it leaves the queue
     and raises `_VMBusy` so it returns a clean busy error. While a drained
-    roll is marked (`_ROLL_MARKER_PATH`, §12.7) the wait extends past
+    roll holds its lock (`_ROLL_LOCK_PATH`, §12.7) the wait extends past
     `wait_secs`, up to `_ROLL_WAIT_CEILING_SECS` in total: a roll delays a
     call, it must not fail it. The slot is always released and every fd
     closed on exit — a crash inside the `with` body still frees it because
@@ -1733,9 +1748,9 @@ def _vm_lock(wait_secs: float):
         roll_seen = False
         while True:
             now = time.monotonic()
-            # Every tick looks for the marker, so a roll that unmarks before
+            # Every tick probes the roll lock, so a roll that lets go before
             # the first deadline still counts. The release grace runs from the
-            # last sighting (step 6 removes the marker, then releases the
+            # last sighting (the roll lets go of the lock, then releases the
             # slots) and only ever lengthens the wait, up to the ceiling.
             if _rolling():
                 if not roll_seen:
