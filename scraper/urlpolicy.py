@@ -581,8 +581,16 @@ def snap_dy(dy) -> int:
 
 
 def _snap_target(t: dict, viewport: dict) -> dict:
-    if isinstance(t, dict) and not t.get("selector") and not t.get("ref") \
-            and "x" in t and "y" in t:
+    """The target in the one form that runs (selector, else ref, else x/y
+    snapped): a mixed one never carries numbers past the snap and the
+    coordinate count (review round 9)."""
+    if not isinstance(t, dict):
+        return t
+    if t.get("selector"):
+        return {"selector": t["selector"]}
+    if t.get("ref"):
+        return {"ref": t["ref"]}
+    if "x" in t and "y" in t:
         x, y = snap_xy(t["x"], t["y"], viewport)
         return {"x": x, "y": y}
     return t

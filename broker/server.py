@@ -97,7 +97,6 @@ _SESSION_PATH = re.compile(r"^/v1/scraper/session/([a-f0-9]{16})/(act|screenshot
 _ADMIN_RUN_PATH = re.compile(r"^/admin/runs/([a-f0-9]{32})$")
 _RUN_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 STATE_FILE = "runs.json"
-CLAIMED_FILE = "runs.claimed"   # the snapshot a start took (Broker.load_state)
 STATE_VERSION = 1
 MAX_PROMPT_URLS = urlpolicy.MAX_URLS_PER_TEXT
 # The reasons a request wait ends with (a route deadline or transport timeout,
@@ -190,8 +189,9 @@ class Broker:
         except RouteError as e:
             # Waits only clamp to the stop's cut and end with their own
             # reason; this is the one place that names the stop. A wait that
-            # ran out by the time the cut has come was the stop's doing.
-            if e.reason in _WAIT_REASONS and self.stop.cut():
+            # ran out by the time the cut has come, or was refused because it
+            # would run out at the cut (`ends_at`), was the stop's doing.
+            if e.reason in _WAIT_REASONS and self.stop.cut(e.ends_at):
                 e = stopclock.stopping()
             run.refuse(e.reason)
             return e.status, dict(e.extra, status="error", error=e.message), run, e.reason
@@ -396,28 +396,31 @@ class Broker:
                 })
         return runs
 
-    def load_state(self) -> None:
-        """Adopt the runs of the handover snapshot this start claimed: it is
-        renamed out of the way first and only the claimed copy is read, so
-        no snapshot is ever adopted twice. One that cannot be claimed is not
-        adopted at all: the start is empty, and so is every later one."""
+    def load_state(self) -> bool:
+        """Consume the handover snapshot: read it, take it off disk, then
+        adopt its runs. False when it cannot be read or removed: the caller
+        must not serve. So no broker serves while a snapshot is on disk, and
+        none can be replayed over what a serving broker answered (a
+        revocation, a spend); a start that failed leaves it whole for the
+        next. Called from `serve` once both listeners are held."""
         if not self.state_dir:
-            return
-        claimed = os.path.join(self.state_dir, CLAIMED_FILE)
+            return True
+        path = os.path.join(self.state_dir, STATE_FILE)
         try:
-            os.rename(os.path.join(self.state_dir, STATE_FILE), claimed)
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            os.unlink(path)
         except FileNotFoundError:
-            return
+            return True
         except OSError as e:
-            log(f"state not claimed ({type(e).__name__}): starting empty")
-            return
+            log(f"state not consumed ({type(e).__name__}): not serving")
+            return False
         try:
-            with open(claimed, encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            return
+            data = json.loads(text)
+        except json.JSONDecodeError:
+            return True
         if not isinstance(data, dict) or data.get("version") != STATE_VERSION:
-            return
+            return True
         now = time.time()
         loaded = 0
         for r in data.get("runs") or []:
@@ -447,6 +450,7 @@ class Broker:
             self.registry.adopt(run)
             loaded += 1
         log(f"state loaded: {loaded} run(s)")
+        return True
 
 
 # --- HTTP plumbing ---------------------------------------------------------------
@@ -583,9 +587,6 @@ class _Draining:
             return
         t = threading.Thread(target=self._serve_one, args=(request, client_address, slots),
                              daemon=True)
-        with self._conn_lock:
-            self._requests = [r for r in self._requests if r.is_alive()]
-            self._requests.append(t)
         try:
             t.start()
         except BaseException:
@@ -594,6 +595,12 @@ class _Draining:
             if slots is not None:
                 slots.release()
             raise
+        # Tracked once started (an unstarted thread cannot be joined). The
+        # drain joins only after shutdown() has returned, and with it this
+        # accept loop, so no started thread is missed.
+        with self._conn_lock:
+            self._requests = [r for r in self._requests if r.is_alive()]
+            self._requests.append(t)
 
     def _serve_one(self, request, client_address, slots) -> None:
         try:
@@ -769,8 +776,12 @@ def serve(app: Broker, socks: dict[str, socket.socket]) -> int:
 
     servers = [make_server(socks[config.FD_NAME_VM], VMHandler, app),
                make_server(socks[config.FD_NAME_ADMIN], AdminHandler, app)]
-    # Claimed only by a start that has both listeners, before either serves.
-    app.load_state()
+    # Consumed only by a start that has both listeners, before either serves;
+    # one that cannot consume it exits without serving.
+    if not app.load_state():
+        for s in servers:
+            s.server_close()
+        return 2
     threads = [threading.Thread(target=s.serve_forever, kwargs={"poll_interval": 0.5},
                                 daemon=True) for s in servers]
     for t in threads:
@@ -891,7 +902,7 @@ def _unlink_quietly(path: str) -> None:
     try:
         os.unlink(path)
     # A temp file that cannot be removed is litter in the state directory:
-    # load_state claims only runs.json, so it is never mistaken for state.
+    # load_state reads only runs.json, so it is never mistaken for state.
     except OSError:  # arftl-allow: swallowed-exception
         pass
 

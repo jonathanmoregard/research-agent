@@ -15,7 +15,8 @@ POST /gated/session/open, /gated/session/<sid>/act, /gated/intercept
     with no X-Scraper-Boot header, which every reply here carries, so a
     broker request can never run ungated on a scraper that has the gate.
     /session/open, /session/<sid>/act and /intercept stay main's protocol
-    for the shims of runs older than the roll: no gate, 64 KiB bodies.
+    for the shims of runs older than the roll: no gate, 64 KiB bodies, and
+    a body with a `nav_policy` key is 400: never run ungated.
 
 GET /health → {"status": "ok", "code", "code_on_disk", "stale",
                "open_sessions", "pending_artifacts", "nav_gate"}
@@ -651,11 +652,14 @@ class Handler(BaseHTTPRequestHandler):
     def _route_body(self, gated: bool) -> dict | None:
         """An open/act/intercept body; None once a 400 has been answered. A
         gated route takes the policy cap and requires `nav_policy`, an
-        object; a legacy route is main's: 64 KiB, and never gated."""
+        object; a legacy route is main's: 64 KiB, and never gated, so it
+        refuses a body that carries the key rather than run it ungated."""
         _length, req, err = self._read_body(
             MAX_POLICY_REQUEST_BYTES if gated else MAX_REQUEST_BYTES)
         if err is None and gated and not isinstance(req.get("nav_policy"), dict):
             err = "nav_policy is required"
+        elif err is None and not gated and "nav_policy" in req:
+            err = "nav_policy needs the gated route"
         if err is not None or req is None:
             self._json(400, {"status": "error", "error": err or "bad json"})
             return None

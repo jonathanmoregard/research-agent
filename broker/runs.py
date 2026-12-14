@@ -38,11 +38,15 @@ RUN_GONE = ("run not registered (broker restarted or the run ended) — finish "
 class RouteError(Exception):
     """A refusal or failure the shim shows the model as the tool result."""
 
-    def __init__(self, status: int, message: str, reason: str = "", **extra):
+    def __init__(self, status: int, message: str, reason: str = "", *,
+                 ends_at: float | None = None, **extra):
         super().__init__(message)
         self.status = status
         self.message = message
         self.reason = reason or message.split(":")[0][:60]
+        # A wait refused before it ran out: when (time.monotonic) its deadline
+        # would have ended it. Never part of the reply (`extra` is).
+        self.ends_at = ends_at
         self.extra = extra
 
 

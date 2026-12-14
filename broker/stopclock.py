@@ -37,9 +37,11 @@ class StopClock:
         """A wait's own timeout, clamped to what is left before the cut."""
         return max(0.0, min(timeout_s, self.cut_at - time.monotonic()))
 
-    def cut(self) -> bool:
-        """Has the cut come? Then a wait that ended was ended by the stop."""
-        return time.monotonic() >= self.cut_at
+    def cut(self, ends_at: float | None = None) -> bool:
+        """Has the cut come? Then a wait that ended was ended by the stop.
+        `ends_at`: a wait refused ahead of its end (too little time left to
+        send) is judged by when it would have ended, not by now."""
+        return (time.monotonic() if ends_at is None else ends_at) >= self.cut_at
 
 
 def stopping() -> RouteError:

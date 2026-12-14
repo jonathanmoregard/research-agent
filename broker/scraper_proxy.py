@@ -180,9 +180,10 @@ class Scraper:
     def send_for_run(self, run: Run, cost: Cost, path: str, payload: dict,
                      timeout_s: float, policy: dict | None = None) -> tuple[int, dict]:
         """The one way a run's call reaches the scraper: the bearer, then the
-        charge under `run.lock`, refused if the run has retired, then the
-        post. A call that cannot be sent costs nothing, and one whose run
-        ended (close_all marks it under the same lock) reaches nothing.
+        charge under `run.lock`, refused if the run has retired or the
+        stop's cut has come, then the post. A call that cannot be sent costs
+        nothing, and one whose run ended (close_all marks it under the same
+        lock) reaches nothing.
 
         With a `policy`, the call goes to the gated route (/gated + path),
         which runs it only under the nav gate. Main's scraper has no such
@@ -194,6 +195,8 @@ class Scraper:
         with run.lock:
             if run.retired:
                 raise RouteError(401, RUN_GONE, "unauthenticated")
+            if self.stop.cut():   # past the cut nothing is sent: charge nothing
+                raise stopclock.stopping()
             run.charge(cost.route, cost.actions, cost.typed, cost.drags, cost.xy)
         if policy is None:
             return self._post(path, payload, timeout_s, token)[:2]

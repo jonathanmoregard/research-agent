@@ -405,6 +405,21 @@ def test_drag_snap():
                      "steps": 20, "hold_ms": 1000}]
 
 
+@pytest.mark.parametrize("target,canonical", [
+    ({"selector": "body", "x": 13, "y": 24}, {"selector": "body"}),
+    ({"ref": "e4", "x": 13, "y": 24}, {"ref": "e4"}),
+    ({"x": 13, "y": 24}, {"x": 16, "y": 24})])
+def test_a_target_leaves_in_the_one_form_that_runs(target, canonical):
+    """Review round 9 (EC6lN). A target with a selector and x/y was left
+    as it came: not snapped and not counted as a coordinate target, while
+    the scraper's drag took its x/y over the selector. Normalized, a target
+    keeps only the form that runs: selector, else ref, else snapped x/y."""
+    acts = urlpolicy.normalize_session_actions(
+        [{"type": "drag", "from": dict(target), "to": dict(target)},
+         {"type": "click", "target": dict(target)}], VP)
+    assert [acts[0]["from"], acts[0]["to"], acts[1]["target"]] == [canonical] * 3
+
+
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), "12", True, None])
 def test_malformed_numbers_refused(bad):
     with pytest.raises(ValueError):
@@ -442,6 +457,8 @@ def test_property_no_unsnapped_number_survives():
             {"type": "drag", "from": {"x": f(), "y": f()}, "to": {"x": f(), "y": f()},
              "steps": abs(f()), "hold_ms": abs(f())},
             {"type": "hover", "target": {"x": f(), "y": f()}},
+            {"type": "drag", "from": {"selector": "body", "x": f(), "y": f()},
+             "to": {"ref": "e1", "x": f(), "y": f()}},
         ]
         snapped = urlpolicy.normalize_session_actions(acts, VP)
         for key, n in _numbers(snapped):

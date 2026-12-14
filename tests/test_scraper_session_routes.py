@@ -466,22 +466,39 @@ def test_a_gated_route_hands_its_policy_to_the_gate():
     _assert(seen == [policy], f"{seen}")
 
 
+_LEGACY = (("/session/open", {"url": "https://example.com/", "run_id": RUN}),
+           ("/session/ab12ab12ab12ab12/act", {"actions": []}),
+           ("/intercept", {"url": "https://example.com/", "actions": [], "capture_patterns": [".*"]}))
+
+
 def test_a_legacy_route_is_mains_and_never_gates():
     """The legacy routes keep main's protocol for the shims of a run older
-    than the roll: no nav gate, a policy in the body ignored, main's 64 KiB
-    body cap."""
+    than the roll: no nav gate, main's 64 KiB body cap."""
     _fake.cmds.clear()
-    policy = {"urls": ["https://a.test/"]}
-    seen = _intercepts(lambda: [
-        _post("/session/open", {"url": "https://example.com/", "run_id": RUN, "nav_policy": policy}),
-        _post("/session/ab12ab12ab12ab12/act", {"actions": [], "nav_policy": policy}),
-        _post("/intercept", {"url": "https://example.com/", "actions": [],
-                             "capture_patterns": [".*"], "nav_policy": policy})])
-    _assert(all("nav_policy" not in c for c in _fake.cmds) and len(_fake.cmds) == 2, f"{_fake.cmds}")
+    seen = _intercepts(lambda: [_post(path, body) for path, body in _LEGACY])
+    _assert([c["op"] for c in _fake.cmds] == ["open", "act"], f"{_fake.cmds}")
+    _assert(all("nav_policy" not in c for c in _fake.cmds), f"{_fake.cmds}")
     _assert(seen == [None], f"{seen}")
     big = {"url": "https://example.com/", "pad": "x" * server.MAX_REQUEST_BYTES}
     code, out = _post("/session/open", big)
     _assert(code == 400 and out.get("error") == "bad length", f"{code} {out}")
+
+
+def test_a_legacy_route_refuses_a_policy_it_would_not_enforce():
+    """A legacy route never gates, so a body carrying `nav_policy` (any
+    value) is a caller that wants a gate it would not get: 400 before
+    anything runs. Since the gated routes, the legacy routes ignored the key,
+    and a policy posted to one reached the upstream ungated (the switchover
+    lane's T5p, 2026-12-14)."""
+    for path, body in _LEGACY:
+        for policy in ({"urls": ["https://a.test/"], "templates": True}, None, []):
+            _fake.cmds.clear()
+            res = {}
+            seen = _intercepts(lambda: res.update(r=_post(path, dict(body, nav_policy=policy))))
+            code, out = res["r"]
+            _assert(code == 400 and out.get("error") == "nav_policy needs the gated route",
+                    f"{path} {policy!r}: {code} {out}")
+            _assert(not _fake.cmds and not seen, f"{path} {policy!r} ran: {_fake.cmds} {seen}")
 
 
 def test_health_says_nav_gate_and_every_reply_names_the_boot():

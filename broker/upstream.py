@@ -146,13 +146,15 @@ class Ctx:
     def remaining(self, cap: float) -> float:
         left = self.deadline - self.clock()
         if left <= SEND_MARGIN_S:
-            raise deadline_passed()
+            raise deadline_passed(self.deadline)
         return min(cap, left)
 
 
-def deadline_passed() -> RouteError:
-    """The refusal for a route whose deadline leaves no time to send."""
-    return RouteError(504, "timeout (broker route deadline)", "timeout")
+def deadline_passed(deadline: float) -> RouteError:
+    """The refusal for a route whose `deadline` leaves no time to send. It
+    comes before that deadline, so it carries it: a deadline the stop
+    clamped to its cut makes it the stop's (Broker.handle_vm)."""
+    return RouteError(504, "timeout (broker route deadline)", "timeout", ends_at=deadline)
 
 
 def call(ctx: Ctx, api: str, method: str, url: str, headers: dict,

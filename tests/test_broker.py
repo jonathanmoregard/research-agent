@@ -132,6 +132,10 @@ class FakeScraper(http.server.ThreadingHTTPServer):
                 if gated and not isinstance(body.get("nav_policy"), dict):
                     self._send(400, {"status": "error", "error": "nav_policy is required"})
                     return
+                if not gated and stub.boot is not None and "nav_policy" in body:
+                    # this branch's legacy routes refuse a policy they would not enforce
+                    self._send(400, {"status": "error", "error": "nav_policy needs the gated route"})
+                    return
                 stub.requests.append((self.path, body, self.headers.get("Authorization")))
                 key = self.path.removeprefix("/gated")
                 if key.startswith("/session/") and key != "/session/open":
@@ -1160,21 +1164,72 @@ def _saved_run(state_dir) -> str:
     return token
 
 
-def test_an_unclaimable_snapshot_is_never_adopted(tmp_path):
-    """Arch 19. A snapshot that could be read but not removed was adopted,
-    so the next start replayed it over this process's revocations. A start
-    adopts only what it claimed by rename; one that cannot claim starts
-    empty, and so does every later one."""
-    token = _saved_run(tmp_path)
-    os.chmod(tmp_path, 0o500)          # readable, not writable: no rename
+def _snapshot_fault(monkeypatch, state_dir, step: str) -> None:
+    """Inject one fault on the snapshot in `state_dir` (EC6ld: a privileged
+    runner ignores mode bits, so a chmod is no fault there). `take`: it
+    cannot be renamed or removed (a transient EACCES, say); `read`: it
+    cannot be read (EIO)."""
+    prefix = str(state_dir) + os.sep
+
+    def ours(path) -> bool:
+        return os.fspath(path).startswith(prefix) and "/.runs." not in os.fspath(path)
+
+    def deny(real):
+        def call(path, *a, **k):
+            if ours(path):
+                raise PermissionError(13, "injected") if step == "take" else OSError(5, "injected")
+            return real(path, *a, **k)
+        return call
+
+    if step == "take":
+        monkeypatch.setattr(server.os, "rename", deny(os.rename))
+        monkeypatch.setattr(server.os, "unlink", deny(os.unlink))
+    else:
+        monkeypatch.setattr(server, "open", deny(open), raising=False)
+
+
+def _main_until_stopped(monkeypatch, state_dir, after_s: float = 2.0) -> int:
+    """server.main() on both listeners; a SIGTERM `after_s` later stops a
+    broker that started serving. Restores the signal set-up serve() made."""
+    import signal
+    monkeypatch.setenv("STATE_DIRECTORY", str(state_dir))
+    monkeypatch.setattr(server.upstream, "load_credentials", lambda: dict(CREDS))
+    socks = {name: socket.create_server(("127.0.0.1", 0))
+             for name in (config.FD_NAME_VM, config.FD_NAME_ADMIN)}
+    monkeypatch.setattr(server, "inherited_sockets", lambda: socks)
+    saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    timer = threading.Timer(after_s, os.kill, (os.getpid(), signal.SIGTERM))
+    timer.start()
     try:
-        for _start in range(2):
-            b = server.Broker(dict(CREDS), registry=Registry(), state_dir=str(tmp_path))
-            b.load_state()
-            assert b.registry.lookup(token) is None
-        assert (tmp_path / server.STATE_FILE).exists()
+        return server.main()
     finally:
-        os.chmod(tmp_path, 0o700)
+        timer.cancel()
+        signal.set_wakeup_fd(-1)
+        for s, h in saved.items():
+            signal.signal(s, h)
+        for s in socks.values():
+            s.close()
+
+
+@pytest.mark.parametrize("step", ["take", "read"])
+def test_a_start_that_cannot_consume_the_snapshot_never_serves(tmp_path, monkeypatch, step):
+    """Arch 19, EC6km, EC6k4 and the round-9 body findings on the claim. A
+    start that could not take the snapshot off disk (or read it) started
+    empty and served, while the snapshot stayed for a later start to replay
+    over whatever this one answered (a DELETE: 200, the run untouched). A
+    start that cannot consume it now does not serve at all, and the
+    snapshot waits, whole, for the start that can."""
+    token = _saved_run(tmp_path)
+    _snapshot_fault(monkeypatch, tmp_path, step)
+    b = server.Broker(dict(CREDS), registry=Registry(), state_dir=str(tmp_path))
+    assert b.load_state() is False and b.registry.lookup(token) is None
+    t0 = time.monotonic()
+    rc = _main_until_stopped(monkeypatch, tmp_path)
+    assert rc != 0 and time.monotonic() - t0 < 1.5, (rc, "it served until the SIGTERM")
+    monkeypatch.undo()                                    # the fault clears
+    nxt = server.Broker(dict(CREDS), registry=Registry(), state_dir=str(tmp_path))
+    assert nxt.load_state() is True and nxt.registry.lookup(token) is not None
+    assert not (tmp_path / server.STATE_FILE).exists()
 
 
 def test_a_start_that_fails_on_its_listeners_leaves_the_snapshot(tmp_path, monkeypatch):
@@ -2050,6 +2105,50 @@ def test_a_keyed_call_cut_by_the_stop_answers_broker_stopping(env, monkeypatch):
     assert (status, reply.get("error", "")[:15]) == (503, "broker stopping"), reply
 
 
+@pytest.mark.parametrize("route", ["exa", "tradera"])
+def test_a_keyed_call_refused_before_its_send_for_the_cut_answers_broker_stopping(
+        env, monkeypatch, route):
+    """Review round 9 (EC6k0). A drain clamps a keyed route's deadline to
+    the cut, and the route refuses a send that could not finish by it: the
+    send margin (exa), or a pacing wait that would run past it (tradera).
+    That refusal comes before the cut, so `the cut has come` was false at
+    reply time and it answered 504. It would end at the cut: the stop's
+    doing, so `503 broker stopping`, and the pacing slot is given back."""
+    tok = env.register()
+    run = env.app.registry.lookup(tok)
+    last = time.monotonic()
+    run.market_last["tradera"] = last       # the next tradera send is 2 s out
+    _stop_soon(env, monkeypatch, budget=1.2 if route == "tradera" else 0.6, grace=0.2)
+    status, reply = env.vm(tok, f"/v1/{route}/search", {"query": "x"})
+    assert (status, reply.get("error", "")[:15]) == (503, "broker stopping"), reply
+    assert env.transport.calls == [] and run.market_last["tradera"] == last
+
+
+def test_a_keyed_call_refused_for_its_own_deadline_stays_a_timeout(env, monkeypatch):
+    """The other side of EC6k0: no stop, the route's own deadline: 504."""
+    tok = env.register()
+    monkeypatch.setattr(config, "KEYED_ROUTE_DEADLINE_S", 0.4)
+    status, reply = env.vm(tok, "/v1/exa/search", {"query": "x"})
+    assert (status, reply.get("error")) == (504, "timeout (broker route deadline)"), reply
+
+
+def test_a_scraper_call_after_the_cut_charges_nothing(env, monkeypatch):
+    """Review round 9 (EC6ka). Past the cut a call cannot reach the
+    scraper; it was charged first, at the one commit point, and the charge
+    survived into the handover snapshot. The commit point refuses it."""
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    s = _open(env, tok)
+    run = env.app.registry.lookup(tok)
+    before = (run.browser_actions, dict(run.budgets))
+    env.scraper.requests.clear()
+    cut = _stop_soon(env, monkeypatch, budget=0.3, grace=0.2)
+    time.sleep(max(0.0, cut - time.monotonic()) + 0.02)
+    status, reply = env.vm(tok, s + "/screenshot", {})
+    assert (status, reply.get("error", "")[:15]) == (503, "broker stopping"), reply
+    assert (run.browser_actions, dict(run.budgets)) == before
+    assert env.scraper.requests == []
+
+
 @pytest.mark.parametrize("reason,cut,relabelled", [
     ("timeout", True, True), ("busy", True, True), ("scraper_down", True, True),
     ("busy", False, False), ("upstream", True, False), ("scraper_error", True, False),
@@ -2463,3 +2562,27 @@ def test_a_connection_thread_that_cannot_start_gives_its_slot_back(env, monkeypa
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_a_connection_thread_that_cannot_start_is_not_joined_by_the_drain(env, monkeypatch):
+    """Review round 9 (EC6ks). The thread that did not start stayed in the
+    drain's join list until a later connection pruned it; a drain before
+    that joined it, and `join()` on an unstarted thread raises, so the
+    drain never reached its state save."""
+    srv = _serve_vm(env.app)
+    real = threading.Thread.start
+
+    def start(self):
+        if getattr(self, "_target", None) == srv._serve_one:
+            raise RuntimeError("can't start new thread")
+        return real(self)
+
+    monkeypatch.setattr(threading.Thread, "start", start)
+    try:
+        c = socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=5)
+        assert c.recv(1) == b""             # closed: no thread to serve it
+        c.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert srv.join_requests(time.monotonic() + 1.0) == 0

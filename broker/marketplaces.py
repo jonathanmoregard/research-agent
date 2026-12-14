@@ -80,7 +80,7 @@ def pace(ctx: upstream.Ctx, market: str, name: str) -> None:
         now = ctx.clock()
         wait = 0.0 if last is None else max(0.0, config.MARKETPLACE_MIN_INTERVAL_S - (now - last))
         if ctx.deadline - (now + wait) <= upstream.SEND_MARGIN_S:
-            raise upstream.deadline_passed()
+            raise upstream.deadline_passed(ctx.deadline)
         slot = now + wait
         run.market_last[market] = slot
     if wait > 0:
@@ -90,7 +90,7 @@ def pace(ctx: upstream.Ctx, market: str, name: str) -> None:
             # A late wake can leave too little time to send: refuse here,
             # inside the rollback, not later in upstream.call.
             if ctx.deadline - ctx.clock() <= upstream.SEND_MARGIN_S:
-                raise upstream.deadline_passed()
+                raise upstream.deadline_passed(ctx.deadline)
         except RouteError:
             with run.lock:
                 if run.market_last.get(market) == slot:   # no later reservation
