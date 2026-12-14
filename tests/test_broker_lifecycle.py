@@ -403,6 +403,29 @@ def test_a_terminal_stop_past_its_budget_says_how_many_runs_it_dropped(tmp_path)
         rig.close()
 
 
+def test_a_stop_ends_service_not_authority_and_says_so(tmp_path):
+    """A stop never revokes (DELETE and TTL do): a run left unserved at a
+    terminal stop is saved, the log says it is kept, and a successor started
+    within its TTL serves the same bearer. CodeRabbit #54 round 11 read the
+    old `DROPPING` line as a revocation; the line now states the contract."""
+    rig = Rig(tmp_path, delay=0.05, config={
+        "STOP_BUDGET_S": 2.0, "STOP_REPLY_GRACE_S": 0.2, "DRAIN_RUNS_BUDGET_S": 0.5})
+    try:
+        p1 = rig.start()
+        token = rig.register()
+        p1.send_signal(signal.SIGTERM)
+        assert p1.wait(15) == 0
+        err = p1.stderr.read()
+        assert "DROPPING 1 run(s) from service" in err, err
+        assert "a stop does not revoke" in err, err
+        assert "state saved: 1 run(s)" in err, err
+        p2 = rig.start()
+        status, _ = rig.post("/v1/scraper/render", {"url": "https://start.example/"}, token)
+        assert status == 200
+    finally:
+        rig.close()
+
+
 def test_a_reload_handover_does_not_wait_for_runs_the_successor_will_inherit(rig):
     """The handover must stay fast: on a code-change SIGHUP the state file is
     a handover and systemd queues the run's next call for the next process,

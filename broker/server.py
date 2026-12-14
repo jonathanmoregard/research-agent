@@ -36,6 +36,8 @@ Lifecycle (docs/egress-broker.md §12.2). Code is a pinned store path
     the same drain, but first the broker keeps serving its registered runs
     until they deregister, up to DRAIN_RUNS_BUDGET_S, refusing new ones
     with `503 stopping`, and logs `runs drained` or `DROPPING n run(s)`.
+    DROPPING means left unserved, not revoked: those runs are saved and a
+    successor within their TTL resumes them. Only DELETE or TTL revokes.
   The drain:
       0. fix ONE deadline, STOP_BUDGET_S from the signal; from here every
          wait a request starts ends by it (less the reply grace), and a
@@ -922,8 +924,12 @@ def _serve_runs_out(app: Broker) -> None:
         left = app.registry.active()
     # Loud either way: a drop here is the one case §12.6's gate exists to
     # prevent, so it must never be inferable only from a later error.
-    log(f"terminal stop: {'runs drained' if not left else f'DROPPING {left} run(s)'}"
-        f" after {time.monotonic() - start:.1f}s")
+    # A stop ends service, never authority: DELETE and TTL revoke. Runs left
+    # here go into the state write, and a successor within TTL resumes them.
+    took = f"{time.monotonic() - start:.1f}s"
+    log(f"terminal stop: runs drained after {took}" if not left else
+        f"terminal stop: DROPPING {left} run(s) from service after {took}; "
+        "kept in state, a successor within TTL resumes them (a stop does not revoke)")
 
 
 def main() -> int:

@@ -1500,7 +1500,11 @@ is a SIGHUP, so a SIGTERM means the unit was removed (code⁻¹), an operator st
 shutting down. In every case the broker keeps serving its
 registered runs until they deregister, up to `DRAIN_RUNS_BUDGET_S` (150 s), answering `503 stopping`
 to new registrations, and logs `terminal stop: runs drained` or `terminal stop: DROPPING n run(s)`;
-then the drain below. **Trade-off, accepted:** `systemctl restart research-broker` and host shutdown
+then the drain below. **A stop ends service, never authority.** `DROPPING` means the runs were left
+unserved, not revoked: the single post-join save keeps them, and a successor started within their TTL
+resumes them with their own budgets and ledger (`load_state` skips expired ones). Only
+`DELETE /admin/runs/<id>` or the TTL revokes. **Runbook:** to revoke a run, DELETE it; stopping the
+broker does not, and to discard every run, stop it and remove `runs.json` before the next start. **Trade-off, accepted:** `systemctl restart research-broker` and host shutdown
 now wait up to 150 s while runs are registered, and refuse new runs meanwhile. Simplest correct: no
 signal needs to know whether a successor will follow, which was the question `_successor_possible()`
 got wrong.
