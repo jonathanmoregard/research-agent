@@ -266,62 +266,75 @@ def test_socket_activation_reload_hands_over_to_the_next_process(rig):
 
 
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGHUP])
-def test_drain_persists_before_joining_in_flight(tmp_path, sig):
-    """§12.2: the registry hits disk the moment the drain starts, not after
-    the in-flight join. systemd SIGKILLs at TimeoutStopSec; a kill while a
-    165 s act is still running must leave runs.json behind, so the next
-    process still knows the run's token."""
+def test_a_drain_saves_state_once_after_the_in_flight_join(tmp_path, sig):
+    """§12.2: the drain writes runs.json exactly once, after the join, when
+    no request can change a run any more. So nothing is on disk while a
+    request is in flight, and the one save carries what that request added
+    (the render's links fed the ledger during the drain)."""
+    rig = Rig(tmp_path, delay=1.5, config={"DRAIN_RUNS_BUDGET_S": 0.3})
+    try:
+        p1 = rig.start()
+        token = rig.register()  # never deregistered: SIGTERM's serve-out drops it
+        out = {}
+        t = threading.Thread(target=lambda: out.update(reply=rig.post(
+            "/v1/scraper/render", {"url": "https://start.example/"}, token)), daemon=True)
+        t.start()
+        rig.wait_for_hit(t.is_alive)
+        if sig == signal.SIGHUP:
+            rig.change_code()  # an unchanged-code SIGHUP is a no-op (§12.2)
+        p1.send_signal(sig)
+        time.sleep(0.6)
+        saved = rig.state / "runs.json"
+        assert t.is_alive(), "the in-flight request must still be running"
+        assert not saved.exists(), "the drain saved state before its join"
+        t.join(10)
+        assert out["reply"][0] == 200, out
+        assert p1.wait(10) == 0
+        err = p1.stderr.read()
+        assert err.count("state saved") == 1, err
+        assert err.index("state saved: 1 run(s)") < err.index("drained, exiting"), err
+        runs = json.loads(saved.read_text())["runs"]
+        assert [r["run_id"] for r in runs] == [RUN_ID]
+        assert "https://next.example/page" in runs[0]["ledger"], runs[0]["ledger"]
+    finally:
+        rig.close()
+
+
+def test_a_broker_killed_before_its_final_save_restarts_with_no_runs(tmp_path):
+    """The accepted cost of saving once (§12.2): a SIGKILL before the final
+    save (TimeoutStopSec, an OOM kill) leaves no runs.json, so the successor
+    starts empty and the run's token fails closed with 401."""
     rig = Rig(tmp_path, delay=8)  # in flight far longer than this test waits
     try:
         p1 = rig.start()
         token = rig.register()
-        outcome = {}
-
-        def in_flight():
-            try:
-                outcome["reply"] = rig.post(
-                    "/v1/scraper/render", {"url": "https://start.example/"}, token)
-            except (http.client.HTTPException, OSError) as e:
-                outcome["reply"] = e  # killed mid-request, as at TimeoutStopSec
-
-        t = threading.Thread(target=in_flight, daemon=True)
+        t = threading.Thread(target=lambda: _quietly(lambda: rig.post(
+            "/v1/scraper/render", {"url": "https://start.example/"}, token)), daemon=True)
         t.start()
         rig.wait_for_hit(t.is_alive)
-        if sig == signal.SIGHUP:
-            rig.change_code()  # an unchanged-code SIGHUP is a no-op (§12.2 step 4)
-        p1.send_signal(sig)
-        saved = rig.state / "runs.json"
-        deadline = time.monotonic() + 3
-        while not saved.exists() and time.monotonic() < deadline:
-            time.sleep(0.02)
-        assert t.is_alive(), "the in-flight request must still be running"
-        assert saved.exists(), "drain must persist before it waits for in-flight requests"
+        rig.change_code()
+        p1.send_signal(signal.SIGHUP)
+        time.sleep(0.6)
+        assert t.is_alive() and p1.poll() is None, "the drain must still be joining"
         p1.kill()  # what TimeoutStopSec does
         p1.wait(5)
-        t.join(5)
-        assert isinstance(outcome["reply"], (http.client.HTTPException, OSError)), outcome
-        runs = json.loads(saved.read_text())["runs"]
-        assert [r["run_id"] for r in runs] == [RUN_ID]
+        assert not (rig.state / "runs.json").exists()
 
         p2 = rig.start()
-        rig.scraper.hits.clear()
         status, reply = rig.post("/v1/scraper/render", {"url": "https://start.example/"}, token)
-        # Not 401 "run not registered": the token survived the kill.
-        assert status != 401, reply
-        assert rig.scraper.hits == ["https://start.example/"]
-        rig.admin_call("DELETE", f"/admin/runs/{RUN_ID}")  # SIGTERM serves runs out
-        t_sig = time.monotonic()
+        assert status == 401, reply
         p2.send_signal(signal.SIGTERM)
-        try:
-            p2.wait(20)
-        except subprocess.TimeoutExpired:  # seen once in ~55 runs; keep the evidence
-            p2.kill()
-            p2.wait(5)
-            raise AssertionError(f"drain stuck {time.monotonic() - t_sig:.1f}s after "
-                                 f"SIGTERM; broker stderr: {p2.stderr.read()!r}") from None
-        assert p2.returncode == 0
+        assert p2.wait(10) == 0
+        assert "state loaded" not in p2.stderr.read()
     finally:
         rig.close()
+
+
+def _quietly(fn):
+    try:
+        fn()
+    except (http.client.HTTPException, OSError):
+        pass  # killed mid-request, as at TimeoutStopSec
 
 
 def test_a_terminal_stop_serves_registered_runs_out_before_exiting(rig):
@@ -367,9 +380,9 @@ def test_a_terminal_stop_serves_registered_runs_out_before_exiting(rig):
     err = p.stderr.read()
     assert "terminal stop: serving 1 registered run(s) out" in err, err
     assert "terminal stop: runs drained" in err and "DROPPING" not in err, err
-    # Persisted before the wait, not only after it (a SIGKILL at
-    # TimeoutStopSec must not cost the registry).
-    assert err.index("state saved: 1 run(s)") < err.index("terminal stop: runs drained"), err
+    # Saved once, after the wait: the DELETE that released it is in it.
+    assert err.count("state saved") == 1, err
+    assert err.index("terminal stop: runs drained") < err.index("state saved: 0 run(s)"), err
 
 
 def test_a_terminal_stop_past_its_budget_says_how_many_runs_it_dropped(tmp_path):
@@ -431,7 +444,7 @@ def test_checkout_sighup_with_unchanged_code_keeps_the_same_process_serving(rig)
     err = p.stderr.read()
     assert err.count("code unchanged") == 2, err
     assert err.count("draining") == 1, err
-    assert "state saved: 1 run(s)" in err
+    assert err.count("state saved") == 1 and "state saved: 0 run(s)" in err, err
 
 
 def test_store_pinned_sighup_hands_over_even_when_the_pin_did_not_move(rig):
@@ -637,7 +650,7 @@ def test_a_terminal_stop_with_every_wait_stalled_ends_by_its_deadline(tmp_path):
     renders at the scraper, a fifth for their slot, an open in its
     capability read. The process still exits 0 by STOP_BUDGET_S, every
     request gets a clean `503 broker stopping` reply rather than a reset,
-    and the state is saved again after the join."""
+    and the state is saved once, after the join."""
     budget, grace = 4.0, 0.5
     rig = Rig(tmp_path, delay=60, config={
         "STOP_BUDGET_S": budget, "STOP_REPLY_GRACE_S": grace, "DRAIN_RUNS_BUDGET_S": 1.5,
@@ -686,29 +699,27 @@ def test_a_terminal_stop_with_every_wait_stalled_ends_by_its_deadline(tmp_path):
             assert isinstance(reply, tuple) and reply[0] == 503, (name, reply, err)
             assert reply[1]["error"].startswith("broker stopping"), (name, reply)
         assert "terminal stop: DROPPING 1 run(s)" in err, err
-        assert err.count("state saved: 1 run(s)") == 2, err
-        assert err.index("DROPPING") < err.rindex("state saved") < err.index("drained, exiting")
+        assert err.count("state saved") == 1, err
+        assert err.index("DROPPING") < err.index("state saved: 1 run(s)") < err.index("drained, exiting")
         assert "abandon" not in err, err
     finally:
         rig.close()
 
 
-def test_a_stalled_first_snapshot_does_not_hold_the_stop_past_its_deadline(tmp_path):
-    """Round 5 (PR 54, ClvdX). The drain's first state write ran on the
-    signal loop with no bound: storage stalled in it held the whole stop,
-    deadline and all. The write is now waited for until the deadline and no
-    longer. A scratch copy stalls the FIRST save only (a write or fsync that
-    hangs); the later saves are normal."""
-    budget, stall = 1.0, 4.0
+def test_a_stalled_state_save_does_not_hold_the_stop_past_its_reserve(tmp_path):
+    """Storage stalled in the drain's one state write (a write or fsync
+    that hangs) must not hold the exit: the save is waited for no longer
+    than STOP_RESERVE_S, which TimeoutStopSec covers. A scratch copy of the
+    code stalls the save."""
+    reserve, stall = 1.0, 4.0
     rig = Rig(tmp_path, delay=0.1, config={
-        "STOP_BUDGET_S": budget, "STOP_REPLY_GRACE_S": 0.2, "DRAIN_RUNS_BUDGET_S": 0.5})
+        "STOP_BUDGET_S": 1.0, "STOP_REPLY_GRACE_S": 0.2, "DRAIN_RUNS_BUDGET_S": 0.5,
+        "STOP_RESERVE_S": reserve})
     srv = rig.code / "broker" / "server.py"
     text = srv.read_text()
     anchor = "        fd, tmp = tempfile.mkstemp(dir=self.state_dir, prefix=\".runs.\")  # 0600\n"
     assert anchor in text
-    srv.write_text(text.replace(anchor, (
-        "        if not getattr(self, '_t_stalled', False):\n"
-        f"            self._t_stalled = True; time.sleep({stall})\n") + anchor))
+    srv.write_text(text.replace(anchor, f"        time.sleep({stall})\n" + anchor))
     try:
         p = rig.start()
         assert rig.admin_call("GET", "/admin/health")[0] == 200
@@ -722,7 +733,7 @@ def test_a_stalled_first_snapshot_does_not_hold_the_stop_past_its_deadline(tmp_p
         took = time.monotonic() - t0
         err = p.stderr.read()
         assert p.returncode == 0, err
-        assert took <= budget + 1.0, f"stop took {took:.1f}s against a {budget}s deadline: {err}"
+        assert took <= reserve + 1.0, f"stop took {took:.1f}s against a {reserve}s reserve: {err}"
         assert "state save not finished by its deadline" in err, err
     finally:
         rig.close()

@@ -458,8 +458,8 @@ def test_a_hung_session_close_cannot_block_the_registry_save(env):
 
     `sweep()` deregisters every expired run, and each deregister closes that
     run's scraper sessions in up to `SCRAPER_TIMEOUT_S["close"]` = 135 s per run
-    against a hung scraper. §12.2's drain contract is to persist the registry at
-    ONCE on a signal, so a sweep in flight must not hold that write up — which is
+    against a hung scraper. §12.2's drain saves the registry after its join,
+    and a sweep still in flight must not hold that write up — which is
     only true because `Registry` and `Run` carry their own locks and the sweep
     runs on its own thread (`broker/server.py` `_sweep_loop`). That assumption is
     load-bearing: if it were false, moving the sweep off the signal loop would
@@ -1357,7 +1357,11 @@ def test_a_registration_cannot_land_after_the_terminal_drain_saw_none(env, monke
                                 "ttl_s": 600})))
     t.start()
     assert entered.wait(5)
-    drain = threading.Thread(target=server._serve_runs_out, args=(env.app,))
+    def terminal_stop():
+        env.app.stop_admitting()            # what `serve` does as the drain begins
+        server._serve_runs_out(env.app)
+
+    drain = threading.Thread(target=terminal_stop)
     drain.start()
     time.sleep(0.2)
     release.set()
@@ -2016,80 +2020,6 @@ def test_a_keyed_timeout_on_its_own_deadline_stays_an_upstream_error(env, monkey
     env.app.transport = silent
     status, reply = env.vm(tok, "/v1/exa/search", {"query": "x"})
     assert (status, reply["error"]) == (502, "Exa timeout"), reply
-
-
-def test_a_deleted_run_stays_revoked_after_a_failed_final_save(env, monkeypatch):
-    """B1/B2. The drain's first snapshot names the run; the DELETE revokes
-    it; the final snapshot fails (ENOSPC). The successor must not adopt the
-    revoked token from the first snapshot."""
-    tok = env.register()
-    server._save(env.app)                   # the drain's first snapshot
-    assert env.app.handle_admin("DELETE", f"/admin/runs/{RUN_A}", {})[0] == 200
-    assert env.app.registry.lookup(tok) is None
-
-    def enospc(*a, **k):
-        raise OSError(28, "No space left on device")
-
-    monkeypatch.setattr(server.tempfile, "mkstemp", enospc)
-    server._save(env.app)                   # the final snapshot fails (logged)
-    monkeypatch.undo()
-    succ = server.Broker(dict(CREDS), transport=env.transport, scraper=env.app.scraper,
-                         registry=Registry(), state_dir=str(env.tmp), sleep=lambda s: None)
-    succ.load_state()
-    assert succ.registry.lookup(tok) is None
-
-
-def test_a_revocation_that_cannot_be_saved_removes_the_saved_state(env, monkeypatch):
-    """B1/B2 when the DELETE's own save fails too: the successor loses the
-    runs (fail closed), never gains a revoked token."""
-    tok = env.register()
-    keep = env.register(run_id=RUN_B)
-    server._save(env.app)
-
-    def enospc(*a, **k):
-        raise OSError(28, "No space left on device")
-
-    monkeypatch.setattr(server.tempfile, "mkstemp", enospc)
-    assert env.app.handle_admin("DELETE", f"/admin/runs/{RUN_A}", {})[0] == 200
-    monkeypatch.undo()
-    succ = server.Broker(dict(CREDS), transport=env.transport, scraper=env.app.scraper,
-                         registry=Registry(), state_dir=str(env.tmp), sleep=lambda s: None)
-    succ.load_state()
-    assert succ.registry.lookup(tok) is None
-    assert env.app.registry.lookup(keep) is not None   # the live run is untouched
-
-
-def test_a_delete_before_any_save_writes_nothing(env):
-    """Outside a drain nothing is on disk, so a DELETE costs no write."""
-    env.register()
-    env.app.handle_admin("DELETE", f"/admin/runs/{RUN_A}", {})
-    assert not (env.tmp / server.STATE_FILE).exists()
-
-
-def test_a_stale_snapshot_never_replaces_a_newer_one(env, monkeypatch):
-    """ClvdX's other half. A save abandoned at the deadline may still finish
-    later; it must not publish its older snapshot over a newer one."""
-    tok = env.register()
-    real_fdopen = os.fdopen
-    entered, release = threading.Event(), threading.Event()
-
-    def stalled_fdopen(fd, *a, **kw):
-        if not entered.is_set():
-            entered.set()
-            release.wait(10)                # the first save's storage stalls
-        return real_fdopen(fd, *a, **kw)
-
-    monkeypatch.setattr(server.os, "fdopen", stalled_fdopen)
-    first = threading.Thread(target=env.app.save_state)
-    first.start()
-    assert entered.wait(5)
-    env.app.registry.remove(env.app.registry.lookup(tok))
-    env.app.save_state()                    # the newer snapshot: no runs
-    release.set()
-    first.join(5)
-    saved = json.loads((env.tmp / server.STATE_FILE).read_text())
-    assert saved["runs"] == [], "an older snapshot replaced a newer one"
-    assert [p.name for p in env.tmp.iterdir() if p.name.startswith(".runs.")] == []
 
 
 def test_a_bounded_save_returns_by_its_deadline(env, monkeypatch):

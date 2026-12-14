@@ -40,19 +40,16 @@ Lifecycle (docs/egress-broker.md §12.2). Code is a pinned store path
       0. fix ONE deadline, STOP_BUDGET_S from the signal; from here every
          wait a request starts ends by it (less the reply grace), and a
          request still waiting there is cut with `503 broker stopping`;
-      1. persist the run registry to $STATE_DIRECTORY at once, before any
-         waiting, so a SIGKILL at TimeoutStopSec leaves state at most one
-         drain stale instead of gone. The write is waited for until the
-         deadline and no longer (`_save`): storage stalled in it holds
-         neither the drain nor the exit;
-      2. stop accepting at once (systemd keeps queueing on the held
+         and refuse new registrations (`503 stopping`) from here on;
+      1. stop accepting at once (systemd keeps queueing on the held
          sockets, so nothing is refused);
-      3. finish in-flight requests, joined until the deadline;
-      4. persist again, waited for no longer than STOP_RESERVE_S, then exit
-         0. TimeoutStopSec covers STOP_BUDGET_S + STOP_RESERVE_S, so this
-         write always runs.
-  A DELETE after a drain's first write saves again before it replies, so a
-  revoked run never comes back from runs.json (`_persist_revocation`).
+      2. finish in-flight requests, joined until the deadline;
+      3. persist the run registry to $STATE_DIRECTORY, once, now that
+         nothing can change it (a DELETE in the drain is in it), waited for
+         no longer than STOP_RESERVE_S (`_save`), then exit 0.
+         TimeoutStopSec covers STOP_BUDGET_S + STOP_RESERVE_S, so this
+         write always runs. A SIGKILL before it (an OOM kill) costs the
+         registry: the successor starts empty and those runs fail closed.
 """
 from __future__ import annotations
 
@@ -129,23 +126,17 @@ class Broker:
         self.code_link = code_link
         self.loaded_root = os.path.realpath(loaded_root or code_root)
         self.sleep = sleep
-        # Set once a terminal stop (SIGTERM, see `serve`) has begun: the
-        # broker keeps serving the runs it has, and takes no new ones, so the
-        # drain's wait for an empty registry cannot be extended indefinitely
-        # by arrivals. Set and read under `_admission`, which a registration
-        # holds from its `stopping` check to its insert: once `stop_admitting`
-        # returns, every registration is either refused or in the registry
-        # the serve-out counts, never published after the count.
+        # Set once a drain (SIGTERM or a SIGHUP handover, see `serve`) has
+        # begun: the broker keeps serving the runs it has, and takes no new
+        # ones, so a terminal stop's wait for an empty registry cannot be
+        # extended indefinitely by arrivals, and the one state save after the
+        # join names every run there is. Set and read under `_admission`,
+        # which a registration holds from its `stopping` check to its insert:
+        # once `stop_admitting` returns, every registration is either refused
+        # or in the registry the serve-out counts and the save writes, never
+        # published after them.
         self.stopping = False
         self._admission = threading.Lock()
-        # State saves (save_state). `_state_seq` numbers each snapshot as it
-        # is taken; `_state_settled` is the newest one that decided what
-        # runs.json holds (written, or removed by a failed revocation). An
-        # older snapshot finishing late never replaces a newer one. Only the
-        # counters and the rename happen under the lock, never the write.
-        self._state_lock = threading.Lock()
-        self._state_seq = 0
-        self._state_settled = 0
         self._sems = {name: threading.BoundedSemaphore(config.UPSTREAM_CONCURRENCY)
                       for name in list(config.ROUTE_BUDGETS)}
 
@@ -254,8 +245,8 @@ class Broker:
         return 404, {"status": "error", "error": "not found"}
 
     def _register(self, body: dict | None) -> tuple[int, dict]:
-        # A terminal stop is under way: serve the runs already registered,
-        # refuse new ones. Without this the drain's wait for an empty
+        # A drain is under way: serve the runs already registered, refuse
+        # new ones. Without this a terminal stop's wait for an empty
         # registry could be held open indefinitely by fresh arrivals, and a
         # run admitted here would be orphaned seconds later anyway. The MCP
         # matches exactly `stopping` (docs §12.4): in the transition era,
@@ -268,7 +259,7 @@ class Broker:
             return self._register_admitted(body)
 
     def stop_admitting(self) -> None:
-        """Refuse new registrations from now on (terminal stop, §12.2)."""
+        """Refuse new registrations from now on (a drain, §12.2)."""
         with self._admission:
             self.stopping = True
 
@@ -303,31 +294,11 @@ class Broker:
         # timeout of its own made one DELETE several closes long.
         deadline = time.monotonic() + config.SCRAPER_TIMEOUT_S["close"]
         runs = self.registry.by_run_id(run_id)
+        # Revoked before the slow closes: a drain's state save that runs
+        # meanwhile no longer names these runs.
         for run in runs:
             self.registry.remove(run)
-        if runs:
-            self._persist_revocation()
         return [self._retire(run, deadline) for run in runs]
-
-    def _persist_revocation(self) -> None:
-        """A DELETE is a revocation, and it must survive a restart: once a
-        drain has saved state, the saved runs.json still names the run, and
-        a failed final save would leave the successor adopting the revoked
-        token. So save again now, before the DELETE replies; if that save
-        fails, remove the saved state instead (the successor loses runs,
-        never gains a revoked token). Nothing is on disk outside a drain, so
-        this writes only once one has begun. Bounded like every drain wait;
-        a save still stalled at its bound finishes on its own, and being the
-        newer snapshot it still replaces the older one."""
-        if not self.state_dir:
-            return
-        # Read without `_state_lock`: a save stalled in its rename holds it.
-        # The run left the registry before this read, so a snapshot that
-        # still named it was numbered before it, and is seen here.
-        if self._state_seq == 0 and not os.path.exists(os.path.join(self.state_dir, STATE_FILE)):
-            return
-        _save(self, self.stop.until(time.monotonic() + config.STOP_RESERVE_S),
-              fail_closed=True)
 
     def _retire(self, run: Run, deadline: float | None = None) -> dict:
         self.registry.remove(run)
@@ -344,58 +315,24 @@ class Broker:
             self._retire(run)
 
     # --- restart-safe state -----------------------------------------------------
-    def save_state(self, fail_closed: bool = False) -> None:
+    def save_state(self) -> None:
         """Write the registry to runs.json atomically (temp file, fsync,
-        rename). The snapshot is numbered under `_state_lock`, and a save
-        renames only if no newer snapshot has settled the file meanwhile, so
-        a stalled save that finishes late cannot publish stale state. Raises
-        OSError if the write fails; with `fail_closed` the saved state is
-        then removed instead (a revocation that could not be saved)."""
+        rename). The drain calls it once, after its join (§12.2), so there
+        is never an older snapshot on disk for it to race. Raises OSError if
+        the write fails."""
         if not self.state_dir:
             return
-        path = os.path.join(self.state_dir, STATE_FILE)
-        with self._state_lock:
-            self._state_seq += 1
-            seq = self._state_seq
-            runs = self._snapshot()
-        try:
-            self._write(path, runs, seq)
-        except OSError:
-            if fail_closed:
-                self._drop_state(path, seq)
-            raise
-
-    def _drop_state(self, path: str, seq: int) -> None:
-        with self._state_lock:
-            if seq < self._state_settled:
-                return          # a newer snapshot already settled the file
-            self._state_settled = seq
-            try:
-                os.unlink(path)
-            except FileNotFoundError:
-                return
-        log("state removed: a revocation could not be saved, so the successor "
-            "starts without runs rather than with a revoked one")
-
-    def _write(self, path: str, runs: list[dict], seq: int) -> None:
+        runs = self._snapshot()
         fd, tmp = tempfile.mkstemp(dir=self.state_dir, prefix=".runs.")  # 0600
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump({"version": STATE_VERSION, "runs": runs}, f)
                 f.flush()
                 os.fsync(f.fileno())
-            with self._state_lock:
-                stale = seq < self._state_settled
-                if not stale:
-                    os.replace(tmp, path)
-                    self._state_settled = seq
+            os.replace(tmp, os.path.join(self.state_dir, STATE_FILE))
         except BaseException:
             _unlink_quietly(tmp)
             raise
-        if stale:
-            _unlink_quietly(tmp)
-            log(f"state save superseded: snapshot {seq} is older than the saved one")
-            return
         log(f"state saved: {len(runs)} run(s)")
 
     def _snapshot(self) -> list[dict]:
@@ -708,7 +645,7 @@ def _sweep_loop(app: Broker) -> None:
     `SCRAPER_TIMEOUT_S["close"]` = 135 s per run against a hung scraper. Running that
     inline on the signal loop meant a SIGTERM arriving mid-sweep was not even READ
     for minutes: two expired runs' closes (270 s) plus the serve-out exceed `TimeoutStopSec`, so the drain's
-    "persist at once" (§12.2) never ran and systemd SIGKILLed the broker with no
+    state save (§12.2) never ran and systemd SIGKILLed the broker with no
     handover file — losing the registry the switchover window depends on. This is the
     same latency the wakeup fd above was introduced to kill; the sweep was a second
     door into it.
@@ -785,12 +722,10 @@ def serve(app: Broker, socks: dict[str, socket.socket]) -> int:
             log(f"signal {int(signal.SIGHUP)}: code unchanged "
                 f"({app.loaded_digest[:12]}), still serving")
     # The one deadline first: everything below, and every wait a request
-    # starts from here, ends by it (§12.2 step 4).
+    # starts from here, ends by it (§12.2 step 4). Then no new runs, so the
+    # one state save after the join sees every run there will be.
     app.begin_stop()
-    # Persist next: a SIGKILL must cost at most the drain's progress, never
-    # the registry. Waited for until the deadline and no longer: storage
-    # stalled in this write must not hold the drain (review round 5).
-    _save(app, app.stop.deadline)
+    app.stop_admitting()
     # SIGTERM is a STOP, never a handover (§12.2). Under store-pinned code a
     # code change reaches us as SIGHUP (`reloadIfChanged`); a SIGTERM means
     # the unit is going away (code⁻¹ removed it), an operator stop, or host
@@ -821,27 +756,25 @@ def serve(app: Broker, socks: dict[str, socket.socket]) -> int:
     left = sum(s.join_requests(app.stop.deadline) for s in servers)
     if left:
         log(f"drain: abandoned {left} request(s) still running at the stop deadline")
-    # The handover includes work finished during the drain. Inside
-    # STOP_RESERVE_S, never past the deadline plus that reserve, which is
-    # what TimeoutStopSec covers.
+    # The one state save: the handover includes work finished during the
+    # drain. Inside STOP_RESERVE_S, never past the deadline plus that
+    # reserve, which is what TimeoutStopSec covers.
     _save(app, min(time.monotonic(), app.stop.deadline) + config.STOP_RESERVE_S)
     log("drained, exiting")
     return 0
 
 
-def _save(app: Broker, deadline: float | None = None, fail_closed: bool = False) -> bool:
-    """One state save, waited for until `deadline` (time.monotonic; None:
+def _save(app: Broker, deadline: float | None = None) -> bool:
+    """The state save, waited for until `deadline` (time.monotonic; None:
     unbounded). The write runs on a daemon thread, so a save stalled in
-    storage holds neither the drain nor the exit; it may still finish
-    later, and save_state's ordering keeps it from replacing a newer
-    snapshot. True if it completed. A failure is logged, never raised: a
-    full disk must not stop the drain."""
+    storage cannot hold the exit. True if it completed. A failure is
+    logged, never raised: a full disk must not stop the drain."""
     done = threading.Event()
     failed: list[BaseException] = []
 
     def work() -> None:
         try:
-            app.save_state(fail_closed=fail_closed)
+            app.save_state()
         except Exception as e:  # reported below, on the waiting thread
             failed.append(e)
         finally:
@@ -869,8 +802,8 @@ def _unlink_quietly(path: str) -> None:
 
 def _serve_runs_out(app: Broker) -> None:
     """A terminal stop's wait: keep serving until the registry empties,
-    bounded by DRAIN_RUNS_BUDGET_S, and say which way it ended."""
-    app.stop_admitting()
+    bounded by DRAIN_RUNS_BUDGET_S, and say which way it ended. The drain
+    has already stopped admitting (`serve`), so arrivals cannot extend it."""
     start = time.monotonic()
     deadline = app.stop.until(start + config.DRAIN_RUNS_BUDGET_S)
     left = app.registry.active()

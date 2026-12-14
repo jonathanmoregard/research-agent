@@ -213,9 +213,9 @@ capability, and any caller holding the bearer token can act on any sid (A4/F18).
     the checkout.
 - **Code reload: superseded by §12.2.** A path unit starts the sockets when the code first
   arrives and sends `SIGHUP` when it changes. The broker then reloads gracefully, in the order
-  §12.2 fixes: it **persists the run registry to `StateDirectory` first**, then stops accepting
-  at once, then finishes in-flight requests, persists again, and exits 0. Socket activation starts
-  the new code on the queued connection. Two earlier designs are replaced — "exit when idle at
+  §12.2 fixes: it stops admitting new runs and stops accepting at once, finishes in-flight
+  requests, **persists the run registry to `StateDirectory` once**, and exits 0. Socket
+  activation starts the new code on the queued connection. Two earlier designs are replaced — "exit when idle at
   registration" (under steady load it could serve stale code indefinitely and lost run state on
   exit), and "stop accepting at an idle instant, persist after the join" (the idle-wait exceeded
   `TimeoutStopSec`, so a stop under load was SIGKILLed with the registry still in memory).
@@ -327,11 +327,10 @@ The model has only MCP tools and scoped Write. It never sees env, argv or the ss
 4. **Revoke.** Each attempt's `finally` sends `DELETE /admin/runs/{id}`. The broker drops the
    token, closes the run's scraper sessions and logs the summary (calls per route, refusals by
    reason, typed chars used, browser actions used, ledger size). The TTL expiry does the same
-   if the MCP process dies. **A revocation survives a restart** (review round 5): once a drain
-   has saved `runs.json` (§12.2), that file still names the run, so the DELETE saves again
-   before it replies, and if that save fails it removes the file instead. A successor then
-   loses runs, never adopts a revoked token. Outside a drain nothing is on disk and a DELETE
-   writes nothing.
+   if the MCP process dies. **A revocation survives a restart:** the broker writes `runs.json`
+   once per drain, after its join (§12.2), and a DELETE takes the run out of the registry before
+   its slow closes, so every DELETE answered before that write is in it. A DELETE never writes
+   state itself.
 5. **Host secret loading shrinks.** `_SECRET_ENV` (`server.py:275-285`) and the secret-tool
    loop in `_secrets` (`:498` onward) drop the seven keys the broker now owns (`tavily-api-key`,
    `euipo-client-id/secret`, `ebay-client-id/secret`, `tradera-app-id/key`). Otherwise every
@@ -387,7 +386,8 @@ Run {
   therefore never sees `run not registered` — which is what makes the zero-downtime requirement
   reachable at all, since the switchover performs at least two reloads.
 
-  Persistence covers **planned** restarts only. An ungraceful crash still loses in-memory runs: the
+  Persistence covers **planned** restarts only, and only once the drain's one write has run. An
+  ungraceful crash, or a SIGKILL during a drain before that write, still loses in-memory runs: the
   run's token becomes unknown, every broker tool answers "run not registered (broker restarted) —
   finish with what you have", and the MCP server logs an infra failure. That is a broker bug when
   it happens, not a switchover effect (§12.7).
@@ -397,7 +397,7 @@ Run {
 | Failure | Behaviour |
 |---|---|
 | Admin socket missing or broker down at registration | **Decided by `/etc/research-agent/egress-era`, never by the socket (§12.4).** In the `broker-only` era: `research()` fails with infra error `research-broker unavailable` and never falls back to shipping keys, whatever the socket's state. In the transition era (file absent or `legacy-ok`): a missing socket *path* falls back to the legacy protocol, and the legacy branch reads keys from `os.environ` only. Any other broker error fails closed. The fallback is deleted in the cleanup PR. **The earlier "ENOENT means the broker is not installed yet" reading was wrong as a security predicate** — ENOENT also happens when the socket unit is stopped or crash-looping, so it conflated "pre-broker" with "broker broken" and re-opened key shipping on an outage. |
-| Retry budget before that verdict | **Split by phase, not by errno.** systemd holds the listening fd continuously across a reload, so during the drain `connect()` *succeeds* and the connection queues in the backlog — a reload produces no `connect` error at all. Therefore: <br>• **`connect()` succeeded, reply slow** → this *is* the reload window. Give the read the full ≥240 s budget (a reload's drain, ≤205 s plus the state writes, + start), so a call that lands mid-reload waits instead of failing. <br>• **`ENOENT` or `ECONNREFUSED`** → systemd is *not* holding the listener; the socket unit is stopped or was never started. Neither can be a reload. Retry only briefly (~15 s, enough to cover a unit-restart race) and then take the era's verdict. <br>Without this split every `broker-only` fail-closed costs 240 s of dead waiting, and §12.5 T5b spends four minutes observing a result it could see at once. |
+| Retry budget before that verdict | **Split by phase, not by errno.** systemd holds the listening fd continuously across a reload, so during the drain `connect()` *succeeds* and the connection queues in the backlog — a reload produces no `connect` error at all. Therefore: <br>• **`connect()` succeeded, reply slow** → this *is* the reload window. Give the read the full ≥240 s budget (a reload's drain, ≤205 s plus the state write, + start), so a call that lands mid-reload waits instead of failing. <br>• **`ENOENT` or `ECONNREFUSED`** → systemd is *not* holding the listener; the socket unit is stopped or was never started. Neither can be a reload. Retry only briefly (~15 s, enough to cover a unit-restart race) and then take the era's verdict. <br>Without this split every `broker-only` fail-closed costs 240 s of dead waiting, and §12.5 T5b spends four minutes observing a result it could see at once. |
 | Deregistration fails | Logged, nothing else, on a short (~5 s) timeout. The run TTL is the backstop. Deregistration is cleanup and must **never** sit on the ≥240 s budget — doing so would delay returning an already-finished result by up to a full drain, turning a reload into user-visible latency for a call that had already succeeded. |
 | Broker unreachable mid-run | The shim returns the tool error `broker unavailable (infra)`; the agent continues with other tools. |
 | Token unknown or expired | 401 `run not registered`. |
@@ -1313,7 +1313,7 @@ its terminal drain (§12.2), and the protocol choice for a new server meeting an
 | The research-VM watchdog restarts the VM after 3 failed sshd probes, unless `/run/research-agent/active` is fresh. | nixos `research-agent-microvm-healthcheck.nix:62-110` | A drained restart must look "busy" to the watchdog, or it would fight the roll. |
 | The lane host cannot boot microVMs (no nested KVM). | nixos `tests/microvm.nix:24` | The switchover lane emulates the two VMs as NixOS test nodes (§12.5). |
 | `_secret()` resolves every secret env var → (`claude-token` only: `~/.claude/.credentials.json`) → **GNOME keyring**. | `server.py:440-457` | Removing the wrapper's env exports (nixos-B) does **not** remove the legacy key capability — the keyring still answers. The legacy branch must be env-only, and nixos-B must clear the keyed keyring entries (§12.4). |
-| ~~The broker's `save_state()` runs **after** `server_close()` has joined in-flight request threads.~~ **Fixed.** | was `broker/server.py:430-435` | A SIGKILL at `TimeoutStopSec` would have lost the entire run registry. The drain now persists *before* it starts waiting as well as after (§12.2). Kept here because it is why the ordering is the way it is. |
+| ~~The broker's `save_state()` runs **after** `server_close()` has joined in-flight request threads.~~ **Fixed.** | was `broker/server.py:430-435` | A SIGKILL at `TimeoutStopSec` would have lost the entire run registry. The drain persisted *before* it started waiting as well as after, until 2026-12-14; it now persists once, after the join, and the join is bounded by the stop deadline so the write always runs (§12.2 steps 4-5). Kept here because it is why the deadline exists. |
 | `server_close()` also joined threads blocked *reading* an incomplete request, so a quiet or trickling client held the drain open indefinitely. **Fixed.** | measured: 14.1 s quiet, >30 s trickling | Anything in the research VM could stall every reload until `TimeoutStopSec` killed real in-flight work. The drain now waits only on fully-received requests and cuts the rest after a 2 s grace (§12.2). |
 | Slot files are opened `O_CREAT \| O_RDWR \| O_CLOEXEC, 0o600` by the MCP process (uid 1000). | `server.py:822` | Whoever creates a slot file first owns it. A root-run roll unit that creates one locks jonathan out with `EACCES` (§12.3). |
 | `_run_agent` — and therefore every rc=255 re-dial inside it — runs **inside** `with _vm_lock(...)`. | `server.py:1858-1860` | A re-dial can never re-enter a slot the roll has taken: the run never released it. The roll needs no hysteresis against re-dials (§12.3). |
@@ -1460,7 +1460,7 @@ refuses registrations meanwhile — a stall, not a handover.
 
 **SIGTERM is always a stop** (fixed on this branch, `b5c77ef`). With `reloadIfChanged` a code change
 is a SIGHUP, so a SIGTERM means the unit was removed (code⁻¹), an operator stopped it, or the host is
-shutting down. In every case the broker first persists the registry, then keeps serving its
+shutting down. In every case the broker keeps serving its
 registered runs until they deregister, up to `DRAIN_RUNS_BUDGET_S` (150 s), answering `503 stopping`
 to new registrations, and logs `terminal stop: runs drained` or `terminal stop: DROPPING n run(s)`;
 then the drain below. **Trade-off, accepted:** `systemctl restart research-broker` and host shutdown
@@ -1564,21 +1564,19 @@ when the pull later creates the file. Add to nixos-A:
    stop" above). The boot digest is taken before the broker's own modules are imported, so a pull
    racing startup can only cause one extra reload, never stale code passing as current. The
    first thing a drain does is fix its one deadline, `STOP_BUDGET_S` from the signal (step 4).
-2. **Persist the run registry immediately, before any waiting.** Write
-   `$STATE_DIRECTORY/runs.json`: token hashes, ledgers, budget counters, sid→run map, and
-   absolute `expires`. Temp file, fsync, rename. Mode 0600 under a 0700 DynamicUser state dir.
-   Size is bounded by the §2.5 caps. **The drain waits for this write until the stop deadline
-   and no longer** (review round 5): it runs on a thread of its own, so storage stalled in a
-   write or fsync cannot hold the drain or the exit. A bounded wait cannot make a stalled disk
-   commit; it buys an orderly drain and exit. Each snapshot is numbered when it is taken and
-   renamed into place only if no newer one has settled the file, so a save that finishes late
-   never publishes older state over newer.
+2. **Stop admitting runs.** From the signal on, `POST /admin/runs` answers `503 stopping`, on a
+   handover as on a terminal stop, so no run can appear after the state write below has taken
+   its snapshot (the MCP's not-serving fallback, §12.4, covers the refusal).
 
-   This ordering is the point. `broker/server.py:430-435` currently persists only *after*
-   `server_close()` joins the in-flight threads, so any `systemctl stop` that reaches
-   `TimeoutStopSec` SIGKILLs the process with the registry still in memory and every live run
-   loses its token and ledger (`run not registered` on the next request). Persisting first makes
-   the worst case "state is up to `TimeoutStopSec` stale" instead of "state is gone".
+   ~~"Persist the run registry immediately, before any waiting."~~ **Removed 2026-12-14.** That
+   early write made the drain write twice, and every later round had to keep the two writes
+   from contradicting each other: a stalled first write had to be bounded, a late one kept from
+   replacing a newer one, and a DELETE between them had to save again (or remove the file) so a
+   revoked run never came back. The drain now writes once, after the join (step 5), when nothing
+   can change the registry. **Accepted cost:** a broker SIGKILLed during a drain before that
+   write (an OOM kill, or `TimeoutStopSec`, which step 4 sizes so it is not reached) leaves no
+   `runs.json`, and its successor starts empty: every run it held fails closed (`run not
+   registered` on its next call). The bound in step 4 is what keeps that out of a planned stop.
 3. **Stop accepting at once.** The accept loop stops immediately on the signal. The listening fds
    belong to systemd, so new connections queue in the kernel backlog (`Backlog=` default 4096);
    they are never refused, which is exactly what makes stopping immediately safe.
@@ -1624,7 +1622,7 @@ when the pull later creates the file. Add to nixos-A:
    one `DELETE /admin/runs/<id>` closes the sessions of every registration of that run id under
    one shared close timeout (135 s, `scraper_proxy.close_all`). A reload (SIGHUP) has no
    serve-out and runs under the same deadline, but in practice ends with its longest request
-   (≈205 s plus the writes). Except for a request cut at the deadline, the broker waits for the
+   (≈205 s plus the state write). Except for a request cut at the deadline, the broker waits for the
    scraper's answer before exiting, so **the broker's exit abandons no scraper command it sent
    in time to finish**: the scraper's own wait (150 s) and the worker budget (120 s,
    `scraper/sessions.py:28-35`) are both inside the deadline. A command whose request was cut
@@ -1644,9 +1642,12 @@ when the pull later creates the file. Add to nixos-A:
    service against the switchover from inside the sandbox the switchover exists to contain.
    Keep-alive is *not* a factor (every reply is HTTP/1.0 and closes); a test pins that so the
    reasoning cannot silently rot.
-5. **Persist again**, so the handover reflects work that completed during the drain. This runs
-   after the join's deadline and is waited for no longer than `STOP_RESERVE_S`, so systemd's
-   SIGKILL cannot take the exit with it.
+5. **Persist the run registry, once.** Write `$STATE_DIRECTORY/runs.json`: token hashes,
+   ledgers, budget counters, sid→run map, and absolute `expires`. Temp file, fsync, rename. Mode
+   0600 under a 0700 DynamicUser state dir. Size is bounded by the §2.5 caps. It follows the
+   join, so it holds the work finished during the drain and every DELETE answered in it, and it
+   is waited for no longer than `STOP_RESERVE_S` (on a thread of its own), so storage stalled
+   in a write or fsync cannot hold the exit and systemd's SIGKILL cannot take the exit with it.
 6. Exit 0. The next queued connection activates the new code. It loads `runs.json`, drops
    expired runs, deletes the file, then serves.
 7. Gap seen by a client: the queue wait (≤ the drain in step 4) plus Python start (< 1 s).
@@ -1654,7 +1655,7 @@ when the pull later creates the file. Add to nixos-A:
 **Every client of the broker must absorb that gap — not just the shims.**
 
 - **Shims:** each shim's HTTP timeout is its §2.3 value + 220 s (a reload's drain, ≤205 s plus
-  the state writes, + start). An act
+  the state write, + start). An act
   therefore waits at most 180 + 220 s; that is latency, not failure.
 - **The MCP's run-registration client** (`server.py`, admin socket, written in the dual-mode PR)
   splits its budget **by phase**, per §2.6:
@@ -2682,6 +2683,12 @@ gates themselves stand.
    §12.2 ordering assumption failed; the code still arrives, but through a terminal stop.
 5. **GC:** do not run `nix-collect-garbage` (or let `nix.gc` run) between a bump and both VMs'
    rolls unless the nixos side's booted-src GC root is in place (§12.7).
+6. **Every broker drain ends `state saved: n run(s)` then `drained, exiting`** in the broker's
+   journal (added 2026-12-14). The broker writes its state once, after the drain's join (§12.2
+   step 5). If a drain has no `state saved` line (it was SIGKILLed first, or the line is
+   `state save failed` / `state save not finished`), the next broker started with no runs (or,
+   for `not finished`, may have): every run the old one held failed closed with `run not
+   registered`, and those calls show as infra failures in `server.log`. Nothing to repair; the gate is that it is seen, not inferred later.
 
 **Precondition on the whole runbook, added 2026-11-05:
 https://github.com/jonathanmoregard/research-agent/issues/52 lands first.** `_vm_lock` has no
@@ -2780,11 +2787,12 @@ Forward fixes stay the default; rollback is for a gate that fails without a quic
 | A legacy process alive at nixos-B | Its runs need the keyed hosts and `:8123`, which B removes. | G3 makes B wait for it. Contract timing depends on the user's sessions ending: latency of the deploy, not downtime. |
 | `X-RestartIfChanged` read from the old unit at the A switch | The A switch would restart the VM undrained (calls usually survive via the rc=255 re-dial, but not guaranteed). | The lane assertion at T1 detects it. Fallback: split A into A1/A2 (+1 PR). |
 | Broker crash (not a graceful reload) | It loses in-memory runs not yet persisted. | Not caused by the switchover. Persist-on-reload covers every planned restart. |
+| **A broker SIGKILLed during a drain before its one state write** (2026-12-14, accepted) | The drain writes `runs.json` once, after its join (§12.2 step 5), so a kill before then (an OOM kill; `TimeoutStopSec` only if the deadline in step 4 failed) leaves no file. The successor starts empty and every run the old broker held fails closed: `run not registered` on its next call. | Accepted: one write, nothing to keep consistent. Runbook item 6 (§12.6) says how to see it. |
 | A scraper browse session open across a scraper roll | Sessions are VM-memory. | Cannot happen: the roll holds every slot (no run, hence no session in use) **and** waits for `/health` to report 0 sessions and 0 pending artifacts before restarting (§12.3). |
 | **Broker outage in the `broker-only` era** (crash-loop, failed reload, an operator stopping the socket) | §12.4 refuses legacy whatever the socket's state, so calls fail closed rather than silently re-opening the keyed path. | Accepted, and deliberate: this is the trade that closes the fail-open. The zero-downtime promise covers the planned switchover steps, not an unplanned broker outage. `Restart=on-failure` plus the code-watch oneshot cover the recoverable cases; T5b tests the branch. |
 | **code⁻¹ applied without B⁻¹ first** | New-code processes are fail-closed while `egress-era` is still `broker-only`, until each session reconnects. | Reverse-order rollback (B⁻¹ → code⁻¹ → A⁻¹) avoids it entirely. T6 asserts both the correct order's zero failures and the wrong order's loud failure. |
 | **code⁻¹ in the CORRECT order still fails closed for any MCP process spawned during the `broker-only` era** (the 2026-11-04 advisor finding; chain confirmed in code) | Such a process has no keys in its environment — B dropped the wrapper exports, and an environment cannot be changed after spawn. B⁻¹ restores the exports for *new* spawns only, so these processes are fine while they stay in broker mode, then code⁻¹ removes the protocol marker: `_egress_mode` returns `legacy/no-protocol-marker` (`mcp_server/server.py:637`; **store-pinned, 2026-12-01:** the guest probe returns pre-broker once the research VM has rolled back, so `legacy/guest-pre-broker` — same chain, §12.4), `_legacy_keys()` (since 2026-12-02 `_attempt_payload`) reads `os.environ` ONLY and finds nothing, so the dial becomes `closed/legacy-no-keys` (`:1545`) and raises `research-broker unavailable` until that session reconnects. MCP servers are one per pane and long-lived, so after B lands every new pane is in this state. §12.6 step 2's rollback cell said "legacy mode (keys still exported) ✓" — **true only for processes that predate B or postdate B⁻¹, and the ✓ hid that.** It fails *closed*, so it is downtime and not a leak, but the zero-downtime claim for rollback was false. **Corrected 2026-12-11 (review round 5):** in production such a process is not keyless. B keeps `EXA_API_KEY` exported (§5.3 item 3) and `_attempt_payload` admits legacy when any of the eight keys is set (§12.4), so it dials legacy with Exa alone and runs degraded (Tavily, EUIPO, eBay and Tradera answer "not configured") instead of closing. Only a process with no Exa export either, like the lane's keyless MCP below, closes `legacy-no-keys`. The gate is the same for both. | Gate code⁻¹ the way G3 gates nixos-B, in the mirror direction: no MCP process spawned under `broker-only` may still be alive. ~~The marker directory `/run/user/1000/research-agent-mcp/<pid>` already distinguishes process generations for G3 and §12.6 step 2, so the check is available~~ — **it does not (corrected 2026-12-11, review round 5)**: the marker records only a process's start ticks, which tell new code from old but not the era it was spawned in. These processes are identified by environment instead: none of the seven key exports B dropped is set (the command is in §12.6 step 2's rollback cell). A process in this state must be drained (its pane reconnects) before code⁻¹. Added to §12.6 step 2's rollback cell as **G2⁻¹**. ~~The lane cannot currently see this.~~ **The lane now proves it, 2026-11-05** (§12.5 item 8): a keyless second MCP spawned under `contract` serves in broker mode at T5, is still ok at T6a, and at T6b fails closed with exactly the predicted `mode=closed reason=legacy-no-keys era=legacy-ok`; a fresh spawn after B⁻¹ serves legacy. So this row is no longer a code-reading inference — the chain was measured end to end, in the correct rollback order, before the gate was written. |
-| **`code⁻¹` dropped every broker-token run that was in flight when the revert landed** (found 2026-11-05 by the T6b long-run step, built for exactly this; **FIXED on this branch**) | The drain joined in-flight *requests* and nothing else. A registered run is idle between calls — a 60 s browse session polls with 10 s `browse_wait`s — so an empty request queue says nothing about whether a run still needs the broker. b16's T6b measured it: the code-watch oneshot saw `broker/server.py` gone, the drain ran **4.9 s**, logged `state saved: 2 run(s)`, exited, and every later call returned `broker unavailable (infra)` with ~55 s of the session still to go; the run ended `ok: false, artifacts: 0`. §12.2 step 2's "drains under the same 210 s" was never reached — the broker left as soon as its queue emptied. Until this step existed the case was only ever hit by chance, which is why a green lane had coexisted with it. | **Fixed: on a *terminal* stop the broker keeps serving until the registry empties**, bounded by `DRAIN_RUNS_BUDGET_S = 150 s` (under `TimeoutStopSec`, then 210 s, now derived in §12.2 step 4, leaving room for the request grace, the joins and two state writes). ~~"Terminal" is decided by `_successor_possible()`, which reads whether `broker/server.py` still exists: on a reload or restart the state file is a handover and systemd queues the run's next call, so waiting would only delay the new code — `test_a_restart_does_not_wait_for_runs_the_successor_will_inherit` guards that fast path.~~ **Superseded 2026-12-01 (`b5c77ef`):** under store-pinned code `broker/server.py` always exists, so that predicate always said "successor" and this drain never ran. Now every SIGTERM is terminal and only a code-change SIGHUP is a handover (§12.2); `test_a_reload_handover_does_not_wait_for_runs_the_successor_will_inherit` guards the fast path, and the terminal test keeps `broker/server.py` on disk on purpose. `app.stopping` makes `/admin/runs` return `503 stopping` meanwhile, so arrivals cannot hold the drain open, and the outcome is logged either way (`runs drained` or `DROPPING n run(s)`), because a drop here must never be inferable only from a later error. **It is a bound, not a guarantee** — a Lakera-throttled scan can outlast any budget — so the zero-downtime answer is the §12.6 gate that waits for `active_runs == 0` before code⁻¹; this is the net under it. |
+| **`code⁻¹` dropped every broker-token run that was in flight when the revert landed** (found 2026-11-05 by the T6b long-run step, built for exactly this; **FIXED on this branch**) | The drain joined in-flight *requests* and nothing else. A registered run is idle between calls — a 60 s browse session polls with 10 s `browse_wait`s — so an empty request queue says nothing about whether a run still needs the broker. b16's T6b measured it: the code-watch oneshot saw `broker/server.py` gone, the drain ran **4.9 s**, logged `state saved: 2 run(s)`, exited, and every later call returned `broker unavailable (infra)` with ~55 s of the session still to go; the run ended `ok: false, artifacts: 0`. §12.2 step 2's "drains under the same 210 s" was never reached — the broker left as soon as its queue emptied. Until this step existed the case was only ever hit by chance, which is why a green lane had coexisted with it. | **Fixed: on a *terminal* stop the broker keeps serving until the registry empties**, bounded by `DRAIN_RUNS_BUDGET_S = 150 s` (under `TimeoutStopSec`, then 210 s, now derived in §12.2 step 4, leaving room for the request grace, the joins and the state write). ~~"Terminal" is decided by `_successor_possible()`, which reads whether `broker/server.py` still exists: on a reload or restart the state file is a handover and systemd queues the run's next call, so waiting would only delay the new code — `test_a_restart_does_not_wait_for_runs_the_successor_will_inherit` guards that fast path.~~ **Superseded 2026-12-01 (`b5c77ef`):** under store-pinned code `broker/server.py` always exists, so that predicate always said "successor" and this drain never ran. Now every SIGTERM is terminal and only a code-change SIGHUP is a handover (§12.2); `test_a_reload_handover_does_not_wait_for_runs_the_successor_will_inherit` guards the fast path, and the terminal test keeps `broker/server.py` on disk on purpose. `app.stopping` makes `/admin/runs` return `503 stopping` meanwhile, so arrivals cannot hold the drain open, and the outcome is logged either way (`runs drained` or `DROPPING n run(s)`), because a drop here must never be inferable only from a later error. **It is a bound, not a guarantee** — a Lakera-throttled scan can outlast any budget — so the zero-downtime answer is the §12.6 gate that waits for `active_runs == 0` before code⁻¹; this is the net under it. |
 | **A stopped broker socket left its FILE behind, and the transition era read the corpse as a live broker** (the 2026-11-05 independent lane review; **FIXED on this branch**, not merely gated) | `research-broker-admin.socket` declares no `RemoveOnStop`, so systemd's default `no` applies and `/run/research-broker/admin.sock` survives every stop — an operator stop, a failed start, or the A⁻¹ revert that removes the unit from the configuration — and `/run` keeps it until reboot. `_egress_mode` tested `os.path.exists`, so a new-code process on such a host read `broker/broker-present`, committed the dial, and then took `ConnectionRefusedError` for the whole `_BROKER_CONNECT_RETRY_S` before raising `research-broker unavailable`. **That is downtime in the one era built so that legacy still works**, and it needed no wrong-order mistake to reach: stopping the socket unit for any reason was enough. The same stat also made `broker-only`'s restart grace useless, since the loop waited on a path a stale file already satisfied, then burned the connect retry inside the dial. | **Fixed: `_broker_reachable()` connects instead of statting** (one AF_UNIX connect, 1 s timeout, opens and drops — it cannot take a run slot or appear in the broker's request log). The transition era now treats "not serving" uniformly — pre-nixos-A host, stopped unit, or A⁻¹ leftovers all go legacy at once — and `broker-only` waits for an actual listener before returning `closed/broker-absent`. Regression tests: `test_a_stale_socket_file_with_no_listener_is_still_a_legacy_dial`, `test_broker_only_names_a_stale_socket_absent_rather_than_present` (both go red against the stat predicate, verified). **The lane had been hiding this with `rm -f /run/research-broker/admin.sock` before T2c** — justified there as "a fresh pre-A host has never had the admin socket", which is true of a fresh host and false of the post-A⁻¹ host T2c was supposed to represent. The lane now asserts the stale-socket case instead, as the faithful one. `RemoveOnStop` is worth adding in nixos-A as hygiene, but the gate belongs in code: a config option cannot protect a host whose config was just reverted. |
 | **The scraper's pending-artifact count never reaches zero** (sustained load, or a stuck pull) | The roll's criterion is the scraper's own queue depth, so a permanently non-idle scraper defers the roll indefinitely. | `scraperQuietSeconds` caps the wait; past it the roll reports and keeps waiting rather than restarting over un-pulled artifacts. Deferring a roll is latency; restarting on top of live artifacts would be data loss. A roll pending over 24 h notifies. **This row describes the NEW scraper only** — see the next row for the one roll that cannot do this. |
 | **The T2 legacy scraper roll can drop a finished run's artifacts, silently** (found by the 2026-11-04 advisor pass; confirmed in code) | The old scraper reports no idle counters, so the legacy branch of the roll holds every slot for `scraperQuietSeconds` and then restarts "treating as idle" (`research-vm-roll.nix:219-222`) — it cannot distinguish idle from busy. Holding every slot does **not** mean no run is still being processed: `_vm_lock` wraps only `_run_agent` (`mcp_server/server.py:2861`), and the host-side scan plus `fetch_artifacts` run **after** the slot is released. The repo's own measurement makes the window ordinary rather than exotic: under Lakera 429 throttling a scan takes minutes (~1 success per 4–5 min fleet-wide, `session-constraints.md` 2026-09-05), well past a 300 s quiet window. `fetch_artifacts` then returns `[]` "on any failure", the report is delivered without its screenshots, and **nothing reports a loss** — the call still succeeds. Note the `ARTIFACT_TTL_S` of 30 min is NOT the binding constraint; the restart is. | Gate the one legacy roll instead of guessing a quiet window: §12.6 step 2 requires no research call in flight before the bump, drained by hand. (Corrected 2026-12-10: the zero-length `reports/<id>.md` this row used to name as the observable is unlinked before the scan starts, so it never showed this window, and the host has no other trace of it.) A longer `scraperQuietSeconds` only moves the guess. The real fix — pull artifacts inside the slot, before scanning — is a change to the scanner/quarantine path and does not belong in a switchover PR; it is noted in §11 as follow-up. **The lane cannot see this** (§12.5 item 9). |
