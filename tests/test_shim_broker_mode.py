@@ -125,6 +125,28 @@ def test_exa_decisions_refused_in_broker_mode(broker, capsys):
     assert broker.requests == []
 
 
+def _exa_properties(capsys):
+    capsys.readouterr()
+    exa_shim._handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+    tools = json.loads(capsys.readouterr().out.strip().splitlines()[-1])["result"]["tools"]
+    (tool,) = [t for t in tools if t["name"] == "web_search_exa"]
+    return tool["inputSchema"]["properties"]
+
+
+def test_exa_offers_no_decisions_in_broker_mode(broker, capsys):
+    """The broker's Exa route does not forward Decisions, so in broker mode
+    the tool must not offer them: an agent then never spends a call on a
+    refusal (the refusal above stays as the backstop)."""
+    props = _exa_properties(capsys)
+    assert "decisions" not in props
+    assert {"query", "numResults", "fullText"} <= set(props)
+
+
+def test_exa_offers_decisions_on_the_direct_path(monkeypatch, capsys):
+    monkeypatch.delenv("RESEARCH_BROKER_TOKEN", raising=False)
+    assert "decisions" in _exa_properties(capsys)
+
+
 def test_tavily_goes_to_the_broker(broker, capsys):
     broker.answer("/v1/tavily/search", {"answer": "A!", "results": [
         {"title": "T", "url": "https://b.example/", "content": "c", "raw_content": ""}]})

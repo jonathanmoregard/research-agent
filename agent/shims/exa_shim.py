@@ -78,6 +78,17 @@ TOOLS = [
 ]
 
 
+def _tools() -> list[dict]:
+    """The tools for this run's mode. Broker mode offers no `decisions`: the
+    broker's Exa route does not forward them (broker/search.py), and a
+    parameter the tool would only refuse costs the agent a call."""
+    if not broker_client.enabled():
+        return TOOLS
+    props = {k: v for k, v in TOOLS[0]["inputSchema"]["properties"].items() if k != "decisions"}
+    schema = dict(TOOLS[0]["inputSchema"], properties=props)
+    return [dict(TOOLS[0], inputSchema=schema)]
+
+
 def _post(path: str, payload: dict) -> dict:
     if not EXA_API_KEY:
         raise RuntimeError("EXA_API_KEY not set in shim environment")
@@ -279,7 +290,8 @@ def _tool_web_search_exa(args: dict) -> str:
     decisions = args.get("decisions")
     if broker_client.enabled():
         if decisions is not None:
-            # /v1/exa/search does not forward Decisions (broker/search.py):
+            # /v1/exa/search does not forward Decisions (broker/search.py),
+            # and broker mode's schema omits them (`_tools`). The backstop:
             # refuse rather than return results with the questions dropped.
             raise RuntimeError(
                 "decisions are not available in this run; search without `decisions`")
@@ -344,7 +356,7 @@ def _handle(msg: dict) -> None:
     if method == "notifications/initialized":
         return
     if method == "tools/list":
-        _respond(msg_id, result={"tools": TOOLS})
+        _respond(msg_id, result={"tools": _tools()})
         return
     if method == "tools/call":
         name = params.get("name")
