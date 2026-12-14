@@ -167,10 +167,8 @@ class Scraper:
     def _exchange(self, method: str, path: str, body: bytes | None, headers: dict,
                   timeout_s: float, limit: int) -> tuple[int, Message, bytes]:
         """One HTTP exchange, all of it inside min(timeout_s, the stop cut).
-        No answer is OSError / http.client.HTTPException; a stop cut already
-        come is RouteError `stopping`, and nothing is sent."""
-        if self.stop.cut():
-            raise stopclock.stopping()
+        No answer is OSError / http.client.HTTPException; past the cut that
+        is at once, and nothing is sent."""
         deadline = self.stop.until(time.monotonic() + timeout_s)
         url = urllib.parse.urlsplit(self.base)
         conn = _Connection(url.hostname or "127.0.0.1", url.port or 80, deadline)
@@ -205,8 +203,6 @@ class Scraper:
         else:
             flight.done.wait(self.stop.left(config.SCRAPER_HEALTH_TIMEOUT_S))
         if flight.cap is None:
-            if self.stop.cut():
-                raise stopclock.stopping()
             raise RouteError(502, "scraper unavailable", "scraper_down")
         return flight.cap
 
@@ -299,8 +295,6 @@ class Scraper:
                 {"Content-Type": "application/json", "Authorization": f"Bearer {token}"},
                 timeout_s, MAX_SCRAPER_REPLY_BYTES + 1)
         except (OSError, http.client.HTTPException):
-            if self.stop.cut():
-                raise stopclock.stopping() from None
             with self._cap_lock:
                 self._drop()   # it may come back as another incarnation
             raise RouteError(502, "scraper unavailable", "scraper_down") from None

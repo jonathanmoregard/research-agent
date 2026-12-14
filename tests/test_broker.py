@@ -1856,7 +1856,7 @@ def test_every_request_wait_ends_at_the_stop_cut(env, monkeypatch):
     def keyed(method, url, headers, body, timeout, impersonate):
         seen_timeouts.append(timeout)
         time.sleep(timeout)                 # an upstream that answers nothing
-        raise server.upstream.TransportError("timeout")
+        raise server.upstream.TransportError(server.upstream.Failure.TIMEOUT)
 
     env.app.transport = keyed
     budget, grace = 1.0, 0.2
@@ -2166,12 +2166,37 @@ def test_a_keyed_call_cut_by_the_stop_answers_broker_stopping(env, monkeypatch):
 
     def silent(method, url, headers, body, timeout, impersonate):
         time.sleep(timeout)
-        raise server.upstream.TransportError("timeout")
+        raise server.upstream.TransportError(server.upstream.Failure.TIMEOUT)
 
     env.app.transport = silent
     _stop_soon(env, monkeypatch, budget=1.0, grace=0.2)
     status, reply = env.vm(tok, "/v1/exa/search", {"query": "x"})
     assert (status, reply.get("error", "")[:15]) == (503, "broker stopping"), reply
+
+
+@pytest.mark.parametrize("reason,cut,relabelled", [
+    ("timeout", True, True), ("busy", True, True), ("scraper_down", True, True),
+    ("busy", False, False), ("upstream", True, False), ("scraper_error", True, False),
+    ("budget", True, False)])
+def test_only_a_wait_reason_at_the_cut_is_answered_broker_stopping(env, monkeypatch, reason,
+                                                                   cut, relabelled):
+    """The one place the stop is named: a reply whose reason says a wait
+    ran out (timeout, busy, scraper_down) is `503 broker stopping` when the
+    cut has come by the time it is answered; every other reply keeps its
+    own status and reason."""
+    tok = env.register()
+
+    def fails(run, path, body):
+        raise server.RouteError(502, "own failure", reason)
+
+    monkeypatch.setattr(env.app, "_dispatch", fails)
+    if cut:
+        _stop_soon(env, monkeypatch, budget=0.2, grace=0.2)
+    status, reply, _run, why = env.app.handle_vm("POST", "/v1/exa/search", f"Bearer {tok}", {})
+    if relabelled:
+        assert (status, why, reply["error"][:15]) == (503, "stopping", "broker stopping")
+    else:
+        assert (status, why, reply["error"]) == (502, reason, "own failure")
 
 
 def test_a_keyed_timeout_on_its_own_deadline_stays_an_upstream_error(env, monkeypatch):
@@ -2181,7 +2206,7 @@ def test_a_keyed_timeout_on_its_own_deadline_stays_an_upstream_error(env, monkey
 
     def silent(method, url, headers, body, timeout, impersonate):
         time.sleep(timeout)
-        raise server.upstream.TransportError("timeout")
+        raise server.upstream.TransportError(server.upstream.Failure.TIMEOUT)
 
     env.app.transport = silent
     status, reply = env.vm(tok, "/v1/exa/search", {"query": "x"})
@@ -2198,7 +2223,7 @@ def test_a_failure_near_the_cut_that_is_not_a_timeout_stays_the_apis(env, monkey
 
     def fails_near_the_cut(method, url, headers, body, timeout, impersonate):
         time.sleep(max(0.0, timeout - 0.4))
-        raise server.upstream.TransportError(why)
+        raise server.upstream.TransportError(server.upstream.Failure(why))
 
     env.app.transport = fails_near_the_cut
     _stop_soon(env, monkeypatch, budget=1.6, grace=0.2)

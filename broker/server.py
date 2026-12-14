@@ -100,6 +100,9 @@ STATE_FILE = "runs.json"
 CLAIMED_FILE = "runs.claimed"   # the snapshot a start took (Broker.load_state)
 STATE_VERSION = 1
 MAX_PROMPT_URLS = urlpolicy.MAX_URLS_PER_TEXT
+# The reasons a request wait ends with (a route deadline or transport timeout,
+# a route slot, the scraper exchange): answered `stopping` at the cut.
+_WAIT_REASONS = frozenset({"timeout", "busy", "scraper_down"})
 
 
 class Broker:
@@ -185,6 +188,11 @@ class Broker:
         try:
             return 200, dict(self._dispatch(run, path, body), status="ok"), run, ""
         except RouteError as e:
+            # Waits only clamp to the stop's cut and end with their own
+            # reason; this is the one place that names the stop. A wait that
+            # ran out by the time the cut has come was the stop's doing.
+            if e.reason in _WAIT_REASONS and self.stop.cut():
+                e = stopclock.stopping()
             run.refuse(e.reason)
             return e.status, dict(e.extra, status="error", error=e.message), run, e.reason
 
@@ -194,7 +202,7 @@ class Broker:
             ctx = upstream.Ctx(run=run, creds=self.creds, transport=self.transport,
                                deadline=self.stop.until(
                                    time.monotonic() + config.KEYED_ROUTE_DEADLINE_S),
-                               sleep=self.sleep, stop=self.stop)
+                               sleep=self.sleep)
             return self._limited(name, lambda: fn(ctx, body))
         sp, sc = scraper_proxy, self.scraper
         if path == "/v1/scraper/render":
@@ -215,8 +223,6 @@ class Broker:
     def _limited(self, name: str, fn):
         sem = self._sems[name]
         if not sem.acquire(timeout=self.stop.left(config.ROUTE_SLOT_WAIT_S)):
-            if self.stop.cut():
-                raise stopclock.stopping()
             raise RouteError(503, f"{name}: broker busy, retry shortly", "busy")
         try:
             return fn()

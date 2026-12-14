@@ -6,6 +6,7 @@ modules).
 """
 from __future__ import annotations
 
+import enum
 import json
 import os
 import threading
@@ -13,7 +14,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
-from broker import config, stopclock
+from broker import config
 from broker.runs import Run, RouteError
 
 MAX_UPSTREAM_BYTES = 4 * 1024 * 1024
@@ -22,8 +23,20 @@ SEND_MARGIN_S = 0.5
 USER_AGENT = "research-agent-broker/1.0 (personal read-only search)"
 
 
+class Failure(enum.Enum):
+    """Why a transport got no usable answer (closed set)."""
+
+    TIMEOUT = "timeout"
+    NETWORK = "network error"
+    TOO_LARGE = "response too large"
+
+
 class TransportError(Exception):
-    """No HTTP answer: timeout or network failure. Message is fixed text."""
+    """No usable HTTP answer, of a closed kind."""
+
+    def __init__(self, kind: Failure):
+        super().__init__(kind.value)
+        self.kind = kind
 
 
 # (method, url, headers, body, timeout_s, impersonate) -> (status, body)
@@ -47,10 +60,10 @@ def curl_transport(method: str, url: str, headers: dict, body: bytes | None,
         )
     except Exception as e:  # curl_cffi raises its own hierarchy
         name = type(e).__name__.lower()
-        raise TransportError("timeout" if "timeout" in name else "network error") from None
+        raise TransportError(Failure.TIMEOUT if "timeout" in name else Failure.NETWORK) from None
     data = r.content or b""
     if len(data) > MAX_UPSTREAM_BYTES:
-        raise TransportError("response too large")
+        raise TransportError(Failure.TOO_LARGE)
     return r.status_code, data
 
 
@@ -129,42 +142,28 @@ class Ctx:
     deadline: float  # time.monotonic() by which the whole route must answer
     sleep: Callable[[float], None] = time.sleep
     clock: Callable[[], float] = time.monotonic
-    # The broker's drain deadline, when the route runs under one: it tells a
-    # call ended by the stop's cut from one ended by its own deadline.
-    stop: stopclock.StopClock | None = None
 
     def remaining(self, cap: float) -> float:
         left = self.deadline - self.clock()
         if left <= SEND_MARGIN_S:
-            raise self.out_of_time()
+            raise deadline_passed()
         return min(cap, left)
 
-    def stop_bound(self) -> bool:
-        """Is this route's deadline the drain's cut (the stop clamped it)?"""
-        return self.stop is not None and self.stop.cut_at <= self.deadline
 
-    def out_of_time(self) -> RouteError:
-        """The refusal for a route whose time ran out: `503 broker stopping`
-        when the stop's cut was its deadline, the route's own 504 otherwise."""
-        if self.stop_bound():
-            return stopclock.stopping()
-        return RouteError(504, "timeout (broker route deadline)", "timeout")
+def deadline_passed() -> RouteError:
+    """The refusal for a route whose deadline leaves no time to send."""
+    return RouteError(504, "timeout (broker route deadline)", "timeout")
 
 
 def call(ctx: Ctx, api: str, method: str, url: str, headers: dict,
          body: bytes | None = None, impersonate: bool = False,
          cap_s: float = config.KEYED_UPSTREAM_TIMEOUT_S) -> tuple[int, bytes]:
     headers = {"User-Agent": USER_AGENT, "Accept": "application/json", **headers}
-    timeout = ctx.remaining(cap_s)
     try:
-        return ctx.transport(method, url, headers, body, timeout, impersonate)
+        return ctx.transport(method, url, headers, body, ctx.remaining(cap_s), impersonate)
     except TransportError as e:
-        # No answer by the deadline: the stop's doing when the stop's cut
-        # clamped the timeout that ran out (a scraper call reports the same,
-        # Scraper.post). Any other failure near the cut is the API's.
-        if str(e) == "timeout" and ctx.stop_bound() and timeout < cap_s:
-            raise stopclock.stopping() from None
-        raise RouteError(502, f"{api} {e}", "upstream") from None
+        raise RouteError(502, f"{api} {e.kind.value}",
+                         "timeout" if e.kind is Failure.TIMEOUT else "upstream") from None
 
 
 def parse_json(api: str, data: bytes):
