@@ -42,7 +42,7 @@ between VMs.
    - `fill` text;
    - `press` keys;
    - **model-chosen numbers that page JS can observe:** click/hover/drag `x,y` floats
-     (`scraper/sessions.py:64-71`), unbounded scroll `dy` (`:98`), `wait_ms`/`timeout_ms`
+     (`scraper/sessions.py:_valid_target`), unbounded scroll `dy` (`scraper/sessions.py:validate_actions`), `wait_ms`/`timeout_ms`
      (observable as timing), drag `steps`/`hold_ms`, and `viewport`.
 
    The numbers are a real channel, not "a few bits". Raw float coordinates carry ≥ 20 bits
@@ -79,7 +79,7 @@ between VMs.
    #309 it mounts only `scraper/`, so it cannot import `egress_gate/`. Fix: move the pure policy
    module into `scraper/urlpolicy.py` (git mv; `egress_gate` becomes a one-line re-export or is
    dropped). The broker imports it from there, the scraper imports it natively, and the
-   `typed_text_error` mirror in `netguard.py:198-222` collapses into the same module (one rule,
+   `typed_text_error` mirror in netguard collapses (now `scraper/urlpolicy.py:typed_text_error`) into the same module (one rule,
    no drift). The rejected alternative was to widen #309's exact share allowlist to add
    `egress_gate/`. That fails ordering: the nixos change would point at a directory that does
    not exist in `~/Repos/research-agent` until the research-agent PR lands, so virtiofsd for
@@ -106,13 +106,13 @@ between VMs.
 |---|---|---|
 | Source | nixos `profiles/workstation/default.nix:180-262` | agenix secrets `exa-api-key`, `tavily-api-key`, `euipo-client-id/secret`, `ebay-client-id/secret`, `tradera-app-id/key`, `claude-token`. All are `owner=jonathan mode=0400`. |
 | Host MCP env | nixos `home/research-agent-mcp.nix:48-80` | The wrapper reads every `/run/agenix/*` file into env and execs `mcp_server.server`. |
-| Loader | `mcp_server/server.py:275-285` (`_SECRET_ENV`), `:459` (`_secrets`) | Env first, GNOME keyring as fallback. |
-| Wire to VM | `mcp_server/server.py:1150-1171` (`_GUEST_SCRIPT`), `:1257-1272` (`stdin_payload`) | 11 NUL-separated fields over ssh stdin: claude token, codex auth, exa, tavily, euipo×2, ebay×2, tradera×2, prompt. Never argv. |
+| Loader | `mcp_server/server.py:_SECRET_ENV`, `mcp_server/server.py:_secrets` | Env first, GNOME keyring as fallback. |
+| Wire to VM | `mcp_server/server.py:_GUEST_SCRIPT_LEGACY`, `mcp_server/server.py:_attempt_payload` | 11 NUL-separated fields over ssh stdin: claude token, codex auth, exa, tavily, euipo×2, ebay×2, tradera×2, prompt. Never argv. |
 | Into the jail | `scripts/run-agent.sh:387-394` | `--setenv` of all eight third-party keys into the bwrap jail env. `:236` unsets `CLAUDE_CODE_OAUTH_TOKEN` on the Codex path only. |
 | `.mcp.json` | `agent/.mcp.json` | No secrets and no `env` blocks since #38. Stdio MCP children inherit the jail env (`run-agent.sh:182-188`). |
 | Codex | `agent/codex-config.toml:39,45,57,63` | `env_vars` passes `EXA_API_KEY`, `TAVILY_API_KEY`, `EUIPO_*`, `EBAY_*`, `TRADERA_*` through to the shims. |
-| Shims | `exa_shim.py:21`, `tavily_shim.py:19`, `shopping_shim.py:246-247` (+Tradera), `trademark_shim.py:61-62` | Read the keys from env at import. eBay and EUIPO mint OAuth tokens in-process (`shopping_shim.py:480-503`, `trademark_shim.py:277-307`). |
-| Fast path | `mcp_server/server.py:997` (`_direct_exa`) | Host-side Exa call; no VM. Unaffected. |
+| Shims | `agent/shims/exa_shim.py:EXA_API_KEY`, `agent/shims/tavily_shim.py:TAVILY_API_KEY`, `agent/shims/shopping_shim.py:EBAY_CLIENT_ID` (+Tradera), `agent/shims/trademark_shim.py:CLIENT_ID` | Read the keys from env at import. eBay and EUIPO mint OAuth tokens in-process (`agent/shims/shopping_shim.py:_ebay_access_token`, `agent/shims/trademark_shim.py:_get_token`). |
+| Fast path | `mcp_server/server.py:_direct_exa` | Host-side Exa call; no VM. Unaffected. |
 
 The model's reach to those keys today: `--tools Write` (`run-agent.sh:339`) plus
 `--disallowed-tools Read,Glob,Grep,Bash,...` (`:343`), and on Codex `shell_tool = false`
@@ -123,34 +123,34 @@ After A there is nothing in the VM to steal.
 
 | Tool | Shim | Scraper endpoint | Model-authored inputs that reach the network |
 |---|---|---|---|
-| `render_page` | `render_shim.py:443` | `POST /render` (`scraper/server.py:703`) | `url` |
-| `intercept_page` | `render_shim.py:485` | `POST /intercept` (`:751`) | `url`; `actions[].text` (fill), `press` keys; click choice |
-| `browse_open` | `render_shim.py:553` | `POST /session/open` (`:613`) | `url` |
-| `browse_act` | `render_shim.py:566` | `POST /session/<sid>/act` (`:647`) | `goto.url`, `fill.text`, `press.key`, click/drag choice |
-| `browse_screenshot` / `save_screenshot` / `close` | `:599` / `:608` / `:632` | `/session/<sid>/screenshot`, `save_artifact`, `close` | none (`run_id` is not model-authored: the broker takes it from the token, the legacy path from `RESEARCH_RUN_ID` — `render_shim.py:93`, injected for every session route at `_post`'s `_SESSION_ROUTES` branch) |
-| Exa search | `exa_shim.py:96` | — (`api.exa.ai/search`) | query (reaches Exa only) |
-| Tavily search | `tavily_shim.py:76` | — (`api.tavily.com/search`) | query (reaches Tavily only) |
-| eBay / Tradera / EUIPO | `shopping_shim.py:506` / `:732`, `trademark_shim.py:310` | — (fixed hosts) | query (reaches the API owner only) |
+| `render_page` | `agent/shims/render_shim.py:_tool_render_page` | `POST /render` (`scraper/server.py:Handler._do_render`) | `url` |
+| `intercept_page` | `agent/shims/render_shim.py:_tool_intercept_page` | `POST /intercept` (`scraper/server.py:Handler._do_intercept`) | `url`; `actions[].text` (fill), `press` keys; click choice |
+| `browse_open` | `agent/shims/render_shim.py:_tool_browse_open` | `POST /session/open` (`scraper/server.py:Handler._do_session_open`) | `url` |
+| `browse_act` | `agent/shims/render_shim.py:_tool_browse_act` | `POST /session/<sid>/act` (`scraper/server.py:Handler._do_session_op`) | `goto.url`, `fill.text`, `press.key`, click/drag choice |
+| `browse_screenshot` / `save_screenshot` / `close` | `agent/shims/render_shim.py:_tool_browse_screenshot` / `agent/shims/render_shim.py:_tool_browse_save_screenshot` / `agent/shims/render_shim.py:_tool_browse_close` | `/session/<sid>/screenshot`, `save_artifact`, `close` | none (`run_id` is not model-authored: the broker takes it from the token, the legacy path from `RESEARCH_RUN_ID` — `agent/shims/render_shim.py:RUN_ID`, injected for every session route at `_post`'s `_SESSION_ROUTES` branch) |
+| Exa search | `agent/shims/exa_shim.py:_tool_web_search_exa` | — (`api.exa.ai/search`) | query (reaches Exa only) |
+| Tavily search | `agent/shims/tavily_shim.py:_tool_tavily_search` | — (`api.tavily.com/search`) | query (reaches Tavily only) |
+| eBay / Tradera / EUIPO | `agent/shims/shopping_shim.py:_tool_ebay_search` / `agent/shims/shopping_shim.py:_tool_tradera_search`, `agent/shims/trademark_shim.py:_tool_trademark_search` | — (fixed hosts) | query (reaches the API owner only) |
 
 Scraper-side checks today:
-- `netguard.is_blocked_url` at the HTTP layer (`server.py:569`);
-- `install_request_guard` on every context (`server.py:377,470`, `sessions.py:320`);
+- `netguard.is_blocked_url` at the HTTP layer (`scraper/server.py:Handler._check_url_host`);
+- `install_request_guard` on every context (`scraper/server.py:render`, `scraper/server.py:intercept`, `scraper/sessions.py:BrowserWorker._open`);
 - `blocked_hop` after navigation;
-- per-call `typed_text_error` (`server.py:257`, `sessions.py:111`).
+- per-call `typed_text_error` (`scraper/server.py:_validate_intercept_inputs`, `scraper/sessions.py:validate_actions`).
 
 There is no provenance check anywhere yet; `egress_gate` is not wired in.
 
 ### 1.3 How `RESEARCH_RUN_ID` flows
 
-1. `server.py:1834` sets `report_id = uuid.uuid4().hex`.
+1. `mcp_server/server.py:research` sets `report_id = uuid.uuid4().hex`.
 2. It is passed as `$1` to `_GUEST_SCRIPT`, then to `run-agent.sh` (`REPORT_UUID`, regex-gated
    at `:50`).
 3. `--setenv RESEARCH_RUN_ID` (`:386`) puts it in the jail env.
-4. `render_shim.py:88` reads it and sends it **in the request body** for `save_artifact`
-   (`:596`). The scraper validates the format only (`sessions.py:49`, `server.py:686-695`).
-5. The host pulls artifacts by run id: `artifact_gate.py:41,61` → `127.0.0.1:8123/artifacts/<id>`.
+4. `agent/shims/render_shim.py:RUN_ID` reads it and sends it **in the request body** for `save_artifact`
+   (`agent/shims/render_shim.py:_tool_browse_save_screenshot`). The scraper validates the format only (`scraper/sessions.py:_RUN_ID_RE`, `scraper/server.py:Handler._do_session_op`).
+5. The host pulls artifacts by run id: `mcp_server/artifact_gate.py:fetch_artifacts` → `127.0.0.1:8123/artifacts/<id>`.
 
-Sessions are global (`sessions.py:25`, `MAX_SESSIONS = 2`). The 64-bit sid is the only
+Sessions are global (`scraper/sessions.py:MAX_SESSIONS`, then 2). The 64-bit sid is the only
 capability, and any caller holding the bearer token can act on any sid (A4/F18).
 
 ### 1.4 How the research VM reaches the scraper today
@@ -163,7 +163,7 @@ capability, and any caller holding the bearer token can act on any sid (A4/F18).
 - Bearer token: host `scraper-bearer-init` (`scraper-microvm.nix:50-76`) writes
   `/var/lib/scraper-bearer/token` 0444. That file is virtiofs-shared RO into **both** VMs
   (research VM share at nixos `research-agent-microvm.nix:122-135`).
-- `render_shim.py:25,30,35,83` holds the URLs `http://10.0.2.2:8123/...` and reads
+- `agent/shims/render_shim.py:API_URL`, `agent/shims/render_shim.py:INTERCEPT_URL`, `agent/shims/render_shim.py:TOKEN_FILE` and `agent/shims/render_shim.py:SESSION_BASE` hold the URLs `http://10.0.2.2:8123/...` and reads
   `/etc/scraper/token`.
 - Research VM allowlist: nixos `research-agent-egress.nix:85-128`, DNS-filled nftset, `tcp dport 443` only.
 
@@ -175,14 +175,14 @@ capability, and any caller holding the bearer token can act on any sid (A4/F18).
 
 - **Python 3, stdlib `http.server.ThreadingHTTPServer`**, the same pattern as
   `scraper/server.py`, plus **`curl_cffi`** for upstream HTTPS. Exa's WAF rejects stdlib TLS
-  fingerprints (`exa_shim.py:3-8`, `server.py` `_direct_exa` docstring). `curl_cffi` is already
+  fingerprints (the `agent/shims/exa_shim.py` docstring, `mcp_server/server.py:_direct_exa`). `curl_cffi` is already
   in `pyproject.toml` and in the research VM's nixpkgs Python. No new dependencies.
 - New code: `broker/server.py` (socket activation, HTTP plumbing, auth, run registry),
   `broker/routes.py` (one function per keyed route: request build, key injection, response
   filtering, ledger harvest), `broker/scraper_proxy.py` (gate, typed-text budget, session map,
   policy snapshot). Policy code is imported from `scraper/urlpolicy.py` (§0.3).
 - The upstream request/response logic for each API **moves** from the shims into
-  `broker/routes.py`: eBay/Tradera canonical listing URLs (`shopping_shim.py:419-435`, `:642`),
+  `broker/routes.py`: eBay/Tradera canonical listing URLs (`agent/shims/shopping_shim.py:ebay_listing_url`, `agent/shims/shopping_shim.py:_tradera_listing_url`),
   OAuth minting, response caps. The shims shrink to "validate args → POST to broker → format
   text → wrap untrusted". The shim keeps the self-wrap (§8 of the security report: the wrap
   belongs to whoever returns text to the model).
@@ -250,18 +250,18 @@ and the shim formats them.
 |---|---|---|---|---|
 | `POST /v1/exa/search` | `POST https://api.exa.ai/search` | `x-api-key` | `results[].url`, plus URLs in `results[].text/highlights` (page text) | 40 / 120 |
 | `POST /v1/tavily/search` | `POST https://api.tavily.com/search` | `Authorization: Bearer` | `results[].url`, plus URLs in `results[].content/raw_content`. **Not** `answer` (LLM-generated from the model's query, so it could echo a model-authored URL). | 20 / 60 |
-| `POST /v1/ebay/search` | `POST https://api.ebay.com/identity/v1/oauth2/token` (cached), `GET https://api.ebay.com/buy/browse/v1/item_summary/search` | Basic client creds → access token (broker memory only) | canonical `https://<marketplace host>/itm/<id>` built by the broker (moved from `shopping_shim.py:419-435`) | 25 / 25 (matches `agent/CLAUDE.md:172`, "25 requests per marketplace per run") |
-| `POST /v1/tradera/search` | `GET https://api.tradera.com/v4/search` | `X-App-Id`, `X-App-Key` | canonical `https://www.tradera.com/...` item URLs (moved from `shopping_shim.py:608-645`) | 25 / 25 |
+| `POST /v1/ebay/search` | `POST https://api.ebay.com/identity/v1/oauth2/token` (cached), `GET https://api.ebay.com/buy/browse/v1/item_summary/search` | Basic client creds → access token (broker memory only) | canonical `https://<marketplace host>/itm/<id>` built by the broker (moved from `agent/shims/shopping_shim.py:ebay_listing_url`) | 25 / 25 (matches `agent/CLAUDE.md:172`, "25 requests per marketplace per run") |
+| `POST /v1/tradera/search` | `GET https://api.tradera.com/v4/search` | `X-App-Id`, `X-App-Key` | canonical `https://www.tradera.com/...` item URLs (moved from `agent/shims/shopping_shim.py:_tradera_listing_url`) | 25 / 25 |
 | `POST /v1/euipo/search` | token at `auth[-sandbox].euipo.europa.eu/oidc/accessToken` (cached), `GET api[-sandbox].euipo.europa.eu/trademark-search/...` | client creds → token; `X-IBM-Client-Id` | any URL fields in records (none expected) | 20 / 40 |
 | `POST /v1/scraper/render` | `POST http://127.0.0.1:8123/render` | scraper bearer | `final_url`, `links[]` (new, §3.4), URLs in `text`/`html` | 60 / 150 renders+intercepts |
-| `POST /v1/scraper/intercept` | `…/intercept` | bearer, `run_id`, `nav_policy` | `final_url`, URLs in captured request/response URLs and bodies | (shared with render) |
-| `POST /v1/scraper/session/open` | `…/session/open` | bearer, `run_id`, `nav_policy` | `final_url`, URLs in aria `snapshot` | 60 / 150 act+open calls; **150 / 300 browser actions** (§3.6) |
-| `POST /v1/scraper/session/{sid}/act` | `…/session/{sid}/act` | bearer, `run_id`, `nav_policy` | as open | (shared) |
+| `POST /v1/scraper/intercept` | `…/gated/intercept` | bearer, `run_id`, `nav_policy` | `final_url`, URLs in captured request/response URLs and bodies | (shared with render) |
+| `POST /v1/scraper/session/open` | `…/gated/session/open` | bearer, `run_id`, `nav_policy` | `final_url`, URLs in aria `snapshot` | 60 / 150 act+open calls; **150 / 300 browser actions** (§3.6) |
+| `POST /v1/scraper/session/{sid}/act` | `…/gated/session/{sid}/act` | bearer, `run_id`, `nav_policy` | as open | (shared) |
 | `POST /v1/scraper/session/{sid}/{screenshot,save_artifact,close}` | same paths | bearer, `run_id` (from token, never from the body) | none | — |
 | `GET /v1/health` | — | no auth, returns `ok` only | — | — |
 
 Sandbox versus production EUIPO is selected by a broker constant (today it is an env override
-in `trademark_shim.py:65-71`; it becomes a route constant).
+in `agent/shims/trademark_shim.py:AUTH_URL`; it becomes a route constant).
 
 Budgets, the typed-text budget (§3.5), the browser-action budget (§3.6) and the ledger cap
 (§2.5) are operator inputs in **`broker/config.py`, the single source**. The
@@ -285,15 +285,15 @@ questions. Verification: a hermetic test (§8.1) and a canary item (§8.3).
 **Timeouts (per route, strict ordering shim > broker > scraper HTTP wait > worker).** Each
 layer must outlast the one below it, so the broker never abandons a scraper worker command
 mid-run. An orphaned command would serialise every later command behind the single browser
-thread (`scraper/sessions.py:28-35`).
+thread (`scraper/sessions.py:ACT_BUDGET_MS`).
 
 | Route | Worker / scraper bound | Scraper HTTP wait | Broker upstream timeout | Shim timeout |
 |---|---|---|---|---|
 | keyed APIs | — | — | 30 s | 45 s |
 | `render` | `timeout_ms` ≤ 60 s + settle 5 s + launch | 90 s | 100 s | 115 s |
 | `intercept` | one deadline ≤ 60 s + launch | 90 s | 100 s | 115 s |
-| `session/open` | goto ≤ 60 s | `timeout_ms/1000 + 60` ≤ 120 s | 135 s | 150 s (raise `BROWSE_OPEN_TIMEOUT_MS`, `render_shim.py:105`) |
-| `session/act` | `ACT_BUDGET_MS` 120 s | 150 s | 165 s | 180 s (raise `BROWSE_ACT_TIMEOUT_MS`, `render_shim.py:104`, now 150 s, which is wrong once a broker hop exists) |
+| `session/open` | goto ≤ 60 s | `timeout_ms/1000 + 60` ≤ 120 s | 135 s | 150 s (raise `BROWSE_OPEN_TIMEOUT_MS`, `agent/shims/render_shim.py:BROWSE_OPEN_TIMEOUT_MS`) |
+| `session/act` | `ACT_BUDGET_MS` 120 s | 150 s | 165 s | 180 s (raise `BROWSE_ACT_TIMEOUT_MS`, `agent/shims/render_shim.py:BROWSE_ACT_TIMEOUT_MS`, now 150 s, which is wrong once a broker hop exists) |
 | `screenshot` / `save_artifact` / `close` | — | 120 s (`_submit` default) | 135 s | 150 s (`BROWSE_OP_TIMEOUT_MS`) |
 
 These are code constants next to each other in `broker/config.py`, and a unit test asserts the
@@ -305,8 +305,8 @@ The model has only MCP tools and scoped Write. It never sees env, argv or the ss
 
 1. **Register (host MCP → admin socket), once per dial attempt.** `_run_agent` can dial up to
    three times per `report_id`: the default model, then the usage-limit fallback model
-   (`server.py:1200`), then the Codex provider (`:1215`). It also re-dials on ssh rc=255
-   inside `_dial_agent` (`:1351`). Each attempt can run for up to `AGENT_TIMEOUT`, so a single
+   (`mcp_server/server.py:_run_agent`), then the Codex provider (same function). It also re-dials on ssh rc=255
+   inside `mcp_server/server.py:_dial_agent`. Each attempt can run for up to `AGENT_TIMEOUT`, so a single
    registration would outlive its TTL. Registration therefore wraps **each ssh attempt** inside
    the `_dial_agent` loop: register immediately before the dial, deregister in that attempt's
    `finally`. Each attempt gets a new token and a fresh ledger (it is a new agent process).
@@ -314,7 +314,7 @@ The model has only MCP tools and scoped Write. It never sees env, argv or the ss
    - `prompt_urls = extract_urls(user_prompt)` runs on the user's prompt **before**
      `prompt_template.format`, so template text can never seed the ledger. Only the URLs are
      sent, never the prompt.
-   - `ttl_s = AGENT_TIMEOUT + 300` (`server.py:517`).
+   - `ttl_s = AGENT_TIMEOUT + 300` (`mcp_server/server.py:AGENT_TIMEOUT`).
    - The reply is `{token}`: 32 random bytes, base64url. The broker stores `sha256(token) → run`.
 2. **Ship.** `stdin_payload` loses the eight key fields and gains `RESEARCH_BROKER_TOKEN`:
    4 fields in total (claude token, codex auth, broker token, prompt). `_GUEST_SCRIPT` reads
@@ -337,8 +337,8 @@ The model has only MCP tools and scoped Write. It never sees env, argv or the ss
    once per drain, after its join (§12.2), and a DELETE takes the run out of the registry before
    its slow closes, so every DELETE answered before that write is in it. A DELETE never writes
    state itself.
-5. **Host secret loading shrinks.** `_SECRET_ENV` (`server.py:275-285`) and the secret-tool
-   loop in `_secrets` (`:498` onward) drop the seven keys the broker now owns (`tavily-api-key`,
+5. **Host secret loading shrinks.** `mcp_server/server.py:_SECRET_ENV` and the secret-tool
+   loop in `mcp_server/server.py:_secrets` drop the seven keys the broker now owns (`tavily-api-key`,
    `euipo-client-id/secret`, `ebay-client-id/secret`, `tradera-app-id/key`). Otherwise every
    call spends up to 7 × 5 s on keyring misses once the wrapper stops exporting them (§5.3).
    `exa-api-key` (fast path) and the Claude/Codex credentials stay.
@@ -393,7 +393,7 @@ Run {
 - Lifetime is the run. **Amended by §12.2: the registry *is* persisted across a graceful
   reload.** `SIGHUP`/`SIGTERM` write token hashes, ledgers, budget counters, the sid→run map and
   absolute `expires` to `$STATE_DIRECTORY/runs.json` (0600 under a 0700 DynamicUser state dir),
-  and the next process loads it, drops expired runs and deletes the file. A run spanning a reload
+  and the next process claims it by rename, drops expired runs and adopts the rest. A run spanning a reload
   therefore never sees `run not registered` — which is what makes the zero-downtime requirement
   reachable at all, since the switchover performs at least two reloads.
 
@@ -416,7 +416,7 @@ Run {
 | Gate refusal | 403 plus the Verdict reason (§3.8); the shim surfaces it as the tool result text. |
 | Budget exhausted | 429 `<route> budget for this run exhausted (N calls)`. |
 | Upstream 4xx/5xx/timeout | 502 with `<API> HTTP <code>` or `timeout`, same wording as today's shims. |
-| Key absent (empty agenix placeholder) | 503 `<API> not configured`, same text as today (`shopping_shim.py:508-511`). |
+| Key absent (empty agenix placeholder) | 503 `<API> not configured`, same text as today (`agent/shims/shopping_shim.py:_tool_ebay_search`). |
 | Scraper down | 502 `scraper unavailable`. |
 
 ### 2.7 Claude OAuth and Codex auth: out of scope, and why
@@ -493,7 +493,7 @@ Amendments:
 | G3 | No total cap on `Ledger` size. | Per-run cap in the broker (§2.5). |
 | G4 | `%7e` and `~`, or lowercase versus uppercase percent-hex, normalise differently, causing false refusals. | Optional: decode percent-encoded unreserved characters and uppercase the hex in path and query. This is fail-closed either way; do it only if refusal logs show it. |
 | G5 | The typed-text rule is duplicated (`netguard.typed_text_error` mirrors `query_is_bounded`). | One module in `scraper/` (§0.3). |
-| G6 | Playwright `context.route` does not see requests a service worker serves, including navigations inside its scope. | `service_workers="block"` on every `new_context` (`scraper/server.py` render and intercept, `sessions.py:309`). |
+| G6 | Playwright `context.route` does not see requests a service worker serves, including navigations inside its scope. | `service_workers="block"` on every `new_context` (`scraper/server.py` render and intercept, `scraper/sessions.py:BrowserWorker._open`). |
 
 ### 3.3 Relative URLs (open item a: Clas Ohlson)
 
@@ -568,7 +568,7 @@ malformed values are refused (400).
 **Per-run browser-action budget:** 150 (normal) / 300 (deep) actions. Each element of
 `actions[]` in `act` or `intercept` counts as one, and each `session/open` counts as one.
 Exhausted → 429 `browser-action budget for this run exhausted`. The per-call cap of 20
-(`MAX_ACTIONS_PER_CALL`, `sessions.py:27`) stays. 150 covers the browse loop the prompt
+(`scraper/sessions.py:MAX_ACTIONS_PER_CALL`) stays. 150 covers the browse loop the prompt
 describes (open → a handful of acts per site → close) several times over. The real figure
 comes from the week-one logs (§8.4).
 
@@ -592,7 +592,7 @@ the prompt points at the entry. `check()` allows a URL equal to an entry's norma
 **`FIXED_URLS` ships EMPTY, and that is the resolution, not an omission.** The only entry the
 prompt actually named was TMview, and `tmdn.org`'s Legal Notice reserves against automated use, so
 the 2026-10-04 call was to take TMview out of the prompt rather than allow-list it
-(`scraper/urlpolicy.py:304-307` carries that reasoning). The other two this section listed,
+(`scraper/urlpolicy.py:FIXED_URLS` carries that reasoning). The other two this section listed,
 Bolagsverket's web UI and EUIPO eSearch, were never in the prompt as URLs at all — only named in
 prose — so the model could not have been handed them, and both registries already have licensed
 API shims (`bolagsverket_*`, `trademark_search`). Driving their web UIs was the wrong route anyway.
@@ -653,29 +653,32 @@ Other reasons use the same frame: `shop search query rejected: contains '://'`,
 
 - **Which contexts:** `/intercept` and browse sessions call
   `install_request_guard(ctx, nav_allowed=pred)`. `/render` keeps the plain guard (§0.1).
-- **Predicate delivery:** the broker sends `nav_policy` with every `/intercept`,
-  `session/open` and `act` request:
+- **Predicate delivery:** the broker sends every intercept, session open and act to the
+  scraper's gated routes (`/gated/intercept`, `/gated/session/open`,
+  `/gated/session/<sid>/act`) with the run's `nav_policy`:
   `{"urls": [normalized ledger URLs, newest first, ≤ 20 000], "templates": true}`. Templates
   come from the scraper's own copy of `urlpolicy.SHOP_TEMPLATES` (same module, same checkout),
-  so only the ledger travels. The body cap (`urlpolicy.REQUEST_MAX_BYTES`, 64 KiB) rises to
-  4 MiB (`urlpolicy.POLICY_REQUEST_MAX_BYTES`) for these three endpoints only. The broker also
-  caps the serialized policy at what the rest of the forwarded body, measured, leaves of that
-  4 MiB (`scraper_proxy._with_nav_policy`; a fixed reserve would not hold, since an accepted
-  256 KiB act body can triple when re-serialized), keeping the request's own URLs and then the newest ledger URLs: 20 000
+  so only the ledger travels. The gated routes take bodies up to 4 MiB
+  (`scraper/urlpolicy.py:POLICY_REQUEST_MAX_BYTES`, a protocol constant of the route, never
+  read from the scraper); every other route keeps 64 KiB (`urlpolicy.REQUEST_MAX_BYTES`). The
+  broker caps the serialized policy at what the rest of the forwarded body, measured, leaves of
+  that 4 MiB (`broker/scraper_proxy.py:_nav_policy`; a fixed reserve would not hold, since an
+  accepted 256 KiB act body can triple when re-serialized), keeping the request's own URLs and
+  then the newest ledger URLs: 20 000
   shop links of ~230 B would otherwise be ~4.6 MB, and every open/act/intercept for the rest of
   the run would be refused on the header (a connection reset the broker saw as "scraper
   unavailable"). Dropping the oldest fails closed.
-  - **Which requests are gated:** a request carrying the `nav_policy` key (any value; a
-    malformed one is an empty policy, fail closed) gets the nav gate. A request without the key
-    is legacy and gets none, exactly main's behaviour (§12.4). `run_id` is not the marker: a
-    current shim on the legacy path sends one too. The key's absence is not forgeable where it
-    matters: in the `broker-only` era the guest has neither the scraper bearer nor the `:8123`
-    route, so the broker, which sends the key on every open/act/intercept whatever it believes
-    about the scraper (§12.4, R11), is the scraper's only client. In the
-    `legacy-ok` era a guest can reach the scraper directly with the bearer and omit the key,
-    but it can equally call `/render` on any URL there, so the nav gate is not that era's
-    boundary (§12.4; `scripts/run-agent.sh` names the same exposure). A session is gated or not
-    from its open on; an `act` without the key keeps the last snapshot.
+  - **Which requests are gated:** every request on a gated route. The route requires
+    `nav_policy`, an object (anything else is `400 nav_policy is required`, and nothing runs),
+    so a gated route never runs a request ungated. The legacy routes (`/intercept`,
+    `/session/open`, `/session/<sid>/act`) are main's protocol for the shims of runs older than
+    the roll: no gate, a `nav_policy` in the body ignored. A scraper without the gated routes
+    (main) answers them 404 with no `X-Scraper-Boot` header, which every reply of this
+    scraper carries, so the broker cannot mistake one for the other (§12.4). In the
+    `legacy-ok` era a guest can reach the scraper directly with the bearer and use the legacy
+    routes, but it can equally call `/render` on any URL there, so the nav gate is not that
+    era's boundary (§12.4; `scripts/run-agent.sh` names the same exposure). A session is gated
+    or not from its open on; an `act` on a legacy route keeps the last snapshot.
   - The session stores the latest snapshot. Each `act` replaces it before running actions, so
     links harvested from the previous observation are allowed on the next click.
   - The broker cannot be asked: #308 stops the scraper from opening connections to
@@ -728,7 +731,7 @@ it were already bounded at the broker (§3.5).
   request names. An unbound session has no run of its own, so there the request's `run_id`
   is the key — and it is required on this one op, since `/artifacts/<32 hex>` cannot express
   the empty key.
-- `MAX_SESSIONS` (`sessions.py:25`) becomes per run (2 per run, 4 global) so concurrent runs
+- `scraper/sessions.py:MAX_SESSIONS` becomes per run (2 per run, 4 global) so concurrent runs
   cannot starve each other.
   **Recorded trade-off (review round 8, kept):** the scraper apportions sessions by the
   request's `run_id`, and it cannot tell the broker from a direct caller: both present the one
@@ -739,13 +742,13 @@ it were already bounded at the broker (§3.5).
   ends with the era, when nixos-B removes the guest's `:8123` route.
 - Run end: the broker's `DELETE /admin/runs` closes the run's sessions. The scraper's idle TTL
   sweep stays as a backstop.
-- Artifact pull is unchanged: the host MCP's `artifact_gate.py:41,61` calls
+- Artifact pull is unchanged: the host MCP's `mcp_server/artifact_gate.py:fetch_artifacts` calls
   `127.0.0.1:8123/artifacts/<run_id>` with the host-side token.
 
 ### 4.4 Shim side
 
 `render_shim.py`:
-- drops `TOKEN_FILE`, `_load_token` and the `10.0.2.2:8123` URLs (`:25-35`, `:70`, `:83`);
+- drops `TOKEN_FILE`, `_load_token` and the `10.0.2.2:8123` URLs (`agent/shims/render_shim.py:TOKEN_FILE`, `agent/shims/render_shim.py:_load_token`);
 - posts to `$RESEARCH_BROKER_URL/v1/scraper/...` with the run token;
 - never sends `run_id` **on the broker path** — the broker derives the run from the token, so a
   shim-supplied one would be an unbound claim about whose budget to spend. On the legacy path
@@ -989,7 +992,7 @@ bandit already includes `broker/` and semgrep already scans `.`, so no CI path c
   asserted from the constants in all three components (§2.3).
 - **Drift tests:**
   - every `https://` literal in `agent/CLAUDE.md`, `agent/AGENTS.md`, `DEPTH_GUIDANCE` and
-    every shim tool description (including `render_shim.py:233`) passes `check()` against an
+    every shim tool description (including `agent/shims/render_shim.py:TOOLS`) passes `check()` against an
     empty ledger after `<query>` → `test`, or is listed in `DOC_ONLY_URLS` with a reason;
   - every `SHOP_TEMPLATES` row appears in the Shopping table;
   - every budget number the prompt quotes (for example "25 requests per marketplace per run",
@@ -1326,16 +1329,16 @@ its terminal drain (§12.2), and the protocol choice for a new server meeting an
 | A restart stops the VM through `ExecStop=…/booted/bin/microvm-shutdown`; `install-microvm-<name>` re-links `current` on every switch; `microvm-set-booted` records `booted`. | `host/default.nix:111-146`, `:258-270`, `:292-301` | `current ≠ booted` means "a guest change is pending a restart". This is the roll trigger. |
 | nixos-config deploys itself on merge to `main` (webhook plus poll, `nixos-rebuild switch`). | nixos `modules/nixos/nixos-auto-deploy.nix:166` | A merge is a deploy; the gates sit **between merges**. |
 | ~~research-agent deploys by `git pull --ff-only` every 30 minutes.~~ **Superseded by #432** (first row). | nixos `home/jonathan-linux.nix:801` | ~~Code arrives at an arbitrary moment; everything that runs code must cope with it changing underneath (§12.4).~~ Code now arrives only with a switch, as a new store path. |
-| The host MCP server is a long-lived stdio child of each Claude session. Its `server.py`, including the inline `_GUEST_SCRIPT` and the stdin protocol, is fixed in memory until that session reconnects. | `mcp_server/server.py:1150-1171` | Old `server.py` processes can outlive the code pull by days. The new guest-side code must keep serving them (§12.4). |
-| Research admission is `_VM_SLOTS` (2) cross-process flock slots at `~/.cache/research-agent/agent.lock.<i>`. `research()` polls non-blocking for up to `_VM_LOCK_WAIT_SECS` (1800 s), then returns `research backend busy`. **Since 2026-12-03 (#52) the poll is FIFO:** waiters queue in `agent.lock.queue/`, only the head tries the slots, and the roll still takes the slot files directly (§12.3, "Fair admission"). The slot is held only around `_run_agent`; scanning and the artifact pull happen after release. | `server.py:694-698`, `:793-860`, `:1859-1870`, `:2501-2526` | Holding all slots blocks new runs without failing them, for up to 1800 s. The scraper's in-memory artifacts can still be awaiting a pull after the slot is freed. **The consequence went undrawn until 2026-11-04:** this is exactly why the T2 legacy roll can restart over a finished run's un-pulled artifacts, since the old scraper gives the roll no counter to wait on — see §12.7's legacy-roll row and §12.6 step 2's precondition. A fact can sit in this table, verified, and still have its consequence missed. |
-| On ssh rc=255, `_dial_agent` re-dials up to 2 times and waits up to 200 s for sshd. | `server.py:524-525`, `:1345-1385` | An undrained VM restart usually costs a full agent re-run, not a failure, but it is not guaranteed (a near-timeout run fails). So the drain is required, not optional. |
+| The host MCP server is a long-lived stdio child of each Claude session. Its `server.py`, including the inline guest scripts and the stdin protocol, is fixed in memory until that session reconnects. | `mcp_server/server.py:_GUEST_SCRIPT_LEGACY` | Old `server.py` processes can outlive the code pull by days. The new guest-side code must keep serving them (§12.4). |
+| Research admission is `_VM_SLOTS` (2) cross-process flock slots at `~/.cache/research-agent/agent.lock.<i>`. `research()` polls non-blocking for up to `_VM_LOCK_WAIT_SECS` (1800 s), then returns `research backend busy`. **Since 2026-12-03 (#52) the poll is FIFO:** waiters queue in `agent.lock.queue/`, only the head tries the slots, and the roll still takes the slot files directly (§12.3, "Fair admission"). The slot is held only around `_run_agent`; scanning and the artifact pull happen after release. | `mcp_server/server.py:_VM_SLOTS`, `mcp_server/server.py:_vm_lock`, `mcp_server/server.py:research` | Holding all slots blocks new runs without failing them, for up to 1800 s. The scraper's in-memory artifacts can still be awaiting a pull after the slot is freed. **The consequence went undrawn until 2026-11-04:** this is exactly why the T2 legacy roll can restart over a finished run's un-pulled artifacts, since the old scraper gives the roll no counter to wait on — see §12.7's legacy-roll row and §12.6 step 2's precondition. A fact can sit in this table, verified, and still have its consequence missed. |
+| On ssh rc=255, `_dial_agent` re-dials up to 2 times and waits up to 200 s for sshd. | `mcp_server/server.py:_SSH_RETRIES`, `mcp_server/server.py:_dial_agent` | An undrained VM restart usually costs a full agent re-run, not a failure, but it is not guaranteed (a near-timeout run fails). So the drain is required, not optional. |
 | The research-VM watchdog restarts the VM after 3 failed sshd probes, unless `/run/research-agent/active` is fresh. | nixos `research-agent-microvm-healthcheck.nix:62-110` | A drained restart must look "busy" to the watchdog, or it would fight the roll. |
 | The lane host cannot boot microVMs (no nested KVM). | nixos `tests/microvm.nix:24` | The switchover lane emulates the two VMs as NixOS test nodes (§12.5). |
-| `_secret()` resolves every secret env var → (`claude-token` only: `~/.claude/.credentials.json`) → **GNOME keyring**. | `server.py:440-457` | Removing the wrapper's env exports (nixos-B) does **not** remove the legacy key capability — the keyring still answers. The legacy branch must be env-only, and nixos-B must clear the keyed keyring entries (§12.4). |
-| ~~The broker's `save_state()` runs **after** `server_close()` has joined in-flight request threads.~~ **Fixed.** | was `broker/server.py:430-435` | A SIGKILL at `TimeoutStopSec` would have lost the entire run registry. The drain persisted *before* it started waiting as well as after, until 2026-12-14; it now persists once, after the join, and the join is bounded by the stop deadline so the write always runs (§12.2 steps 4-5). Kept here because it is why the deadline exists. |
+| `_resolve_secret()` resolves every secret env var → (`claude-token` only: `~/.claude/.credentials.json`) → **GNOME keyring**. | `mcp_server/server.py:_resolve_secret` | Removing the wrapper's env exports (nixos-B) does **not** remove the legacy key capability — the keyring still answers. The legacy branch must be env-only, and nixos-B must clear the keyed keyring entries (§12.4). |
+| ~~The broker's `save_state()` runs **after** `server_close()` has joined in-flight request threads.~~ **Fixed.** | was in `broker/server.py:serve` | A SIGKILL at `TimeoutStopSec` would have lost the entire run registry. The drain persisted *before* it started waiting as well as after, until 2026-12-14; it now persists once, after the join, and the join is bounded by the stop deadline so the write always runs (§12.2 steps 4-5). Kept here because it is why the deadline exists. |
 | `server_close()` also joined threads blocked *reading* an incomplete request, so a quiet or trickling client held the drain open indefinitely. **Fixed.** | measured: 14.1 s quiet, >30 s trickling | Anything in the research VM could stall every reload until `TimeoutStopSec` killed real in-flight work. The drain now waits only on fully-received requests and cuts the rest after a 2 s grace (§12.2). |
-| Slot files are opened `O_CREAT \| O_RDWR \| O_CLOEXEC, 0o600` by the MCP process (uid 1000). | `server.py:822` | Whoever creates a slot file first owns it. A root-run roll unit that creates one locks jonathan out with `EACCES` (§12.3). |
-| `_run_agent` — and therefore every rc=255 re-dial inside it — runs **inside** `with _vm_lock(...)`. | `server.py:1858-1860` | A re-dial can never re-enter a slot the roll has taken: the run never released it. The roll needs no hysteresis against re-dials (§12.3). |
+| Slot files are opened `O_CREAT \| O_RDWR \| O_CLOEXEC, 0o600` by the MCP process (uid 1000). | `mcp_server/server.py:_vm_enqueue` | Whoever creates a slot file first owns it. A root-run roll unit that creates one locks jonathan out with `EACCES` (§12.3). |
+| `_run_agent` — and therefore every rc=255 re-dial inside it — runs **inside** `with _vm_lock(...)`. | `mcp_server/server.py:research` | A re-dial can never re-enter a slot the roll has taken: the run never released it. The roll needs no hysteresis against re-dials (§12.3). |
 
 ### 12.1 Sequence and PR split
 
@@ -1394,7 +1397,7 @@ trigger and fingerprint (§12.3).
 | `modules/nixos/research-broker.nix` (whole file) | `397f372` | **A**, with additions §12.2 (path unit, the code-watch oneshot **including its stop step**, `ExecReload`, `TimeoutStopSec`, `StateDirectory`) |
 | *new in A:* `environment.etc."research-agent/egress-era".text = "legacy-ok"` | — | **A**. Flipped to `broker-only` in **B**. The §12.4 control. |
 | *new in A:* `systemd.tmpfiles.rules` for `agent.lock.<i>`, owner `jonathan` | — | **A**. Stops the root-run roll from creating a slot file jonathan cannot open (§12.3). |
-| *new in B:* clear the 8 keyed secrets from the GNOME keyring | — | **B**. Without it, dropping the wrapper exports leaves `_secret()`'s keyring fallback as a live key source (§12.4). |
+| *new in B:* clear the 8 keyed secrets from the GNOME keyring | — | **B**. Without it, dropping the wrapper exports leaves `_resolve_secret()`'s keyring fallback as a live key source (§12.4). |
 | `profiles/workstation/default.nix` import of `research-broker.nix` (`@@ -58,6 +58,9`) | `397f372` | **A** |
 | `profiles/workstation/default.nix` comment block (`@@ -177,6 +180,13`) and the seven `owner/group → root` hunks (tavily, euipo×2, ebay×2, tradera×2) | `397f372` | **B**. Old-code MCP processes spawned during A/S2 must still be able to read the keys. |
 | `home/research-agent-mcp.nix`: `export RESEARCH_BROKER_ADMIN=…` (+3 lines) | `397f372` | **A** (additive; new code defaults to the same path anyway) |
@@ -1615,12 +1618,16 @@ when the pull later creates the file. Add to nixos-A:
    broker enforces.** On the signal the broker fixes `stop_deadline = now + STOP_BUDGET_S`
    (360 s), the standard shutdown pattern (Go's `http.Server.Shutdown(ctx)`, a Kubernetes grace
    period). Every wait a request starts from then on ends by the deadline less
-   `STOP_REPLY_GRACE_S` (2 s): the route-slot wait (`Broker._limited`), the capability read and
-   the wait for another request's read, every scraper call, a keyed route's deadline and its
-   pacing wait, and a retirement's closes. Each is a **wall-clock** bound on the whole exchange,
-   not urllib's per-socket-operation timeout, which a peer trickling bytes could stretch without
-   limit (`scraper_proxy._DeadlineSocket`). A request still waiting at that point is answered
-   `503 broker stopping`; the reply grace lets it write that answer, and the join
+   `STOP_REPLY_GRACE_S` (2 s): the route-slot wait (`broker/server.py:Broker._limited`), a
+   capability read, every scraper call, a keyed route's deadline and its pacing wait, and a
+   retirement's closes. Each is a **wall-clock** bound on the whole exchange, not urllib's
+   per-socket-operation timeout, which a peer trickling bytes could stretch without limit
+   (`broker/scraper_proxy.py:_DeadlineSocket`). A wait only clamps; it ends with its own error.
+   The stop is named in one place: `broker/server.py:Broker.handle_vm` answers
+   `503 broker stopping` for a reply whose reason says a wait ran out (`timeout`, `busy`,
+   `scraper_down`) when the cut has come by reply time, and every other reply keeps its own
+   status. Accepted tie: an API timeout whose own full cap expires inside the reply grace is
+   answered `stopping` too. The reply grace lets the request write that answer, and the join
    (`join_requests`) then gives up at the deadline whatever is still running, logging
    `drain: abandoned n request(s)`. The final state write (step 5) follows, so it always runs.
    A wait already running at the signal ends by its own timeout, and every single one of those
@@ -1633,25 +1640,22 @@ when the pull later creates the file. Add to nixos-A:
    those two lines of `broker/config.py`, read by `overlays/source-mcp-servers.nix`.
    nixos-config#444 at `5a3645a` sets 335 s and sums route constants; both change to this
    formula before the bump that ships this code. This replaces a hand-kept sum of per-step
-   timeouts (serve-out + read grace + slot wait + capability read + longest route + writes):
-   four review rounds in a row each found a wait it missed (the act after the serve-out; the
-   slot wait, the capability read and serial closes within one run; the queue on the capability
-   lock and serial registrations within one DELETE). With the deadline enforced in code, a
-   wait added later is clamped by construction.
+   timeouts (serve-out + read grace + slot wait + longest route + writes): four review rounds
+   in a row each found a wait it missed. With the deadline enforced in code, a wait added later
+   is clamped by construction.
 
    The 360 s is a sizing choice, not a bound anything depends on: the serve-out
    (`DRAIN_RUNS_BUDGET_S`, 150 s) plus an act taken just as it ends (`DRAIN_READ_GRACE_S` 2 s,
-   `ROUTE_SLOT_WAIT_S` 35 s, the capability read 3 s, the act 165 s) and its reply grace fit, so
-   that act normally finishes instead of being cut. Two waits that used to stack are gone:
-   the capability read is single-flight (one `/health` read in flight; every request needing it
-   takes its answer, and a failure is remembered for `SCRAPER_HEALTH_FAILURE_TTL_S`, 2 s), and
-   one `DELETE /admin/runs/<id>` closes the sessions of every registration of that run id under
-   one shared close timeout (135 s, `scraper_proxy.close_all`). A reload (SIGHUP) has no
+   `ROUTE_SLOT_WAIT_S` 35 s, the act 165 s) and its reply grace fit, so that act normally
+   finishes instead of being cut. A scraper call reads no capability first (the gated route is
+   the gate, §12.4), and one `DELETE /admin/runs/<id>` closes the sessions of every
+   registration of that run id under one shared close timeout (135 s,
+   `broker/scraper_proxy.py:close_all`). A reload (SIGHUP) has no
    serve-out and runs under the same deadline, but in practice ends with its longest request
    (≈205 s plus the state write). Except for a request cut at the deadline, the broker waits for the
    scraper's answer before exiting, so **the broker's exit abandons no scraper command it sent
    in time to finish**: the scraper's own wait (150 s) and the worker budget (120 s,
-   `scraper/sessions.py:28-35`) are both inside the deadline. A command whose request was cut
+   `scraper/sessions.py:ACT_BUDGET_MS`) are both inside the deadline. A command whose request was cut
    at the deadline runs on in the scraper, as below, and the scraper's idle TTL reaps a session
    it opened. A command can still outlive the scraper's answer: that wait includes the time the command sat in
    the scraper's queue, and a command whose wait expires stays queued and runs later. An open that
@@ -1674,8 +1678,12 @@ when the pull later creates the file. Add to nixos-A:
    join, so it holds the work finished during the drain and every DELETE answered in it, and it
    is waited for no longer than `STOP_RESERVE_S` (on a thread of its own), so storage stalled
    in a write or fsync cannot hold the exit and systemd's SIGKILL cannot take the exit with it.
-6. Exit 0. The next queued connection activates the new code. It loads `runs.json`, drops
-   expired runs, deletes the file, then serves.
+6. Exit 0. The next queued connection activates the new code. Once it holds both
+   listeners, it claims `runs.json` by renaming it to `runs.claimed`, reads only the claimed
+   copy, drops expired runs, then serves (`broker/server.py:Broker.load_state`, called from
+   `broker/server.py:serve`). A start that fails on its listeners leaves the snapshot for the
+   next one; a snapshot that cannot be renamed is adopted by no one, so a later start can
+   never replay it over a revocation.
 7. Gap seen by a client: the queue wait (≤ the drain in step 4) plus Python start (< 1 s).
 
 **Every client of the broker must absorb that gap — not just the shims.**
@@ -1794,7 +1802,7 @@ Algorithm:
    `SLOTS` comes from one nix option, `researchAgent.slots`, which also sets `RESEARCH_SLOTS` in
    the MCP wrapper, so the two can never disagree.
 
-   **Slot files are created by jonathan, never by the roll.** `server.py:822` opens them
+   **Slot files are created by jonathan, never by the roll.** `mcp_server/server.py:_vm_enqueue` opens them
    `O_CREAT | O_RDWR | O_CLOEXEC, 0o600`, so whoever creates one owns it — and the roll runs as
    root. On a fresh host, after a slot-count increase, or in a new lane node, a root-created
    `agent.lock.<i>` is mode 0600 root and jonathan's `O_RDWR` open then raises `EACCES`, failing
@@ -1806,20 +1814,20 @@ Algorithm:
 
    **Research VM roll:** no hysteresis. Holding all slots is already sufficient, because
    `_run_agent` and every rc=255 re-dial inside it run *within* `with _vm_lock(...)`
-   (`server.py:1858-1860`) — a re-dial cannot re-enter a slot the roll holds, since the run that
+   (`mcp_server/server.py:research`) — a re-dial cannot re-enter a slot the roll holds, since the run that
    would re-dial never released one. The previous 60 s all-free window was guarding against a race
    that the lock structure already excludes.
 
    **Scraper roll:** the criterion is the scraper's own reported state, not a clock. `GET /health`
    reports five fields — `code`, `code_on_disk`, `stale`, `open_sessions` and `pending_artifacts`
    — and the roll waits for **`open_sessions == 0` and `pending_artifacts == 0`**. The artifact
-   pull happens after the slot is released (`server.py:2501-2526`), so slot idleness alone does not
+   pull happens after the slot is released (`mcp_server/server.py:research`), so slot idleness alone does not
    mean the scraper is safe to restart; its own queue depth does. None of the five fields may start
    the browser worker.
 
    **On cap expiry the roll releases every slot and defers.** It must never hold slots while
    waiting on the scraper, because the two timeouts collide exactly: `ARTIFACT_TTL_S` is 1800 s
-   (`scraper/sessions.py:46`) and `_VM_LOCK_WAIT_SECS` is 1800 s (`server.py:949`). A crashed run
+   (`scraper/sessions.py:ARTIFACT_TTL_S`) and `_VM_LOCK_WAIT_SECS` is 1800 s (`mcp_server/server.py:_VM_LOCK_WAIT_SECS`). A crashed run
    leaves un-pulled artifacts that only the TTL sweep clears, so a roll that kept the slots while
    waiting them out would queue research calls for precisely their lock-wait budget — and some
    would come back `research backend busy`. That is a failed call, which the zero-downtime
@@ -2103,13 +2111,12 @@ would have come back "verified" without having been tested. Run T1 before trusti
     issued (the guest is running) changes nothing: the fallback is decided before ssh only.
   - **A broker whose scraper is pre-broker** (added 2026-12-14): the skew between a pin bump and
     the scraper VM's roll, when a new guest meets main's scraper, which has no nav gate. The
-    broker reads the scraper's capability (`/health`, below) before it admits a run, and while
-    that capability says "no nav gate" it refuses the registration with
-    `503 {"error":"scraper-pre-broker"}`, the same way it refuses with `stopping`. A cached
-    "no nav gate" is read afresh before each refusal: a refused run makes no scraper call through
-    the broker, so no reply would ever drop it after the roll. An **unknown** capability (probe
-    failed, malformed) does not refuse: the routes that need the gate refuse it per call (502),
-    and refusing the run would turn a scraper outage into a search outage in `broker-only`. The
+    broker reads the scraper's `/health` before it admits a run, one bounded read, never
+    cached (`broker/scraper_proxy.py:Scraper.nav_gate`), and while it says "no nav gate" it
+    refuses the registration with `503 {"error":"scraper-pre-broker"}`, the same way it
+    refuses with `stopping`. An **unknown** capability (read failed, malformed) does not
+    refuse: a gated route runs a call under the gate or does not exist, and refusing the run
+    would turn a scraper outage into a search outage in `broker-only`. The
     MCP matches the token exactly, beside `stopping`, and takes the same fallback with its own
     reason: `mode=legacy reason=scraper-pre-broker` in the transition era (then
     `closed reason=legacy-no-keys` without keys), and after the restart grace
@@ -2119,10 +2126,11 @@ would have come back "verified" without having been tested. Run T1 before trusti
     `"scraper_capability"`, exactly one of `"broker"` (nav gate present: runs are admitted),
     `"legacy"` (pre-broker scraper: registrations get `scraper-pre-broker`) or `"unknown"`
     (`/health` unreachable, stalled, malformed, or a value outside that reading). The broker
-    names each value from its capability cache and never passes the cached field through. Health
-    takes the same bounded, single-flight read registration does, so a stalled scraper costs it at
-    most `SCRAPER_HEALTH_TIMEOUT_S` (3 s) and answers `unknown`; a cached `legacy` is read afresh
-    first, so health turns `broker` on the first read after the scraper's roll. G3 (nixos-config
+    names each value and never passes the field through. Each health makes one live read, the
+    same bounded read registration does, so a stalled scraper costs it at most
+    `SCRAPER_HEALTH_TIMEOUT_S` (3 s) and answers `unknown`, and health always reports the
+    scraper as it is now. Every read logs one line: `scraper nav-gate=present
+    policy-body-max=4194304`, `scraper nav-gate=absent` or `scraper capability=unknown`. G3 (nixos-config
     #444) requires `broker`; the switchover lane expects `legacy` before the scraper VM rolls.
     The other fields are unchanged: `status`, `active_runs`, `code`, `code_root`.
   - A probe that gets ssh rc 255 (or times out) is a transport failure and follows the dial's own
@@ -2199,7 +2207,7 @@ would have come back "verified" without having been tested. Run T1 before trusti
 
   The lane assertion for the wrong-order sub-run (§12.5 T6) changes with it: code⁻¹ before B⁻¹ now
   reads `mode=closed reason=guest-pre-broker era=broker-only` once the research VM has rolled back,
-  where it used to read `reason=no-protocol-marker` (nixos-A `tests/egress-switchover/script.py:553`).
+  where it used to read `reason=no-protocol-marker` (nixos-A `tests/egress-switchover/script.py`).
   - Every dial logs `mode=broker|legacy|closed reason=… era=<value|absent>`. `mode=closed` is a
     refused dial: nothing was dialled and no secret was read. §12.5's assertions use these exact
     tokens — do not write `era=yes|no` anywhere.
@@ -2244,9 +2252,9 @@ would have come back "verified" without having been tested. Run T1 before trusti
   doing that first.
 
 - **The legacy branch reads keys from `os.environ` only — never `_keyring_lookup`.**
-  `mcp_server/server.py:440-457` resolves every secret env → (`claude-token`: credentials.json) →
+  `mcp_server/server.py:_resolve_secret` resolves every secret env → (`claude-token`: credentials.json) →
   **GNOME keyring**. So "legacy needed without keys → fail closed" is unreachable as long as the
-  legacy branch goes through `_secret()`: after nixos-B drops the wrapper's key exports, a legacy
+  legacy branch goes through `_resolve_secret()`: after nixos-B drops the wrapper's key exports, a legacy
   dial would still resolve `exa-api-key` and `tavily-api-key` from the keyring and ship them into
   the guest. Dropping the env exports would not have removed the capability at all. The dual-mode
   PR therefore gives the legacy branch its own env-only resolver, so that nixos-B's contract step
@@ -2299,9 +2307,9 @@ would have come back "verified" without having been tested. Run T1 before trusti
   Pinned by `tests/test_run_agent_jail.py::test_the_jail_binds_a_per_run_snapshot_of_agent_not_the_live_tree`
   and `::test_each_run_snapshots_the_agent_tree_separately`.
 - **Scraper (new):**
-  - accepts broker requests (with `run_id`, `nav_policy`) and legacy requests (no `nav_policy`
-    key: no nav gate, exactly today's behaviour on `/render`, `/intercept` and sessions; the key,
-    not `run_id`, is the marker, see §4.1 `sessions.nav_policy_of`);
+  - serves broker requests on the gated routes (`run_id`, a required `nav_policy`) and legacy
+    requests on main's routes (no nav gate, exactly today's behaviour on `/render`,
+    `/intercept` and sessions; the route, not `run_id`, is the marker, see §4.1);
   - **`run_id` binds a session when it is given, and is optional on the legacy path until
     PR 4.** `_do_session_open` and `_do_session_op` (`scraper/server.py`) validate it whenever
     it is present — a malformed one, empty string included, is still 400 `bad run_id` — but a
@@ -2370,42 +2378,26 @@ would have come back "verified" without having been tested. Run T1 before trusti
     sessions, which refuse both another run and an unnamed caller — and is absolute under
     `contract`, where there is no route to open an unbound session at all.
   - broker → old scraper works too, minus the nav gate and binding until the scraper roll.
-    *Amended 2026-12-02 (R10):* "ignores the new fields" was not enough. Main's scraper caps
-    **every** body at 64 KiB, and a broker sizing `nav_policy` against the new 4 MiB cap broke
-    every open/act/intercept once a run's ledger passed ~300 URLs (400 `bad length`), which is
-    downtime in the skew window between a pin bump and the scraper VM's roll (up to 600 s plus
-    retries, in either order). So the scraper now advertises a closed capability on `/health`:
-    `nav_gate: true`, `policy_body_max_bytes: <int>` and `boot_id` (32 hex), with `boot_id` also
-    sent as `X-Scraper-Boot` on every reply. The broker (`scraper_proxy.Scraper.capability`)
-    reads it once per scraper incarnation, with a 3 s timeout
-    (`config.SCRAPER_HEALTH_TIMEOUT_S`). It reads it again when a reply names another boot, or
-    none, and after a connection failure. Then:
-    - **New scraper:** the policy is sized to the cap the scraper advertises (§4.1).
-    - **Old scraper** (no capability fields): a `nav_policy` trimmed so the whole body fits
-      main's 64 KiB, by the same exact-room sizing. Main's real Handler ignores the key on open,
-      act and intercept: all three were checked at 200 with ~65 KB bodies. A body with no room
-      left for even an empty policy is refused at the broker as `request too large for the
-      scraper`. Log: `scraper nav-gate=absent`.
-    - *Amended R11:* the key goes on **every** open/act/intercept, whatever capability is cached.
-      An earlier version sent none to an old scraper. When the scraper then rolled forward with
-      no call in between, the cache was still stale, so the first open or intercept reached the
-      NEW scraper without the key. That scraper read it as legacy and left the session ungated
-      for life. The cache is still dropped only when a reply arrives naming another boot, so one
-      call can still go out on a stale capability. Now that call carries a trimmed policy:
-      against the new scraper that is a smaller snapshot, which fails closed. Against main, a
-      stale "new" cache sizes the policy to the new scraper's cap, and the reply (naming no
-      boot) drops the cache. *Corrected in review round 8:* that call is not always a 400. An
-      open, act or intercept whose body still fits main's 64 KiB is **served, without the
-      gate** (main has none, and ignores the key); only a larger body costs one 400. This is
-      the skew window's exposure below, reached one call early, not a new one.
-    - **Unknown** (probe failed, or fields malformed): 502 `scraper unavailable`. The broker
-      never guesses: guessing "new" risks a 4 MiB body to a 64 KiB scraper, and guessing "old"
-      risks dropping the gate of a scraper that has one. Log: `scraper capability=unknown`.
+    *Amended 2026-12-14 (review round 8):* the broker no longer reads, caches or sizes against
+    the scraper's capability per call. Main's scraper caps every body at 64 KiB and has no nav
+    gate; the broker sends every open, act and intercept to the gated routes, which main does
+    not have. Then:
+    - **Scraper with the gate:** the gated route runs the call under the gate. No cache, so no
+      stale reading can send it anywhere else.
+    - **Main's scraper:** it answers the gated route 404 with no `X-Scraper-Boot` header, before
+      reading the body, and runs nothing. The broker reads that answer even when main resets
+      the connection while a large body is still going out. It then sends the call once more on
+      the legacy route without `nav_policy`, inside the same timeout and charged once
+      (`broker/scraper_proxy.py:Scraper.send_for_run`), and logs
+      `run=<id> scraper has no gated routes: <path> sent ungated`. That is the recorded
+      trade-off: an admitted run may be served by a legacy scraper (a rollback under a running
+      run), with today's exposure. A body over main's 64 KiB gets main's own `400 bad length`.
+    - A 404 that names a boot is the gated scraper's own answer and is never resent.
 
     **The skew window therefore works, but with no nav gate** (the same exposure as main, which
     has none). *Amended 2026-12-14:* a NEW run is no longer admitted in broker mode in that window
     (`scraper-pre-broker`, above); it takes legacy. What follows still holds for a run registered
-    before the scraper went back to main's code, and is what the old-scraper sizing is kept for. The nixos roll orders the research VM's *roll* after the scraper's, which keeps
+    before the scraper went back to main's code, and is what the legacy resend is kept for. The nixos roll orders the research VM's *roll* after the scraper's, which keeps
     the window short in the common case, but it does not close it: any other start of the
     research VM (its healthcheck watchdog, `Restart=always`, an operator restart, a host boot)
     boots the new guest whatever the scraper runs. The broker tolerates that skew by design, and
@@ -2426,7 +2418,7 @@ would have come back "verified" without having been tested. Run T1 before trusti
 | ~~S1′ research-agent merged **before** A deploys (wrong order)~~ **Removed in design (2026-12-01):** a research-agent merge deploys nothing, and bump 1 and nixos-A are merges into one nixos-config history in a fixed order (§12.1). The degrade-safe behaviour below still holds in code if a bump ever did land first (no socket → `legacy/no-broker`), but there is no longer a deploy path that reaches it by accident, and T2c is retired with it (§12.5). | legacy ✓ (new `run-agent.sh` legacy branch) | **legacy** ✓ (`egress-era` absent → transition era; keys from env) | n/a | **Recommended handling: degrade safely**, not "refuse fast". It equals today's exposure, never more: keys are in the VM only for runs that would have had them anyway. Refusing fast would violate zero downtime. This is why the era file carries a *value* rather than being present-or-absent — see §12.4. A deploy-order check still runs: the G1 gate must pass before the research-agent merge, and `mode=legacy reason=no-broker` after G1 is an alert. **This row is also why the `_SECRET_ENV` trim moves to PR 4** (§12.1): the legacy branch here needs all 8 keys resolvable from env, and it is env-only by §12.4. |
 | S2 after research-agent pull — **store-pinned: after pin bump 1** | legacy ✓ (new guest code, legacy branch) | broker ✓ — **on a guest that has rolled**; on a not-yet-rolled guest `legacy reason=guest-pre-broker` ✓ | scraper: old until its roll, new after; both serve both | Store-pinned: the broker sockets start with the switch, both VMs roll, all drained; a later bump is a broker reload (handover). |
 | S3 contract gate | must be **zero** alive | broker ✓ | | see G3 |
-| S4 after B | ✗ **would fail**: no keyed hosts, no `:8123` (excluded by G3) | broker ✓, or fail closed. **Legacy is impossible because `egress-era` = `broker-only`** — not merely because the wrapper stopped exporting keys. Key absence alone would not have sufficed: `_secret()` falls back to the GNOME keyring (`server.py:440-457`), so a legacy dial could still have resolved `exa-api-key` and `tavily-api-key`. B clears those keyring entries too. | | The research VM rolls, drained. |
+| S4 after B | ✗ **would fail**: no keyed hosts, no `:8123` (excluded by G3) | broker ✓, or fail closed. **Legacy is impossible because `egress-era` = `broker-only`** — not merely because the wrapper stopped exporting keys. Key absence alone would not have sufficed: `_resolve_secret()` falls back to the GNOME keyring (`mcp_server/server.py:_resolve_secret`), so a legacy dial could still have resolved `exa-api-key` and `tavily-api-key`. B clears those keyring entries too. | | The research VM rolls, drained. |
 | S5 after cleanup | — | broker ✓ | | |
 
 **New server, old guest** (store-pinned, every bump): legacy while the era permits it, closed
@@ -2715,7 +2707,7 @@ than the lane can make. Recorded 2026-11-04 from the lane's own construction:
    notion of "current". **Treat any green run older than the latest `main` commit as
    provisional.**
 14. **G3's per-process marker is written by the harness, so the gate's own write path is
-   untested.** `loadgen.py:66-67` calls `mcp_marker.write()` itself, duplicating the two lines
+   untested.** nixos-A's lane `loadgen.py` (`main`) calls `mcp_marker.write()` itself, duplicating the two lines
    `server.main()` runs at startup. The lane therefore proves that *given* a marker, G3 reads it
    correctly — and would stay green if `main()` stopped writing one at all, which is the failure
    that would make G3 pass vacuously on a real host and let nixos-B merge over a live legacy
@@ -2857,9 +2849,9 @@ switched-to code).
 |---|---|---|---|
 | 0 | #308 deployed; lane `vm-egress-switchover` green on the A PR; start the probe. | 30 min of clean probe at S0. **G0, added 2026-11-05: re-pin and re-run the lane immediately before this step.** Both flake inputs decay silently and nothing turns red when they do — `research-agent-old` must equal research-agent `main` HEAD, and `research-agent-new` must equal the **exact merge candidate** of step 2. Found by the second nixos-A review: `research-agent-old` was pinned at `e92646e` (PR #40) while `main` had moved 22 commits to `2cdb188`, including `e142756`, which moved all eight keys out of `bwrap` argv into inherited exports — so every old-code step was replaying a host that no longer exists. The new side decays the same way and was measured doing it: pinning `6afe86f` vs `c00831b` gives different lane drvPaths (`s6cf89qg…` / `y7hw9gg6…`), so a stale pin keeps passing against code that is not what gets merged. A flake assertion cannot catch either, since neither input has a local notion of "current" — hence a runbook gate. **Merge #41 as a merge commit, not a squash**, or the pinned sha stops being fetchable once the branch is deleted and the lane becomes unreproducible. | — |
 | 1 | Merge **nixos-A** (auto-deploys). | **G1:** `research-vm-roll@research-agent` finished (`booted == current`; journal shows "idle window → restart → ready"); guest `nft list ruleset` has both `:8123` and `:8124`; the broker units are not there yet: `systemctl show research-broker.socket research-broker-admin.socket research-broker.service -p LoadState` prints `LoadState=not-found` three times, since they arrive with pin bump 1 (§12.1). (Corrected 2026-12-11, review round 5: this gate asked for `ConditionResult` = `no`, which systemd also answers for a unit that does not exist, so it passed vacuously, and for the `.path` units, which were removed in design, §12.2.) Probe clean; one real normal research call ok. | Revert A on `main` (auto-deploys). The broker units disappear (they were inert). **A⁻¹ is NOT drained — corrected 2026-11-03, measured in the lane.** Reverting A removes the roll units themselves, so nothing is left to drain with, and `microvm@research-agent` goes back to `restartIfChanged=true`, so `switch-to-configuration` restarts it immediately and kills any in-flight run. Drain by hand before reverting: stop accepting new calls and wait for `_vm_lock` to go free (≤ the 165 s route bound, not the 1800 s lock wait), then revert. The earlier claim that "the roll restarts the VM drained back to base" was false — the roll cannot drain its own removal. |
-| 2 | **Store-pinned: this row is pin bump 1, after the inert research-agent merge (see the substitutions above).** **Precondition, added 2026-11-04, corrected 2026-12-10: no research call in flight.** This is the gate against the T2 legacy roll dropping a run's artifacts: the roll holds every slot, but `_vm_lock` covers only `_run_agent`, so the scan and the artifact pull (`_scan_and_deliver` → `gate_artifacts` → `fetch_artifacts`) happen after the slot is released, and the old scraper reports no counters for the roll to wait on (§12.7). The host shows nothing for that window. The `reports/<report_id>.md` placeholder is touched before the jail runs (`mcp_server/server.py:2859`) and unlinked as soon as the agent's output is read (`:2987`), before `_scan_and_deliver` starts; the delivered report is written only after the pull. The code on `main` before this branch does the same, and that is the code every MCP process runs before the bump. The check this step used to name, no zero-length `<report_id>.md`, therefore passed through every scan. So drain by hand, as for A⁻¹: start no new research call, and wait until every call already started has returned in its pane (`research` returns only after `_scan_and_deliver`, so a returned call has pulled its artifacts). Order (substitution 1): merge **research-agent** (deploys nothing); drain; merge **pin bump 1**; hold the drain until **that bump's own** scraper-VM roll has finished, i.e. `readlink current == readlink booted` on the scraper VM after the bump's switch (G2's roll item, substitution 2); then release the drain and run G2. A `ready` from before the bump, step 1's included, does not release it. Neither does waiting for all of G2: G2's §8.4 workflow checks are research calls, so they can only run once the drain is released. (Corrected 2026-12-10, review round 4: this cell used to say "Hold that until the scraper roll reports `ready`. Then: merge research-agent", which released the drain before the only change that rolls anything.) | **G2:** both broker sockets loaded and active (`systemctl show research-broker.socket research-broker-admin.socket -p LoadState -p ActiveState` = `loaded` / `active` for each); `curl --unix-socket /run/research-broker/admin.sock …/admin/health` has the code hash = the checkout hash; the scraper roll finished (`/health` hash = checkout); `server.log` (new path, see "Where `server.log` lives" above) shows `mode=broker era=legacy-ok` for new processes; **legacy dials are attributed by PID, not by their own log line** — pre-pull `server.py` has no `mode=` logging, so the check is "every `mcp_server.server` PID lacking the `/run/user/1000/research-agent-mcp/<pid>` marker is a pre-pull PID" (the same marker G3 uses), cross-checked against the guest-side protocol record `run-agent.sh` writes; probe clean on **both** paths; §8.4 workflow checks pass; the broker canary (`?k=probe` refused) holds. | **G2⁻¹ first, and it has two halves. (a) Added 2026-11-05: `active_runs == 0` on the broker's `/admin/health` before the revert lands.** A broker-token run in flight at code⁻¹ is dropped — the broker now serves the registry out on a terminal stop (`DRAIN_RUNS_BUDGET_S`, 150 s) and logs `DROPPING n run(s)` if it cannot, but a long research call outlasts any budget, so the gate is the real answer and the drain is the net. Watch for `terminal stop: runs drained` in the journal; `DROPPING` means a user lost a report. **(b) Added 2026-11-04: no MCP process spawned during the `broker-only` era may still be alive.** Such a process has only `EXA_API_KEY` of the eight in its environment: B dropped the other seven exports and keeps that one (§5.3 item 3), and B⁻¹ only affects new spawns. When code⁻¹ removes the protocol marker it falls to `legacy/no-protocol-marker`, and `_attempt_payload` admits legacy when any of the eight is set (§12.4), so it runs **legacy with Exa alone**: Tavily, EUIPO, eBay and Tradera answer "not configured" for the rest of that session, a degraded report rather than an error. A process with no Exa export either (the lane's keyless MCP) gets `closed/legacy-no-keys` → `research-broker unavailable` instead. (Corrected 2026-12-11, review round 5: this cell gave only the closed outcome.) Degraded or closed, it is not what the rollback promises, so drain those panes first. **Identify them by environment, not by the marker**: `/run/user/1000/research-agent-mcp/<pid>` records only the process's start ticks, never the era. A live `mcp_server.server` PID is a `broker-only`-era spawn when none of the seven exports B dropped is set in its environment, i.e. `tr '\0' '\n' < /proc/<pid>/environ \| grep -cE '^(TAVILY_API_KEY\|EUIPO_CLIENT_ID\|EUIPO_CLIENT_SECRET\|EBAY_CLIENT_ID\|EBAY_CLIENT_SECRET\|TRADERA_APP_ID\|TRADERA_APP_KEY)=.'` prints `0` (it prints a count, never a value). A spawn from before B or after B⁻¹ has all seven, since all eight are provisioned (§5.3 item 2). See §12.7. Then: revert the merge on `main` (cron pulls). New in-memory servers see the protocol marker gone and `egress-era` = `legacy-ok` → legacy mode — **with keys exported only if the process predates B or postdates B⁻¹**; that is what G2⁻¹ is for, and this cell used to claim "keys still exported ✓" unconditionally. The code-watch oneshot sees `broker/` vanish and **explicitly stops** the sockets and the service, draining under the same `TimeoutStopSec` (§12.2 step 4). *Not* `ConditionPathExists` — that is evaluated only on start, so nothing would have stopped already-active sockets. The scraper roll reloads old scraper code once `/health` reports idle. |
+| 2 | **Store-pinned: this row is pin bump 1, after the inert research-agent merge (see the substitutions above).** **Precondition, added 2026-11-04, corrected 2026-12-10: no research call in flight.** This is the gate against the T2 legacy roll dropping a run's artifacts: the roll holds every slot, but `_vm_lock` covers only `_run_agent`, so the scan and the artifact pull (`_scan_and_deliver` → `gate_artifacts` → `fetch_artifacts`) happen after the slot is released, and the old scraper reports no counters for the roll to wait on (§12.7). The host shows nothing for that window. The `reports/<report_id>.md` placeholder is touched before the jail runs (`mcp_server/server.py:research`) and unlinked as soon as the agent's output is read (same function), before `_scan_and_deliver` starts; the delivered report is written only after the pull. The code on `main` before this branch does the same, and that is the code every MCP process runs before the bump. The check this step used to name, no zero-length `<report_id>.md`, therefore passed through every scan. So drain by hand, as for A⁻¹: start no new research call, and wait until every call already started has returned in its pane (`research` returns only after `_scan_and_deliver`, so a returned call has pulled its artifacts). Order (substitution 1): merge **research-agent** (deploys nothing); drain; merge **pin bump 1**; hold the drain until **that bump's own** scraper-VM roll has finished, i.e. `readlink current == readlink booted` on the scraper VM after the bump's switch (G2's roll item, substitution 2); then release the drain and run G2. A `ready` from before the bump, step 1's included, does not release it. Neither does waiting for all of G2: G2's §8.4 workflow checks are research calls, so they can only run once the drain is released. (Corrected 2026-12-10, review round 4: this cell used to say "Hold that until the scraper roll reports `ready`. Then: merge research-agent", which released the drain before the only change that rolls anything.) | **G2:** both broker sockets loaded and active (`systemctl show research-broker.socket research-broker-admin.socket -p LoadState -p ActiveState` = `loaded` / `active` for each); `curl --unix-socket /run/research-broker/admin.sock …/admin/health` has the code hash = the checkout hash; the scraper roll finished (`/health` hash = checkout); `server.log` (new path, see "Where `server.log` lives" above) shows `mode=broker era=legacy-ok` for new processes; **legacy dials are attributed by PID, not by their own log line** — pre-pull `server.py` has no `mode=` logging, so the check is "every `mcp_server.server` PID lacking the `/run/user/1000/research-agent-mcp/<pid>` marker is a pre-pull PID" (the same marker G3 uses), cross-checked against the guest-side protocol record `run-agent.sh` writes; probe clean on **both** paths; §8.4 workflow checks pass; the broker canary (`?k=probe` refused) holds. | **G2⁻¹ first, and it has two halves. (a) Added 2026-11-05: `active_runs == 0` on the broker's `/admin/health` before the revert lands.** A broker-token run in flight at code⁻¹ is dropped — the broker now serves the registry out on a terminal stop (`DRAIN_RUNS_BUDGET_S`, 150 s) and logs `DROPPING n run(s)` if it cannot, but a long research call outlasts any budget, so the gate is the real answer and the drain is the net. Watch for `terminal stop: runs drained` in the journal; `DROPPING` means a user lost a report. **(b) Added 2026-11-04: no MCP process spawned during the `broker-only` era may still be alive.** Such a process has only `EXA_API_KEY` of the eight in its environment: B dropped the other seven exports and keeps that one (§5.3 item 3), and B⁻¹ only affects new spawns. When code⁻¹ removes the protocol marker it falls to `legacy/no-protocol-marker`, and `_attempt_payload` admits legacy when any of the eight is set (§12.4), so it runs **legacy with Exa alone**: Tavily, EUIPO, eBay and Tradera answer "not configured" for the rest of that session, a degraded report rather than an error. A process with no Exa export either (the lane's keyless MCP) gets `closed/legacy-no-keys` → `research-broker unavailable` instead. (Corrected 2026-12-11, review round 5: this cell gave only the closed outcome.) Degraded or closed, it is not what the rollback promises, so drain those panes first. **Identify them by environment, not by the marker**: `/run/user/1000/research-agent-mcp/<pid>` records only the process's start ticks, never the era. A live `mcp_server.server` PID is a `broker-only`-era spawn when none of the seven exports B dropped is set in its environment, i.e. `tr '\0' '\n' < /proc/<pid>/environ \| grep -cE '^(TAVILY_API_KEY\|EUIPO_CLIENT_ID\|EUIPO_CLIENT_SECRET\|EBAY_CLIENT_ID\|EBAY_CLIENT_SECRET\|TRADERA_APP_ID\|TRADERA_APP_KEY)=.'` prints `0` (it prints a count, never a value). A spawn from before B or after B⁻¹ has all seven, since all eight are provisioned (§5.3 item 2). See §12.7. Then: revert the merge on `main` (cron pulls). New in-memory servers see the protocol marker gone and `egress-era` = `legacy-ok` → legacy mode — **with keys exported only if the process predates B or postdates B⁻¹**; that is what G2⁻¹ is for, and this cell used to claim "keys still exported ✓" unconditionally. The code-watch oneshot sees `broker/` vanish and **explicitly stops** the sockets and the service, draining under the same `TimeoutStopSec` (§12.2 step 4). *Not* `ConditionPathExists` — that is evaluated only on start, so nothing would have stopped already-active sockets. The scraper roll reloads old scraper code once `/health` reports idle. |
 | 3 | Wait for old MCP processes to end (sessions close or `/mcp` reconnect naturally). | **G3:** `research-mcp-protocheck` (new, in nixos-A): every live `mcp_server.server` PID has a `/run/user/1000/research-agent-mcp/<pid>` marker written by new `server.py` at start, **and** `server.log` plus its logrotate rotations (`~/.local/state/research-agent/server.log{,.1..9}`, see "Where `server.log` lives" above) have zero `mode=legacy` dials for 24 h. Lane green on the B PR (pins bumped). | Nothing to roll back. |
-| 4 | Merge **nixos-B**. | **G4:** roll finished into the contract guest; the §8.3 in-VM key canary (A4) is clean; `getent ahostsv4 api.exa.ai` fails in the guest; `:8123` refused from the guest; `/etc/scraper` absent; probe broker path clean (the legacy probe path is retired at this step and expected to fail, so it is excluded); real calls ok. **Plus no legacy dial across the flip** (added in review round 8): zero `mode=legacy` dial lines in `server.log` from the G3 check through the end of the B switch. B changes only the environment of new spawns and keeps `EXA_API_KEY` exported, so an attempt decided legacy before the flip still ships its process's keys (§12.4, "Remaining window"); quiescence across the switch is what closes that, and the nixos switchover lane asserts it. **Plus the keyring clear, which nothing else verifies** (added 2026-11-04): for each of the 8 keyed secrets — `exa-api-key`, `tavily-api-key`, `euipo-client-id`, `euipo-client-secret`, `ebay-client-id`, `ebay-client-secret`, `tradera-app-id`, `tradera-app-key` — `secret-tool lookup app research-agent key <name>` must exit non-zero and print nothing, run as jonathan in his session bus. `claude-token` and `codex-auth-json` must still resolve: they are not keyed secrets and the agent still needs them. This check lives here because it cannot live anywhere else — §12.5 T5 asks for it, but the lane has no keyring, so it is **absent** there rather than stubbed (§12.5's "what a green lane does not prove", item 6). Without this line the clear is specified as load-bearing in §12.1 and §12.4, and verified by nothing: `_secret()` falls back to `_keyring_lookup` (`mcp_server/server.py:264-283`), so a keyring entry that survived B keeps the legacy key capability alive even with the wrapper exports gone and `egress-era` at `broker-only`. Checking it needs a real session keyring, which means a human at the live gate. | Revert B on `main`. The roll goes back to expand (hosts, `:8123` and share return); `egress-era` returns to `legacy-ok`; the wrapper exports keys again for new spawns and the keyring entries are restored — verify that restore with the same `secret-tool lookup`, inverted (each of the 8 must now return a value). Skipping it fails *closed*, not unsafe, but the revert then does not actually restore legacy capability, so a rollback that looks done would not be. Live new-code processes stay in broker mode ✓. **B⁻¹ must precede code⁻¹.** Reverting the code while `egress-era` is still `broker-only` leaves every new-code process fail-closed with `research-broker unavailable` until its session reconnects — correct behaviour, but downtime. The reverse-order rule below is load-bearing here, not merely tidy; T6 pins both orders. |
+| 4 | Merge **nixos-B**. | **G4:** roll finished into the contract guest; the §8.3 in-VM key canary (A4) is clean; `getent ahostsv4 api.exa.ai` fails in the guest; `:8123` refused from the guest; `/etc/scraper` absent; probe broker path clean (the legacy probe path is retired at this step and expected to fail, so it is excluded); real calls ok. **Plus no legacy dial across the flip** (added in review round 8): zero `mode=legacy` dial lines in `server.log` from the G3 check through the end of the B switch. B changes only the environment of new spawns and keeps `EXA_API_KEY` exported, so an attempt decided legacy before the flip still ships its process's keys (§12.4, "Remaining window"); quiescence across the switch is what closes that, and the nixos switchover lane asserts it. **Plus the keyring clear, which nothing else verifies** (added 2026-11-04): for each of the 8 keyed secrets — `exa-api-key`, `tavily-api-key`, `euipo-client-id`, `euipo-client-secret`, `ebay-client-id`, `ebay-client-secret`, `tradera-app-id`, `tradera-app-key` — `secret-tool lookup app research-agent key <name>` must exit non-zero and print nothing, run as jonathan in his session bus. `claude-token` and `codex-auth-json` must still resolve: they are not keyed secrets and the agent still needs them. This check lives here because it cannot live anywhere else — §12.5 T5 asks for it, but the lane has no keyring, so it is **absent** there rather than stubbed (§12.5's "what a green lane does not prove", item 6). Without this line the clear is specified as load-bearing in §12.1 and §12.4, and verified by nothing: `_resolve_secret()` falls back to `mcp_server/server.py:_keyring_lookup`, so a keyring entry that survived B keeps the legacy key capability alive even with the wrapper exports gone and `egress-era` at `broker-only`. Checking it needs a real session keyring, which means a human at the live gate. | Revert B on `main`. The roll goes back to expand (hosts, `:8123` and share return); `egress-era` returns to `legacy-ok`; the wrapper exports keys again for new spawns and the keyring entries are restored — verify that restore with the same `secret-tool lookup`, inverted (each of the 8 must now return a value). Skipping it fails *closed*, not unsafe, but the revert then does not actually restore legacy capability, so a rollback that looks done would not be. Live new-code processes stay in broker mode ✓. **B⁻¹ must precede code⁻¹.** Reverting the code while `egress-era` is still `broker-only` leaves every new-code process fail-closed with `research-broker unavailable` until its session reconnects — correct behaviour, but downtime. The reverse-order rule below is load-bearing here, not merely tidy; T6 pins both orders. |
 | 5 | Merge **cleanup**. | **G5:** the probe and real calls stay clean for 24 h; `mode=legacy` count stays 0. | Revert the cleanup (pure re-addition of unused code). |
 
 Rollback is always **reverse order** (B⁻¹ before code⁻¹ before A⁻¹). B⁻¹ and code⁻¹ are each the
@@ -2886,11 +2878,11 @@ Forward fixes stay the default; rollback is for a gate that fails without a quic
 | A scraper browse session open across a scraper roll | Sessions are VM-memory. | Cannot happen: the roll holds every slot (no run, hence no session in use) **and** waits for `/health` to report 0 sessions and 0 pending artifacts before restarting (§12.3). |
 | **Broker outage in the `broker-only` era** (crash-loop, failed reload, an operator stopping the socket) | §12.4 refuses legacy whatever the socket's state, so calls fail closed rather than silently re-opening the keyed path. | Accepted, and deliberate: this is the trade that closes the fail-open. The zero-downtime promise covers the planned switchover steps, not an unplanned broker outage. `Restart=on-failure` plus the code-watch oneshot cover the recoverable cases; T5b tests the branch. |
 | **code⁻¹ applied without B⁻¹ first** | New-code processes are fail-closed while `egress-era` is still `broker-only`, until each session reconnects. | Reverse-order rollback (B⁻¹ → code⁻¹ → A⁻¹) avoids it entirely. T6 asserts both the correct order's zero failures and the wrong order's loud failure. |
-| **code⁻¹ in the CORRECT order still fails closed for any MCP process spawned during the `broker-only` era** (the 2026-11-04 advisor finding; chain confirmed in code) | Such a process has no keys in its environment — B dropped the wrapper exports, and an environment cannot be changed after spawn. B⁻¹ restores the exports for *new* spawns only, so these processes are fine while they stay in broker mode, then code⁻¹ removes the protocol marker: `_egress_mode` returns `legacy/no-protocol-marker` (`mcp_server/server.py:637`; **store-pinned, 2026-12-01:** the guest probe returns pre-broker once the research VM has rolled back, so `legacy/guest-pre-broker` — same chain, §12.4), `_legacy_keys()` (since 2026-12-02 `_attempt_payload`) reads `os.environ` ONLY and finds nothing, so the dial becomes `closed/legacy-no-keys` (`:1545`) and raises `research-broker unavailable` until that session reconnects. MCP servers are one per pane and long-lived, so after B lands every new pane is in this state. §12.6 step 2's rollback cell said "legacy mode (keys still exported) ✓" — **true only for processes that predate B or postdate B⁻¹, and the ✓ hid that.** It fails *closed*, so it is downtime and not a leak, but the zero-downtime claim for rollback was false. **Corrected 2026-12-11 (review round 5):** in production such a process is not keyless. B keeps `EXA_API_KEY` exported (§5.3 item 3) and `_attempt_payload` admits legacy when any of the eight keys is set (§12.4), so it dials legacy with Exa alone and runs degraded (Tavily, EUIPO, eBay and Tradera answer "not configured") instead of closing. Only a process with no Exa export either, like the lane's keyless MCP below, closes `legacy-no-keys`. The gate is the same for both. | Gate code⁻¹ the way G3 gates nixos-B, in the mirror direction: no MCP process spawned under `broker-only` may still be alive. ~~The marker directory `/run/user/1000/research-agent-mcp/<pid>` already distinguishes process generations for G3 and §12.6 step 2, so the check is available~~ — **it does not (corrected 2026-12-11, review round 5)**: the marker records only a process's start ticks, which tell new code from old but not the era it was spawned in. These processes are identified by environment instead: none of the seven key exports B dropped is set (the command is in §12.6 step 2's rollback cell). A process in this state must be drained (its pane reconnects) before code⁻¹. Added to §12.6 step 2's rollback cell as **G2⁻¹**. ~~The lane cannot currently see this.~~ **The lane now proves it, 2026-11-05** (§12.5 item 8): a keyless second MCP spawned under `contract` serves in broker mode at T5, is still ok at T6a, and at T6b fails closed with exactly the predicted `mode=closed reason=legacy-no-keys era=legacy-ok`; a fresh spawn after B⁻¹ serves legacy. So this row is no longer a code-reading inference — the chain was measured end to end, in the correct rollback order, before the gate was written. |
+| **code⁻¹ in the CORRECT order still fails closed for any MCP process spawned during the `broker-only` era** (the 2026-11-04 advisor finding; chain confirmed in code) | Such a process has no keys in its environment — B dropped the wrapper exports, and an environment cannot be changed after spawn. B⁻¹ restores the exports for *new* spawns only, so these processes are fine while they stay in broker mode, then code⁻¹ removes the protocol marker: `_egress_mode` returns `legacy/no-protocol-marker` (`mcp_server/server.py:_egress_mode`; **store-pinned, 2026-12-01:** the guest probe returns pre-broker once the research VM has rolled back, so `legacy/guest-pre-broker` — same chain, §12.4), `_legacy_keys()` (since 2026-12-02 `_attempt_payload`) reads `os.environ` ONLY and finds nothing, so the dial becomes `closed/legacy-no-keys` (`mcp_server/server.py:_decide_attempt`) and raises `research-broker unavailable` until that session reconnects. MCP servers are one per pane and long-lived, so after B lands every new pane is in this state. §12.6 step 2's rollback cell said "legacy mode (keys still exported) ✓" — **true only for processes that predate B or postdate B⁻¹, and the ✓ hid that.** It fails *closed*, so it is downtime and not a leak, but the zero-downtime claim for rollback was false. **Corrected 2026-12-11 (review round 5):** in production such a process is not keyless. B keeps `EXA_API_KEY` exported (§5.3 item 3) and `_attempt_payload` admits legacy when any of the eight keys is set (§12.4), so it dials legacy with Exa alone and runs degraded (Tavily, EUIPO, eBay and Tradera answer "not configured") instead of closing. Only a process with no Exa export either, like the lane's keyless MCP below, closes `legacy-no-keys`. The gate is the same for both. | Gate code⁻¹ the way G3 gates nixos-B, in the mirror direction: no MCP process spawned under `broker-only` may still be alive. ~~The marker directory `/run/user/1000/research-agent-mcp/<pid>` already distinguishes process generations for G3 and §12.6 step 2, so the check is available~~ — **it does not (corrected 2026-12-11, review round 5)**: the marker records only a process's start ticks, which tell new code from old but not the era it was spawned in. These processes are identified by environment instead: none of the seven key exports B dropped is set (the command is in §12.6 step 2's rollback cell). A process in this state must be drained (its pane reconnects) before code⁻¹. Added to §12.6 step 2's rollback cell as **G2⁻¹**. ~~The lane cannot currently see this.~~ **The lane now proves it, 2026-11-05** (§12.5 item 8): a keyless second MCP spawned under `contract` serves in broker mode at T5, is still ok at T6a, and at T6b fails closed with exactly the predicted `mode=closed reason=legacy-no-keys era=legacy-ok`; a fresh spawn after B⁻¹ serves legacy. So this row is no longer a code-reading inference — the chain was measured end to end, in the correct rollback order, before the gate was written. |
 | **`code⁻¹` dropped every broker-token run that was in flight when the revert landed** (found 2026-11-05 by the T6b long-run step, built for exactly this; **FIXED on this branch**) | The drain joined in-flight *requests* and nothing else. A registered run is idle between calls — a 60 s browse session polls with 10 s `browse_wait`s — so an empty request queue says nothing about whether a run still needs the broker. b16's T6b measured it: the code-watch oneshot saw `broker/server.py` gone, the drain ran **4.9 s**, logged `state saved: 2 run(s)`, exited, and every later call returned `broker unavailable (infra)` with ~55 s of the session still to go; the run ended `ok: false, artifacts: 0`. §12.2 step 2's "drains under the same 210 s" was never reached — the broker left as soon as its queue emptied. Until this step existed the case was only ever hit by chance, which is why a green lane had coexisted with it. | **Fixed: on a *terminal* stop the broker keeps serving until the registry empties**, bounded by `DRAIN_RUNS_BUDGET_S = 150 s` (under `TimeoutStopSec`, then 210 s, now derived in §12.2 step 4, leaving room for the request grace, the joins and the state write). ~~"Terminal" is decided by `_successor_possible()`, which reads whether `broker/server.py` still exists: on a reload or restart the state file is a handover and systemd queues the run's next call, so waiting would only delay the new code — `test_a_restart_does_not_wait_for_runs_the_successor_will_inherit` guards that fast path.~~ **Superseded 2026-12-01 (`b5c77ef`):** under store-pinned code `broker/server.py` always exists, so that predicate always said "successor" and this drain never ran. Now every SIGTERM is terminal and only a code-change SIGHUP is a handover (§12.2); `test_a_reload_handover_does_not_wait_for_runs_the_successor_will_inherit` guards the fast path, and the terminal test keeps `broker/server.py` on disk on purpose. `app.stopping` makes `/admin/runs` return `503 stopping` meanwhile, so arrivals cannot hold the drain open, and the outcome is logged either way (`runs drained` or `DROPPING n run(s)`), because a drop here must never be inferable only from a later error. **It is a bound, not a guarantee** — a Lakera-throttled scan can outlast any budget — so the zero-downtime answer is the §12.6 gate that waits for `active_runs == 0` before code⁻¹; this is the net under it. |
 | **A stopped broker socket left its FILE behind, and the transition era read the corpse as a live broker** (the 2026-11-05 independent lane review; **FIXED on this branch**, not merely gated) | `research-broker-admin.socket` declares no `RemoveOnStop`, so systemd's default `no` applies and `/run/research-broker/admin.sock` survives every stop — an operator stop, a failed start, or the A⁻¹ revert that removes the unit from the configuration — and `/run` keeps it until reboot. `_egress_mode` tested `os.path.exists`, so a new-code process on such a host read `broker/broker-present`, committed the dial, and then took `ConnectionRefusedError` for the whole `_BROKER_CONNECT_RETRY_S` before raising `research-broker unavailable`. **That is downtime in the one era built so that legacy still works**, and it needed no wrong-order mistake to reach: stopping the socket unit for any reason was enough. The same stat also made `broker-only`'s restart grace useless, since the loop waited on a path a stale file already satisfied, then burned the connect retry inside the dial. | **Fixed: `_broker_reachable()` connects instead of statting** (one AF_UNIX connect, 1 s timeout, opens and drops — it cannot take a run slot or appear in the broker's request log). The transition era now treats "not serving" uniformly — pre-nixos-A host, stopped unit, or A⁻¹ leftovers all go legacy at once — and `broker-only` waits for an actual listener before returning `closed/broker-absent`. Regression tests: `test_a_stale_socket_file_with_no_listener_is_still_a_legacy_dial`, `test_broker_only_names_a_stale_socket_absent_rather_than_present` (both go red against the stat predicate, verified). **The lane had been hiding this with `rm -f /run/research-broker/admin.sock` before T2c** — justified there as "a fresh pre-A host has never had the admin socket", which is true of a fresh host and false of the post-A⁻¹ host T2c was supposed to represent. The lane now asserts the stale-socket case instead, as the faithful one. `RemoveOnStop` is worth adding in nixos-A as hygiene, but the gate belongs in code: a config option cannot protect a host whose config was just reverted. |
 | **The scraper's pending-artifact count never reaches zero** (sustained load, or a stuck pull) | The roll's criterion is the scraper's own queue depth, so a permanently non-idle scraper defers the roll indefinitely. | `scraperQuietSeconds` caps the wait; past it the roll reports and keeps waiting rather than restarting over un-pulled artifacts. Deferring a roll is latency; restarting on top of live artifacts would be data loss. A roll pending over 24 h notifies. **This row describes the NEW scraper only** — see the next row for the one roll that cannot do this. |
-| **The T2 legacy scraper roll can drop a finished run's artifacts, silently** (found by the 2026-11-04 advisor pass; confirmed in code) | The old scraper reports no idle counters, so the legacy branch of the roll holds every slot for `scraperQuietSeconds` and then restarts "treating as idle" (`research-vm-roll.nix:219-222`) — it cannot distinguish idle from busy. Holding every slot does **not** mean no run is still being processed: `_vm_lock` wraps only `_run_agent` (`mcp_server/server.py:2861`), and the host-side scan plus `fetch_artifacts` run **after** the slot is released. The repo's own measurement makes the window ordinary rather than exotic: under Lakera 429 throttling a scan takes minutes (~1 success per 4–5 min fleet-wide, `session-constraints.md` 2026-09-05), well past a 300 s quiet window. `fetch_artifacts` then returns `[]` "on any failure", the report is delivered without its screenshots, and **nothing reports a loss** — the call still succeeds. Note the `ARTIFACT_TTL_S` of 30 min is NOT the binding constraint; the restart is. | Gate the one legacy roll instead of guessing a quiet window: §12.6 step 2 requires no research call in flight before the bump, drained by hand. (Corrected 2026-12-10: the zero-length `reports/<id>.md` this row used to name as the observable is unlinked before the scan starts, so it never showed this window, and the host has no other trace of it.) A longer `scraperQuietSeconds` only moves the guess. The real fix — pull artifacts inside the slot, before scanning — is a change to the scanner/quarantine path and does not belong in a switchover PR; it is noted in §11 as follow-up. **The lane cannot see this** (§12.5 item 9). |
+| **The T2 legacy scraper roll can drop a finished run's artifacts, silently** (found by the 2026-11-04 advisor pass; confirmed in code) | The old scraper reports no idle counters, so the legacy branch of the roll holds every slot for `scraperQuietSeconds` and then restarts "treating as idle" (`research-vm-roll.nix:219-222`) — it cannot distinguish idle from busy. Holding every slot does **not** mean no run is still being processed: `_vm_lock` wraps only `_run_agent` (`mcp_server/server.py:research`), and the host-side scan plus `fetch_artifacts` run **after** the slot is released. The repo's own measurement makes the window ordinary rather than exotic: under Lakera 429 throttling a scan takes minutes (~1 success per 4–5 min fleet-wide, `session-constraints.md` 2026-09-05), well past a 300 s quiet window. `fetch_artifacts` then returns `[]` "on any failure", the report is delivered without its screenshots, and **nothing reports a loss** — the call still succeeds. Note the `ARTIFACT_TTL_S` of 30 min is NOT the binding constraint; the restart is. | Gate the one legacy roll instead of guessing a quiet window: §12.6 step 2 requires no research call in flight before the bump, drained by hand. (Corrected 2026-12-10: the zero-length `reports/<id>.md` this row used to name as the observable is unlinked before the scan starts, so it never showed this window, and the host has no other trace of it.) A longer `scraperQuietSeconds` only moves the guess. The real fix — pull artifacts inside the slot, before scanning — is a change to the scanner/quarantine path and does not belong in a switchover PR; it is noted in §11 as follow-up. **The lane cannot see this** (§12.5 item 9). |
 
 **Store-pinned limits (2026-12-01):**
 
@@ -2916,3 +2908,18 @@ Added by the 2026-11-03 review fold-in: era file + tmpfiles slot rules + the cod
 `microvm.vms.*` declarations (lane, ≈ +120).
 
 About 2 extra agent-days, dominated by the lane.
+
+## Appendix: Closed vocabularies
+
+Every token the broker and the MCP exchange or log as a fixed word comes from one of these sets,
+each defined in one place. `tests/test_docs_parity.py` checks each row against the cited
+symbol: a collection must hold exactly these tokens, and a function must contain each one.
+
+| # | Vocabulary | Tokens | Defined in |
+|---|---|---|---|
+| 1 | Scraper capability (registration, `/admin/health`) | `broker`, `legacy`, `unknown` | `broker/server.py:Broker._scraper_capability` |
+| 2 | Registration refusals the MCP recognises in a 503 body | `stopping`, `scraper-pre-broker` | `mcp_server/server.py:_BROKER_REFUSALS` |
+| 3 | Route reasons relabelled `stopping` at the cut | `timeout`, `busy`, `scraper_down` | `broker/server.py:_WAIT_REASONS` |
+| 4 | Upstream transport failure kinds | `timeout`, `network error`, `response too large` | `broker/upstream.py:Failure` |
+| 5 | Egress eras | `legacy-ok`, `broker-only` | `mcp_server/server.py:_EGRESS_ERAS` |
+| 6 | Scraper capability log lines (each `/health` read logs one; the first is followed by the byte cap) | `scraper nav-gate=present policy-body-max=`, `scraper nav-gate=absent`, `scraper capability=unknown` | `broker/scraper_proxy.py:Scraper.nav_gate` |
