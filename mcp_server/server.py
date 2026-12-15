@@ -285,16 +285,12 @@ def _keyring_lookup(key: str) -> str | None:
 SECRETS_CACHE: dict[str, str] = {}
 
 
+# The secrets this process resolves: the provider auth it ships to the guest
+# and the Exa key of the fast path (`_direct_exa`, a host-side call). Every
+# other third-party key lives in the egress broker only (docs/egress-broker.md).
 _SECRET_ENV = {
     "claude-token": "CLAUDE_CODE_OAUTH_TOKEN",
     "exa-api-key": "EXA_API_KEY",
-    "tavily-api-key": "TAVILY_API_KEY",
-    "euipo-client-id": "EUIPO_CLIENT_ID",
-    "euipo-client-secret": "EUIPO_CLIENT_SECRET",
-    "ebay-client-id": "EBAY_CLIENT_ID",
-    "ebay-client-secret": "EBAY_CLIENT_SECRET",
-    "tradera-app-id": "TRADERA_APP_ID",
-    "tradera-app-key": "TRADERA_APP_KEY",
 }
 
 
@@ -443,8 +439,8 @@ def _resolve_secret(name: str) -> str | None:
     file beat the env restores correctness without requiring a
     wrapper change.
 
-    All other secrets (`exa-api-key`, `tavily-api-key`) are
-    operator-managed and don't refresh; env-first is correct.
+    The other secret (`exa-api-key`) is operator-managed and doesn't
+    refresh; env-first is correct.
 
     Empty-string values ("") fall through to subsequent sources —
     operators who `export X=` typically meant "unset", not "force
@@ -472,9 +468,8 @@ def _resolve_secret(name: str) -> str | None:
 def _secrets() -> dict[str, str]:
     """Cache static tool secrets and re-read provider auth per call.
 
-    Cache scope: the long-lived secrets (`exa-api-key`,
-    `tavily-api-key`) are populated once and held in
-    `SECRETS_CACHE`. `claude-token` is re-resolved on each call —
+    Cache scope: the long-lived secret (`exa-api-key`, used only by the
+    fast path) is populated once and held in `SECRETS_CACHE`. `claude-token` is re-resolved on each call —
     Claude Code rewrites `~/.claude/.credentials.json` whenever it
     refreshes the access token (typically every 8 hours), and a
     process-lifetime cache would pin research-agent to a token that
@@ -483,14 +478,14 @@ def _secrets() -> dict[str, str]:
 
     Provider credentials never touch a new disk file inside this process. The values flow
     straight into the ssh stdin payload to the microvm and from
-    there into the agent's environment by inheritance, never argv
-    (see run-agent.sh).
+    there into the jail through a secrets file, never argv (see
+    run-agent.sh). No third-party key goes to the guest.
 
     Resolution per secret: env var (per `_SECRET_ENV`) → for
     `claude-token`, `~/.claude/.credentials.json` → GNOME keyring.
 
-    Scope: this function returns secrets needed by the *agent-side*
-    paths (`claude-token`, `codex-auth-json`, `exa-api-key`, `tavily-api-key`).
+    Scope: this function returns the provider auth (`claude-token`,
+    `codex-auth-json`) and the fast path's `exa-api-key`.
     Scanner keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) are read
     directly from `os.environ` inside `injection_scanner.honeypot`
     and don't pass through here.
@@ -509,16 +504,7 @@ def _secrets() -> dict[str, str]:
         out["codex-auth-json"] = codex_auth
     else:
         out.pop("codex-auth-json", None)
-    for name in (
-        "exa-api-key",
-        "tavily-api-key",
-        "euipo-client-id",
-        "euipo-client-secret",
-        "ebay-client-id",
-        "ebay-client-secret",
-        "tradera-app-id",
-        "tradera-app-key",
-    ):
+    for name in ("exa-api-key",):
         if name in SECRETS_CACHE:
             continue
         val = _resolve_secret(name)
@@ -1088,11 +1074,13 @@ def _direct_exa(prompt: str) -> tuple[bool, str]:
 
 # Only name parameters the guest shims actually declare, or the agent burns
 # turns on calls the schema rejects. `web_search_exa` accepts `query`,
-# `numResults` and optional `decisions` ONLY (agent/shims/exa_shim.py TOOLS)
-# and hardcodes `type: "auto"` server-side (_tool_web_search_exa) — there is no `type` or `livecrawl` knob to
-# set, and no `type='deep'` mode. The tavily shim implements `tavily_search`
-# and `tavily_extract` ONLY (agent/shims/tavily_shim.py:74,98); there is no
-# `tavily_research` or `tavily_crawl`.
+# `numResults`, `fullText` and optional `decisions` ONLY
+# (agent/shims/exa_shim.py TOOLS) and the broker sends `type: "auto"` —
+# there is no `type` or `livecrawl` knob to set, and no `type='deep'` mode.
+# The tavily shim implements `tavily_search` ONLY; there is no
+# `tavily_extract`, `tavily_research` or `tavily_crawl`. There is no URL-fetch
+# tool: pages are read via search full text or `render_page` on a URL this
+# run already saw (agent/CLAUDE.md).
 DEPTH_GUIDANCE: dict[Depth, str] = {
     "fast": (
         "Research depth: FAST. Call `mcp__exa__web_search_exa` once with "
@@ -1103,8 +1091,8 @@ DEPTH_GUIDANCE: dict[Depth, str] = {
         "Research depth: NORMAL. Decompose the prompt into 2-3 "
         "single-search-answerable sub-questions. Up to 3 "
         "`mcp__exa__web_search_exa` calls (one per sub-question) with "
-        "`numResults=8`. Fetch the top 2 most relevant URLs via "
-        "`mcp__exa__web_fetch_exa` for fuller context — load-bearing "
+        "`numResults=8`. Read the top 2 most relevant results in full with "
+        "`mcp__render__render_page` on their URLs — load-bearing "
         "claims need a fetched source, not a snippet. Cross-reference. "
         "Stop as soon as every sub-question is answered or confirmed "
         "unanswerable."
@@ -1112,11 +1100,11 @@ DEPTH_GUIDANCE: dict[Depth, str] = {
     "deep": (
         "Research depth: DEEP. Decompose into sub-questions and call "
         "`mcp__exa__web_search_exa` with `numResults=15`. Fan out to 2-3 "
-        "sub-questions. Fetch the top 5 URLs via "
-        "`mcp__exa__web_fetch_exa`. Cross-check the load-bearing claims "
-        "against a second provider with "
-        "`mcp__tavily-remote-mcp__tavily_search` and "
-        "`mcp__tavily-remote-mcp__tavily_extract`. After each round, "
+        "sub-questions. Read the top 5 results in full (`fullText: true`, "
+        "or `mcp__render__render_page` on a result URL). Cross-check the "
+        "load-bearing claims against a second provider with "
+        "`mcp__tavily-remote-mcp__tavily_search` "
+        "(`include_raw_content: true`). After each round, "
         "reflect on remaining gaps and conflicts; search only the gaps. "
         "Aim for broad coverage and explicit cross-referencing. Stop "
         "when gaps are closed or the call budget is spent."
@@ -1146,41 +1134,167 @@ CODEX_PROMPT_TEMPLATE = (
 )
 
 
-# Guest-side inline bash run by sshd inside the microvm. Reads eleven
-# null-terminated fields from stdin (claude_token, codex_auth_json, exa,
-# tavily, euipo_client_id, euipo_client_secret, ebay_client_id,
-# ebay_client_secret, tradera_app_id, tradera_app_key, prompt_body), writes the prompt
-# to a tmp file under $HOME, then exec's run-agent.sh with (uuid,
-# prompt_file). The EXIT trap cleans the tmp file even if SSH
-# disconnects mid-call.
+# The egress broker's admin socket (docs/egress-broker.md §2.4). Every ssh
+# attempt registers a run there and gets a per-run bearer token; the token is
+# the guest's only credential for the keyed APIs and the browser, and the
+# broker derives the run, its budgets and its URL ledger from it.
+_BROKER_ADMIN_DEFAULT = "/run/research-broker/admin.sock"
+# A socket unit that is restarting refuses connections (or has no socket
+# file) for a moment; ride that out, then fail closed.
+_BROKER_CONNECT_RETRY_S = 15.0
+# systemd holds the listener while the broker process restarts, so a request
+# may wait in the backlog for the new process to start: that is the read.
+_BROKER_REGISTER_TIMEOUT_S = 30.0
+# Deregistration is cleanup (the broker's TTL sweep is the backstop): it must
+# never make a finished result wait.
+_BROKER_DEREGISTER_TIMEOUT_S = 5.0
+_BROKER_REPLY_CAP = 64 * 1024
+# Room in a registration body for everything but `prompt_urls`.
+_REGISTER_BODY_RESERVE = 1024
+# The guest protocol this server speaks (the first stdin field).
+_GUEST_PROTOCOL = "broker-v1"
+# Guest exit code: the research VM runs code from before the broker.
+_GUEST_PRE_BROKER_RC = 14
+_GUEST_PRE_BROKER_ERROR = (
+    "research VM runs code from before the egress broker; an operator must "
+    "restart microvm@research-agent"
+)
+_BROKER_UNAVAILABLE_ERROR = "research-broker unavailable"
+
+
+class _BrokerUnavailable(Exception):
+    """No run could be registered: fail closed, dial nothing. The message is
+    a closed reason code for the log, never upstream text."""
+
+
+def _broker_admin_path() -> str:
+    return os.environ.get("RESEARCH_BROKER_ADMIN") or _BROKER_ADMIN_DEFAULT
+
+
+def _broker_admin(method: str, path: str, body: dict | None, *,
+                  connect_retry_s: float, read_timeout_s: float) -> dict:
+    """One HTTP request on the broker's admin socket. Returns the reply dict
+    (HTTP 200); raises _BrokerUnavailable with a closed reason otherwise."""
+    import http.client
+    import socket
+
+    sock_path = _broker_admin_path()
+    deadline = time.monotonic() + connect_retry_s
+    delay = 0.1
+    while True:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5.0)  # a local connect; only a full backlog blocks
+        try:
+            s.connect(sock_path)
+            break
+        except (FileNotFoundError, ConnectionRefusedError):
+            s.close()
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise _BrokerUnavailable("unreachable") from None
+            time.sleep(min(delay, left))
+            delay = min(delay * 2, 2.0)
+        except OSError:
+            s.close()
+            raise _BrokerUnavailable("connect") from None
+    s.settimeout(read_timeout_s)
+    conn = http.client.HTTPConnection("localhost", timeout=read_timeout_s)
+    conn.sock = s
+    try:
+        data = json.dumps(body).encode() if body is not None else None
+        conn.request(method, path, body=data,
+                     headers={"Content-Type": "application/json"} if data else {})
+        resp = conn.getresponse()
+        raw = resp.read(_BROKER_REPLY_CAP + 1)
+        status = resp.status
+    except (OSError, http.client.HTTPException):
+        raise _BrokerUnavailable("io") from None
+    finally:
+        conn.close()
+    if status != 200 or len(raw) > _BROKER_REPLY_CAP:
+        raise _BrokerUnavailable(f"status-{status}")
+    try:
+        reply = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise _BrokerUnavailable("bad-reply") from None
+    if not isinstance(reply, dict):
+        raise _BrokerUnavailable("bad-reply")
+    return reply
+
+
+def _fit_prompt_urls(urls: list[str]) -> list[str]:
+    """The prompt's URLs that fit one registration, in prompt order.
+
+    The broker refuses an admin body over MAX_ADMIN_BODY_BYTES, and the
+    prompt has no length limit. A URL left out is only not pre-ledgered: the
+    agent cannot open it until a search or a page links it (fails closed)."""
+    from broker import config as broker_config  # the limits the broker enforces
+    from scraper import urlpolicy
+
+    budget = broker_config.MAX_ADMIN_BODY_BYTES - _REGISTER_BODY_RESERVE
+    out: list[str] = []
+    size = 2  # []
+    for url in urls[:urlpolicy.MAX_URLS_PER_TEXT]:
+        size += len(json.dumps(url).encode()) + 2  # ", "
+        if size > budget:
+            break
+        out.append(url)
+    return out
+
+
+def _broker_register(report_id: str, depth: str, provider: str,
+                     prompt_urls: list[str]) -> str:
+    """POST /admin/runs for one ssh attempt; returns the run token."""
+    reply = _broker_admin("POST", "/admin/runs", {
+        "run_id": report_id, "depth": depth, "provider": provider,
+        "prompt_urls": prompt_urls, "ttl_s": AGENT_TIMEOUT + 300,
+    }, connect_retry_s=_BROKER_CONNECT_RETRY_S, read_timeout_s=_BROKER_REGISTER_TIMEOUT_S)
+    token = reply.get("token")
+    if not isinstance(token, str) or not token:
+        raise _BrokerUnavailable("bad-reply")
+    return token
+
+
+def _broker_deregister(report_id: str) -> None:
+    """DELETE /admin/runs/<id>: the token stops working and the run's
+    browser sessions close. Best effort; the broker's TTL is the backstop."""
+    try:
+        _broker_admin("DELETE", f"/admin/runs/{report_id}", None,
+                      connect_retry_s=0.0, read_timeout_s=_BROKER_DEREGISTER_TIMEOUT_S)
+    except _BrokerUnavailable as e:
+        _LOG.warning("broker deregister failed id=%s reason=%s", report_id, e)
+
+
+# Guest-side inline bash run by sshd inside the microvm.
 #
-# Field order must match the writer side in `_run_agent` exactly —
-# adding a new secret means BOTH the writer's tuple AND this script's
-# `read` sequence get the new entry in the same position.
+# The first command refuses a guest whose /workspace still holds the
+# pre-broker run-agent.sh (exit 14, before a field is read): that script
+# would run the agent with no key and no URL gate. Then five NUL-terminated
+# stdin fields: the protocol version, the claude token, the codex auth JSON,
+# the broker run token, the prompt. No third-party key exists on this path.
 #
+# The prompt reaches run-agent.sh through a pipe (process substitution), not
+# a temp file: `exec` replaces the shell, so an EXIT trap removing a temp
+# file never ran and every call left the user's prompt in the guest's home.
+# run-agent.sh reads the file exactly once, which is all a pipe allows.
+#
+# Field order must match the writer side in `_dial_agent` exactly.
 # Script is passed via `bash -c` (argv) so stdin can carry the
-# binary-safe secret fields without conflicting with the script source.
+# binary-safe fields without conflicting with the script source.
 _GUEST_SCRIPT = (
     "set -euo pipefail; "
+    "grep -q RESEARCH_GUEST_PROTOCOL /workspace/scripts/run-agent.sh || "
+    "{ echo 'guest: research VM runs pre-broker code' >&2; exit 14; }; "
+    "IFS= read -r -d '' RESEARCH_GUEST_PROTOCOL; "
+    '[ "$RESEARCH_GUEST_PROTOCOL" = broker-v1 ] || '
+    "{ echo 'guest: unknown protocol version' >&2; exit 12; }; "
     "IFS= read -r -d '' CLAUDE_CODE_OAUTH_TOKEN; "
     "IFS= read -r -d '' CODEX_AUTH_JSON; "
-    "IFS= read -r -d '' EXA_API_KEY; "
-    "IFS= read -r -d '' TAVILY_API_KEY; "
-    "IFS= read -r -d '' EUIPO_CLIENT_ID; "
-    "IFS= read -r -d '' EUIPO_CLIENT_SECRET; "
-    "IFS= read -r -d '' EBAY_CLIENT_ID; "
-    "IFS= read -r -d '' EBAY_CLIENT_SECRET; "
-    "IFS= read -r -d '' TRADERA_APP_ID; "
-    "IFS= read -r -d '' TRADERA_APP_KEY; "
+    "IFS= read -r -d '' RESEARCH_BROKER_TOKEN; "
     "IFS= read -r -d '' PROMPT_BODY; "
-    "export CLAUDE_CODE_OAUTH_TOKEN CODEX_AUTH_JSON EXA_API_KEY TAVILY_API_KEY"
-    " EUIPO_CLIENT_ID EUIPO_CLIENT_SECRET"
-    " EBAY_CLIENT_ID EBAY_CLIENT_SECRET TRADERA_APP_ID TRADERA_APP_KEY; "
-    'TMP=$(mktemp -p "$HOME" research-prompt.XXXXXX); '
-    'chmod 600 "$TMP"; '
-    "trap 'rm -f \"$TMP\"' EXIT; "
-    'printf %s "$PROMPT_BODY" > "$TMP"; '
-    'exec /workspace/scripts/run-agent.sh "$1" "$TMP"'
+    "export RESEARCH_GUEST_PROTOCOL CLAUDE_CODE_OAUTH_TOKEN CODEX_AUTH_JSON"
+    " RESEARCH_BROKER_TOKEN; "
+    'exec /workspace/scripts/run-agent.sh "$1" <(printf %s "$PROMPT_BODY")'
 )
 
 
@@ -1239,10 +1353,13 @@ def _dial_agent(
     """One ssh dial to the microvm (with rc=255 transport retry).
 
     Connects to the agent's sshd on RESEARCH_SSH_HOST:RESEARCH_SSH_PORT,
-    streams eleven null-terminated fields over stdin (ten secrets +
-    prompt body), and waits for run-agent.sh inside the VM to complete.
+    registers each attempt as a broker run, streams five null-terminated
+    fields over stdin (protocol version, provider auth, run token, prompt
+    body), waits for run-agent.sh inside the VM to complete, and
+    deregisters the run.
 
-    Returns (exit_code, combined_output).
+    Returns (exit_code, combined_output). Raises _BrokerUnavailable when no
+    run could be registered (nothing is dialled then).
     """
     if provider not in ("claude", "codex"):
         raise ValueError("unsupported research provider")
@@ -1258,31 +1375,21 @@ def _dial_agent(
         prompt=prompt,
     )
 
-    secrets = _secrets()
+    from scraper import urlpolicy  # the broker's own extractor
 
-    # Eleven null-terminated fields. Mirrors the docker-era contract but
-    # carries the prompt body as the last field — eliminates the
-    # separate docker-cp step. Order MUST match the reader in
-    # `_GUEST_SCRIPT` exactly (claude, codex auth, exa, tavily, euipo-id,
-    # euipo-secret, ebay-id, ebay-secret, tradera-id, tradera-key, prompt). Missing secrets are sent as empty strings
-    # so the wire format stays stable; downstream shims fail cleanly
-    # on auth rather than the protocol desynchronising.
-    stdin_payload = "".join(
-        s + "\0"
-        for s in (
-            secrets.get("claude-token", "") if provider == "claude" else "",
-            secrets.get("codex-auth-json", "") if provider == "codex" else "",
-            secrets.get("exa-api-key", ""),
-            secrets.get("tavily-api-key", ""),
-            secrets.get("euipo-client-id", ""),
-            secrets.get("euipo-client-secret", ""),
-            secrets.get("ebay-client-id", ""),
-            secrets.get("ebay-client-secret", ""),
-            secrets.get("tradera-app-id", ""),
-            secrets.get("tradera-app-key", ""),
-            full_prompt,
-        )
-    )
+    secrets = _secrets()
+    claude_auth = secrets.get("claude-token", "") if provider == "claude" else ""
+    codex_auth = secrets.get("codex-auth-json", "") if provider == "codex" else ""
+    # The user's prompt is the one input the model did not write: its URLs
+    # are pre-ledgered, so the agent may open them before any search.
+    prompt_urls = _fit_prompt_urls(urlpolicy.extract_prompt_urls(prompt))
+
+    def stdin_payload(token: str) -> str:
+        # Order MUST match the reader in `_GUEST_SCRIPT` exactly. Missing
+        # provider auth travels as an empty field so the wire format stays
+        # stable; the agent then fails on auth.
+        fields = (_GUEST_PROTOCOL, claude_auth, codex_auth, token, full_prompt)
+        return "".join(f + "\0" for f in fields)
 
     ssh = _ssh_settings()
     Path(ssh["known_hosts"]).parent.mkdir(parents=True, exist_ok=True)
@@ -1361,7 +1468,12 @@ def _dial_agent(
     # to retry: either the connection never established (agent never ran) or
     # the VM died mid-run (its scratch report is gone) — both mean re-running
     # the agent is correct, not double work. Non-255 rc is returned as-is.
+    #
+    # Each attempt is its own broker run: registered just before its ssh and
+    # deregistered right after, whatever happened, so a retried attempt
+    # never inherits a token, a budget or a browser session from the last.
     for attempt in range(_SSH_RETRIES + 1):
+        token = _broker_register(report_id, str(depth), provider, prompt_urls)
         t0 = time.monotonic()
         try:
             # Heartbeat ONLY around the live ssh call: while the agent is
@@ -1371,7 +1483,7 @@ def _dial_agent(
             with _activity_heartbeat():
                 result = subprocess.run(
                     ssh_cmd,
-                    input=stdin_payload,
+                    input=stdin_payload(token),
                     capture_output=True,
                     text=True,
                     timeout=AGENT_TIMEOUT,
@@ -1382,6 +1494,8 @@ def _dial_agent(
                 report_id, int((time.monotonic() - t0) * 1000), AGENT_TIMEOUT,
             )
             raise
+        finally:
+            _broker_deregister(report_id)
         _LOG.info(
             "agent return id=%s rc=%d wall_ms=%d out_bytes=%d err_bytes=%d attempt=%d",
             report_id, result.returncode, int((time.monotonic() - t0) * 1000),
@@ -1956,6 +2070,12 @@ def research(
             _LOG.error("research ssh-not-found id=%s err=%s", report_id, e)
             report_path.unlink(missing_ok=True)
             return {"status": "error", "error": f"ssh not available: {e}"}
+        except _BrokerUnavailable as e:
+            # A closed reason code of our own, never broker text.
+            _LOG.error("research broker-unavailable id=%s reason=%s", report_id, e)
+            report_path.unlink(missing_ok=True)
+            return {"status": "error", "error": _BROKER_UNAVAILABLE_ERROR,
+                    "report_id": report_id}
         except Exception as exc:
             # Exception message may include attacker-influenced content
             # (tracebacks carry whatever the agent was handling when it
@@ -1988,10 +2108,13 @@ def research(
             # constants / hardcoded enums; no output capture crosses into the
             # response. Refusal takes precedence so attacker-shaped quota
             # text cannot relabel a provider policy block as retryable.
-            refused = _hit_refusal(_output)
+            # A guest still on pre-broker code is named by its exit code
+            # alone (a constant), ahead of any marker in the output.
+            pre_broker = _code == _GUEST_PRE_BROKER_RC
+            refused = not pre_broker and _hit_refusal(_output)
             quota_diagnosis = (
                 None
-                if refused
+                if refused or pre_broker
                 else _agent_quota_diagnosis(_output, model_pinned=bool(model))
             )
             _LOG.warning(
@@ -2011,7 +2134,9 @@ def research(
             result = {
                 "status": "error",
                 "error": (
-                    _QUOTA_PINNED_ERROR
+                    _GUEST_PRE_BROKER_ERROR
+                    if pre_broker
+                    else _QUOTA_PINNED_ERROR
                     if quota_diagnosis and model
                     else _QUOTA_FALLBACK_ERROR
                     if quota_diagnosis

@@ -4,10 +4,10 @@ Mocks subprocess.run so we can assert the exact ssh argv and stdin
 protocol without needing a running VM. Verifies:
 
 - ssh is invoked (not docker)
-- exactly eleven null-terminated fields land on stdin, in order:
-    claude_token, codex_auth_json, exa_api_key, tavily_api_key,
-    euipo_client_id, euipo_client_secret, ebay_client_id,
-    ebay_client_secret, tradera_app_id, tradera_app_key, prompt_body
+- exactly five null-terminated fields land on stdin, in order:
+    protocol version (broker-v1), claude_token, codex_auth_json,
+    broker run token, prompt_body — and no third-party key, even when the
+    MCP's own environment holds them
 - RESEARCH_DEPTH is set on the remote command
 - uuid is passed as a positional arg
 - timeout propagates
@@ -87,7 +87,7 @@ def test_run_agent_uses_ssh_not_docker():
     assert "RESEARCH_DEPTH=normal" in joined
 
 
-def test_run_agent_stdin_is_eleven_null_terminated_fields():
+def test_run_agent_stdin_is_the_broker_v1_fields():
     server = _import_server()
     captured = {}
 
@@ -106,18 +106,13 @@ def test_run_agent_stdin_is_eleven_null_terminated_fields():
     parts = data.split("\0")
     assert parts[-1] == ""
     fields = parts[:-1]
-    assert len(fields) == 11
-    assert fields[0] == "ct-test"
-    assert fields[1] == ""
-    assert fields[2] == "exa-test-key"
-    assert fields[3] == "tav-test-key"
-    assert fields[4] == "euipo-id-test"
-    assert fields[5] == "euipo-secret-test"
-    assert fields[6] == "ebay-id-test"
-    assert fields[7] == "ebay-secret-test"
-    assert fields[8] == "tradera-id-test"
-    assert fields[9] == "tradera-key-test"
-    assert "the prompt body" in fields[10]
+    assert len(fields) == 5
+    assert fields[:4] == ["broker-v1", "ct-test", "", "run-token-1"]
+    assert "the prompt body" in fields[4]
+    # Every third-party key is in this process's env; none goes to the guest.
+    for value in ("exa-test-key", "tav-test-key", "euipo-id-test", "euipo-secret-test",
+                  "ebay-id-test", "ebay-secret-test", "tradera-id-test", "tradera-key-test"):
+        assert value not in data
 
 
 def test_each_provider_receives_only_its_own_auth(monkeypatch):
@@ -129,7 +124,6 @@ def test_each_provider_receives_only_its_own_auth(monkeypatch):
             "claude-token": "claude-private",
             "codex-auth-json": '{"tokens":{"access_token":"codex-private"}}',
             "exa-api-key": "exa",
-            "tavily-api-key": "tavily",
         },
     )
     payloads = []
@@ -144,10 +138,11 @@ def test_each_provider_receives_only_its_own_auth(monkeypatch):
 
     claude_fields = payloads[0].split("\0")[:-1]
     codex_fields = payloads[1].split("\0")[:-1]
-    assert claude_fields[0] == "claude-private"
-    assert claude_fields[1] == ""
-    assert codex_fields[0] == ""
-    assert "codex-private" in codex_fields[1]
+    assert claude_fields[1] == "claude-private"
+    assert claude_fields[2] == ""
+    assert codex_fields[1] == ""
+    assert "codex-private" in codex_fields[2]
+    assert not any("exa" == f for f in claude_fields + codex_fields)
 
 
 def test_run_agent_uuid_passed_as_argv():
@@ -180,24 +175,12 @@ def test_run_agent_timeout_propagates():
             server._run_agent(prompt="x", report_id="0" * 32, depth="normal")
 
 
-def test_run_agent_empty_secrets_still_ships_eleven_fields(monkeypatch):
-    """If _secrets() returns {} the stdin payload still has exactly eleven
-    NUL-terminated fields (empty strings for the ten missing secrets,
-    then the prompt). The guest-side bash reads eleven fields regardless;
-    auth then fails inside the agent layer with a clear per-tool error
-    rather than silently desynchronising the stdin protocol."""
-    monkeypatch.delenv("EXA_API_KEY", raising=False)
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+def test_run_agent_missing_provider_auth_still_ships_five_fields(monkeypatch):
+    """With no provider auth anywhere the payload still has exactly five
+    NUL-terminated fields (empty auth fields), so the guest's reader never
+    desynchronises; the agent then fails on auth with a clear error."""
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
-    monkeypatch.delenv("EUIPO_CLIENT_ID", raising=False)
-    monkeypatch.delenv("EUIPO_CLIENT_SECRET", raising=False)
-    for name in ("EBAY_CLIENT_ID", "EBAY_CLIENT_SECRET",
-                 "TRADERA_APP_ID", "TRADERA_APP_KEY"):
-        monkeypatch.delenv(name, raising=False)
-
     server = _import_server()
-    # Stub keyring + claude-credentials lookups so no secrets land in
-    # the cache and the wire-format check sees a true empty payload.
     monkeypatch.setattr(server, "_keyring_lookup", lambda key: None)
     monkeypatch.setattr(server, "_load_claude_credentials_token", lambda: None)
     monkeypatch.setattr(server, "_load_codex_auth_json", lambda: None)
@@ -219,9 +202,9 @@ def test_run_agent_empty_secrets_still_ships_eleven_fields(monkeypatch):
     parts = captured["input"].split("\0")
     assert parts[-1] == ""
     fields = parts[:-1]
-    assert len(fields) == 11
-    assert fields[:10] == [""] * 10  # every secret slot present and empty
-    assert "hello world" in fields[10]
+    assert len(fields) == 5
+    assert fields[:4] == ["broker-v1", "", "", "run-token-1"]
+    assert "hello world" in fields[4]
 
 
 def test_ssh_settings_empty_env_falls_through_to_default(monkeypatch):
