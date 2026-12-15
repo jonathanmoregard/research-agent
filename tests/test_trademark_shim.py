@@ -1,5 +1,7 @@
-"""Tests for trademark_shim pure helpers — RSQL filter construction
-(incl. injection-escaping) and the defensive response normalizer.
+"""Tests for the EUIPO helpers — RSQL filter construction (incl.
+injection-escaping) and the defensive response normalizer, which live in
+the broker (broker/trademark.py) — and the shim's formatting of the
+broker's hits.
 
 Use:
     uv run python3 tests/test_trademark_shim.py
@@ -16,12 +18,12 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from agent.shims.trademark_shim import (  # noqa: E402
-    _extract_records,
-    _format_hits,
-    _rsql_quote,
+from agent.shims.trademark_shim import _format_broker_hits  # noqa: E402
+from broker.trademark import (  # noqa: E402
     build_filter,
+    extract_records as _extract_records,
     normalize_hit,
+    rsql_quote as _rsql_quote,
 )
 
 
@@ -141,13 +143,13 @@ def test_extract_records_variants():
 
 
 def test_format_hits_empty_dumps_raw():
-    out = _format_hits({"unexpected": {"shape": True}})
+    out = _format_broker_hits({"hits": [], "raw": '{"unexpected": 1}'})
     _assert("raw" in out.lower(), f"empty result should dump raw shape: {out!r}")
 
 
 def test_format_hits_lists_records():
-    body = {"trademarks": [{"markName": "KABLONG", "status": "REGISTERED"}]}
-    out = _format_hits(body)
+    body = {"hits": [normalize_hit({"markName": "KABLONG", "status": "REGISTERED"})]}
+    out = _format_broker_hits(body)
     _assert("KABLONG" in out, f"mark not in formatted output: {out!r}")
     _assert("1 result" in out, f"count header missing: {out!r}")
 

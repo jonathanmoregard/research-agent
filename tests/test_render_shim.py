@@ -1,7 +1,7 @@
 """Tests for the render-shim MCP tools (render_page, intercept_page).
 
-Stubs `_post_scraper` so the tests don't need a live scraper microvm
-running. Exercises input validation + payload shape + formatted output
+Stubs `broker_client.post` so the tests don't need a broker or a scraper
+microvm. Exercises input validation + payload shape + formatted output
 for both tools.
 
 Use:
@@ -11,21 +11,16 @@ from __future__ import annotations
 
 import os
 import sys
+
+import pytest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-# Make the shim load without a real token file.
-_TOKEN_FILE = REPO_ROOT / "tests" / "_render_shim_token_stub"
-_TOKEN_FILE.write_text("test-token\n")
-os.environ["SCRAPER_TOKEN_FILE"] = str(_TOKEN_FILE)
 
-from agent.shims import render_shim  # noqa: E402
-
-# Captured before any test swaps in the stub, for the transport tests.
-_REAL_POST_SCRAPER = render_shim._post_scraper
+from agent.shims import broker_client, render_shim  # noqa: E402
 
 
 def _assert(cond: bool, msg: str) -> None:
@@ -34,15 +29,22 @@ def _assert(cond: bool, msg: str) -> None:
         sys.exit(1)
 
 
-# Each test resets this and stubs render_shim._post_scraper to capture
-# what payload reached it.
+# Each test resets this and stubs broker_client.post (the shim's only way
+# out) to capture what reached it.
 _captured: dict = {}
+_REAL_BROKER_POST = broker_client.post
 
 
-def _stub_post_scraper(endpoint_url, payload, timeout_ms, max_bytes=None):
-    _captured["endpoint_url"] = endpoint_url
+@pytest.fixture(autouse=True)
+def _restore_broker_post():
+    yield
+    broker_client.post = _REAL_BROKER_POST
+
+
+def _stub_broker_post(path, payload, timeout_s, max_bytes=broker_client.MAX_REPLY_BYTES):
+    _captured["path"] = path
     _captured["payload"] = payload
-    _captured["timeout_ms"] = timeout_ms
+    _captured["timeout_s"] = timeout_s
     _captured["max_bytes"] = max_bytes
     return _captured["return_value"]
 
@@ -50,7 +52,7 @@ def _stub_post_scraper(endpoint_url, payload, timeout_ms, max_bytes=None):
 def _reset(return_value: dict) -> None:
     _captured.clear()
     _captured["return_value"] = return_value
-    render_shim._post_scraper = _stub_post_scraper
+    broker_client.post = _stub_broker_post
 
 
 # ----- intercept_page validation ---------------------------------------
@@ -108,8 +110,10 @@ def test_intercept_defaults_applied():
         "captured": [],
     })
     out = render_shim._tool_intercept_page({"url": "https://x.com"})
-    _assert(_captured["endpoint_url"] == render_shim.INTERCEPT_URL,
-            f"wrong endpoint: {_captured['endpoint_url']}")
+    _assert(_captured["path"] == "/v1/scraper/intercept",
+            f"wrong route: {_captured['path']}")
+    _assert(_captured["timeout_s"] == broker_client.SCRAPER_TIMEOUT_S["intercept"],
+            f"wrong wait: {_captured['timeout_s']}")
     p = _captured["payload"]
     _assert(p["url"] == "https://x.com", f"url not forwarded: {p}")
     _assert(p["actions"] == [], f"actions default wrong: {p}")
@@ -161,9 +165,9 @@ def test_intercept_formats_capture():
 
 
 def test_intercept_propagates_scraper_error():
-    def _fail(_e, _p, _t):
-        raise RuntimeError("scraper HTTP 500: boom")
-    render_shim._post_scraper = _fail
+    def _fail(_path, _p, _t, max_bytes=None):
+        raise broker_client.BrokerError("scraper HTTP 500", 502)
+    broker_client.post = _fail
     try:
         render_shim._tool_intercept_page({"url": "https://x.com"})
     except RuntimeError as e:
@@ -172,7 +176,7 @@ def test_intercept_propagates_scraper_error():
     _assert(False, "scraper failure was swallowed")
 
 
-# ----- render_page sanity (it now goes through _post_scraper too) ------
+# ----- render_page sanity ----------------------------------------------
 
 def test_render_page_payload_shape():
     _reset({
@@ -185,18 +189,18 @@ def test_render_page_payload_shape():
         "truncated": False,
     })
     out = render_shim._tool_render_page({"url": "https://x.com"})
-    _assert(_captured["endpoint_url"] == render_shim.API_URL,
-            f"render_page hit wrong endpoint: {_captured['endpoint_url']}")
+    _assert(_captured["path"] == "/v1/scraper/render",
+            f"render_page hit wrong route: {_captured['path']}")
     p = _captured["payload"]
     _assert(p == {"url": "https://x.com", "timeout_ms": 30000},
             f"render_page payload wrong: {p}")
     _assert("<p>hi</p>" in out, f"render output wrong: {out!r}")
 
 
-# ----- render_page transport cap (real HTTP, no _post_scraper stub) -----
+# ----- render_page transport cap (real HTTP, no stub) -----------------
 
 def _serve_once(envelope: bytes):
-    """Local stand-in for the scraper's /render: replies with `envelope`."""
+    """Local stand-in for the broker's render route: replies with `envelope`."""
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -217,8 +221,16 @@ def _serve_once(envelope: bytes):
     return srv
 
 
+def _restore_env(saved: dict) -> None:
+    for k, v in saved.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
 def _scraper_envelope(html: str, truncated: bool) -> bytes:
-    # Same encoding the scraper uses: json.dumps(...).encode("utf-8").
+    # Same encoding the scraper uses (the broker relays it as is).
     import json
     return json.dumps({
         "status": "ok",
@@ -239,13 +251,14 @@ def test_render_page_accepts_scraper_truncated_page():
     # Quotes double under JSON escaping: worst realistic case for markup.
     html = '"' * render_shim.MAX_BODY_BYTES
     srv = _serve_once(_scraper_envelope(html, truncated=True))
-    render_shim._post_scraper = _REAL_POST_SCRAPER
-    saved_url = render_shim.API_URL
-    render_shim.API_URL = f"http://127.0.0.1:{srv.server_address[1]}/render"
+    broker_client.post = _REAL_BROKER_POST
+    saved = {k: os.environ.get(k) for k in ("RESEARCH_BROKER_URL", "RESEARCH_BROKER_TOKEN")}
+    os.environ["RESEARCH_BROKER_URL"] = f"http://127.0.0.1:{srv.server_address[1]}"
+    os.environ["RESEARCH_BROKER_TOKEN"] = "t" * 64
     try:
         out = render_shim._tool_render_page({"url": "https://shop.example/s?k=x"})
     finally:
-        render_shim.API_URL = saved_url
+        _restore_env(saved)
         srv.shutdown()
     _assert("HTTP-Status: 200" in out, "truncated page did not reach the agent")
     _assert("[scraper-truncated]" in out, "truncation marker missing")
@@ -258,9 +271,10 @@ def test_render_page_still_rejects_runaway_response():
     """The transport cap still bounds what the shim will buffer."""
     html = "a" * (render_shim.MAX_RENDER_TRANSPORT_BYTES + 1)
     srv = _serve_once(_scraper_envelope(html, truncated=False))
-    render_shim._post_scraper = _REAL_POST_SCRAPER
-    saved_url = render_shim.API_URL
-    render_shim.API_URL = f"http://127.0.0.1:{srv.server_address[1]}/render"
+    broker_client.post = _REAL_BROKER_POST
+    saved = {k: os.environ.get(k) for k in ("RESEARCH_BROKER_URL", "RESEARCH_BROKER_TOKEN")}
+    os.environ["RESEARCH_BROKER_URL"] = f"http://127.0.0.1:{srv.server_address[1]}"
+    os.environ["RESEARCH_BROKER_TOKEN"] = "t" * 64
     try:
         try:
             render_shim._tool_render_page({"url": "https://shop.example/s?k=x"})
@@ -268,7 +282,7 @@ def test_render_page_still_rejects_runaway_response():
         except RuntimeError as e:
             _assert("too large" in str(e), f"wrong error: {e}")
     finally:
-        render_shim.API_URL = saved_url
+        _restore_env(saved)
         srv.shutdown()
 
 
@@ -289,10 +303,6 @@ def main() -> int:
         t()
         print(f"ok  {t.__name__}")
     print(f"\n{len(tests)} tests passed.")
-    try:
-        _TOKEN_FILE.unlink()
-    except OSError:
-        pass
     return 0
 
 

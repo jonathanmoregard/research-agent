@@ -8,7 +8,6 @@ answer fits AGENT_OUTPUT_BYTES, and a long page can be read in slices.
 """
 from __future__ import annotations
 
-import os
 import sys
 from pathlib import Path
 
@@ -16,11 +15,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-_TOKEN_FILE = REPO_ROOT / "tests" / "_render_shim_token_stub"
-_TOKEN_FILE.write_text("test-token\n")
-os.environ["SCRAPER_TOKEN_FILE"] = str(_TOKEN_FILE)
-
-from agent.shims import render_shim  # noqa: E402
+from agent.shims import broker_client, render_shim  # noqa: E402
 
 CAP = render_shim.AGENT_OUTPUT_BYTES
 
@@ -28,11 +23,11 @@ CAP = render_shim.AGENT_OUTPUT_BYTES
 def _stub(monkeypatch, envelope: dict) -> dict:
     seen: dict = {}
 
-    def fake(endpoint_url, payload, timeout_ms, max_bytes=None):
+    def fake(path, payload, timeout_s, max_bytes=None):
         seen["payload"] = payload
         return envelope
 
-    monkeypatch.setattr(render_shim, "_post_scraper", fake)
+    monkeypatch.setattr(broker_client, "post", fake)
     return seen
 
 
