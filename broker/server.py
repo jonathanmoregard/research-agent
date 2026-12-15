@@ -237,7 +237,9 @@ class _Handler(BaseHTTPRequestHandler):
         return ca[0] if isinstance(ca, tuple) and ca else "unix"
 
     def _reply(self, status: int, body: dict) -> None:
-        data = self.app.scrub(json.dumps(body, ensure_ascii=False)).encode("utf-8")
+        # "replace": upstream JSON can carry half a surrogate pair ("\ud83d"),
+        # which json.loads keeps and UTF-8 cannot encode.
+        data = self.app.scrub(json.dumps(body, ensure_ascii=False)).encode("utf-8", "replace")
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))

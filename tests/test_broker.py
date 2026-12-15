@@ -1773,3 +1773,35 @@ def test_a_connection_thread_that_cannot_start_gives_its_slot_back(env, monkeypa
         srv.server_close()
 
 
+
+
+# --- close-out review: reply encoding ------------------------------------------------
+
+def _vm_call(srv, tok, route, body):
+    import http.client
+    c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
+    try:
+        c.request("POST", route, json.dumps(body),
+                  {"Authorization": f"Bearer {tok}", "Content-Type": "application/json"})
+        r = c.getresponse()
+        return r.status, r.read()
+    finally:
+        c.close()
+
+
+def test_a_lone_surrogate_in_upstream_json_still_gets_a_reply(env):
+    """Upstream JSON may escape half a surrogate pair ("\\ud83d"); json.loads
+    keeps it, and a strict UTF-8 encode of the reply raised, so the VM got
+    no reply (shim: 'broker unavailable') for a call already charged."""
+    env.transport.answers["https://api.exa.ai/search"] = (200, (
+        b'{"results": [{"title": "cut \\ud83d emoji", "url": "https://x.example/a",'
+        b' "highlights": ["h"]}]}'))
+    srv = _serve_vm(env.app)
+    try:
+        status, raw = _vm_call(srv, env.register(), "/v1/exa/search", {"query": "x"})
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    reply = json.loads(raw.decode("utf-8"))
+    assert status == 200 and reply["status"] == "ok", raw
+    assert reply["results"][0]["title"].startswith("cut ")
