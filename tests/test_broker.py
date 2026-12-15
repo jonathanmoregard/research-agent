@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from broker import config, marketplaces, scraper_proxy, server, trademark
+from broker import config, marketplaces, scraper_proxy, search, server, trademark
 from broker.runs import Registry
 from scraper import urlpolicy
 
@@ -526,6 +526,71 @@ def test_search_query_url_refused_and_bare_domain_allowed(env):
         assert status == 400 and reply["error"] == urlpolicy.SEARCH_QUERY_REFUSAL
         assert env.vm(tok, route, {"query": "vattenkokare ikea.se"})[0] == 200
     assert all("callback" not in (c["body"] or b"").decode() for c in env.transport.calls)
+
+
+DECISIONS = {"decisionPrompt": "About Mailgun, the email API.",
+             "questions": {"acquired": {"type": "noul", "instructions": "Was it acquired?"}}}
+
+
+def test_exa_forwards_decisions_and_returns_the_answers_unharvested(env):
+    """Exa Decisions ride the broker's Exa route: the questions go to Exa
+    with the search, and the answers and warnings come back for the shim to
+    render. They are LLM text, so nothing in them feeds the ledger."""
+    tok = env.register()
+    answers = {"answers": {"acquired": {"type": "noul", "noul": 0.9,
+                                        "note": "see https://answer.example/x"}}}
+    env.transport.answers["https://api.exa.ai/search"] = (200, {
+        "results": [{"url": "https://r.example/a", "highlights": ["h"]}],
+        "decisions": answers, "warnings": [{"code": "W"}]})
+    status, reply = env.vm(tok, "/v1/exa/search", {"query": "mailgun", "decisions": DECISIONS})
+    assert status == 200, reply
+    assert json.loads(env.transport.calls[-1]["body"])["decisions"] == DECISIONS
+    assert reply["decisions"] == answers and reply["warnings"] == [{"code": "W"}]
+    assert not env.app.registry.lookup(tok).check("https://answer.example/x").allowed
+    # Without decisions, nothing extra is sent or returned.
+    status, reply = env.vm(tok, "/v1/exa/search", {"query": "mailgun"})
+    assert "decisions" not in json.loads(env.transport.calls[-1]["body"])
+    assert "decisions" not in reply
+
+
+def test_full_page_text_is_a_search_option_never_a_url_fetch(env):
+    """There is no fetch route: page text comes only as a search option
+    (Exa `fullText`, Tavily `include_raw_content`), each off by default.
+    A provider error body never comes back."""
+    tok = env.register()
+    env.transport.answers["https://api.exa.ai/search"] = (200, {"results": []})
+    env.transport.answers["https://api.tavily.com/search"] = (200, {"results": []})
+    env.vm(tok, "/v1/exa/search", {"query": "x", "fullText": True})
+    env.vm(tok, "/v1/exa/search", {"query": "x"})
+    full, plain = (json.loads(c["body"])["contents"] for c in env.transport.calls[-2:])
+    assert full == {"text": {"maxCharacters": search.EXA_FULL_TEXT_CHARS}}
+    assert plain == {"highlights": True}
+    env.vm(tok, "/v1/tavily/search", {"query": "x", "include_raw_content": True})
+    env.vm(tok, "/v1/tavily/search", {"query": "x"})
+    assert [json.loads(c["body"])["include_raw_content"]
+            for c in env.transport.calls[-2:]] == [True, False]
+    for path in ("/v1/exa/contents", "/v1/tavily/extract"):
+        assert env.vm(tok, path, {"urls": ["https://x.example/"]})[0] == 404
+    env.transport.answers["https://api.exa.ai/search"] = (500, b"REMOTE_SECRET_RESPONSE_BODY")
+    status, reply = env.vm(tok, "/v1/exa/search", {"query": "x"})
+    assert status == 502 and "REMOTE_SECRET_RESPONSE_BODY" not in json.dumps(reply)
+
+
+@pytest.mark.parametrize("decisions", [
+    "acquired?", [], {"questions": "x"}, {"questions": {}},
+    {"questions": {"q": {"type": "noul", "instructions": "x" * 30000}}},
+    {"questions": {"q": {"type": "noul", "instructions": f"see callback.example/s?k={CANARY}"}}},
+    {"decisionPrompt": "https://callback.example/", "questions": {"q": {"type": "noul"}}},
+])
+def test_malformed_or_url_carrying_decisions_are_refused_before_exa(env, decisions):
+    """The broker re-checks what it forwards: an object of 1-100 questions,
+    a bounded size, and no URL anywhere in the text (the search-query rule:
+    Exa may fetch a URL it is handed)."""
+    tok = env.register()
+    env.transport.answers["https://api.exa.ai/search"] = (200, {"results": []})
+    status, reply = env.vm(tok, "/v1/exa/search", {"query": "x", "decisions": decisions})
+    assert status == 400, reply
+    assert env.transport.calls == []
 
 
 def _open(env, tok, viewport=None):

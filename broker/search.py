@@ -51,10 +51,51 @@ def _results(body) -> list:
     return v if isinstance(v, list) else []
 
 
+# Exa Decisions: the shim checks each question against Exa's schema; the
+# broker re-checks only what makes them safe to forward.
+MAX_DECISIONS_BYTES = 24 * 1024
+MAX_DECISION_ANSWERS_BYTES = 64 * 1024
+
+
+def _strings(v) -> list[str]:
+    if isinstance(v, str):
+        return [v]
+    if isinstance(v, dict):
+        return [s for k, x in v.items() for s in (str(k), *_strings(x))]
+    if isinstance(v, list):
+        return [s for x in v for s in _strings(x)]
+    return []
+
+
+def _decisions(req: dict) -> dict | None:
+    """`decisions` as forwarded to Exa: an object of 1-100 questions, bounded
+    in size, with no URL anywhere in its text. Model-authored like the query,
+    so the same URL rule applies (Exa may fetch a URL it is handed)."""
+    d = req.get("decisions")
+    if d is None:
+        return None
+    questions = d.get("questions") if isinstance(d, dict) else None
+    if not isinstance(questions, dict) or not 1 <= len(questions) <= 100:
+        raise RouteError(400, "decisions must be {questions: {...}} with 1-100 questions",
+                         "bad_request")
+    if len(json.dumps(d).encode("utf-8")) > MAX_DECISIONS_BYTES:
+        raise RouteError(400, f"decisions too large (max {MAX_DECISIONS_BYTES} bytes)",
+                         "bad_request")
+    if any(urlpolicy.search_query_error(t) for t in _strings(d)):
+        raise RouteError(400, "decisions must not contain a URL", "search_query_url")
+    return d
+
+
+def _bounded(v, limit: int):
+    """`v` if it serializes within `limit` bytes, else None."""
+    return v if len(json.dumps(v).encode("utf-8")) <= limit else None
+
+
 def exa_search(ctx: upstream.Ctx, req: dict) -> dict:
     query = _query(req)
     num = _int(req, "numResults", 5, 1, 100)
     full_text = req.get("fullText") is True
+    decisions = _decisions(req)
     key = ctx.creds.get("exa-api-key", "")
     if not key:
         raise RouteError(503, "Exa not configured", "not_configured")
@@ -62,6 +103,8 @@ def exa_search(ctx: upstream.Ctx, req: dict) -> dict:
     contents = ({"text": {"maxCharacters": EXA_FULL_TEXT_CHARS}} if full_text
                 else {"highlights": True})
     payload = {"query": query, "type": "auto", "numResults": num, "contents": contents}
+    if decisions is not None:
+        payload["decisions"] = decisions
     status, data = upstream.call(
         ctx, "Exa", "POST", EXA_URL,
         {"Content-Type": "application/json", "x-api-key": key},
@@ -81,7 +124,17 @@ def exa_search(ctx: upstream.Ctx, req: dict) -> dict:
     for r in results:
         ctx.run.harvest([r["url"]])
         ctx.run.harvest(urlpolicy.extract_urls(r["text"] + "\n" + "\n".join(r["highlights"])))
-    return {"results": results}
+    if decisions is None:
+        return {"results": results}
+    # Decision answers are Exa's LLM text over results the model's own
+    # questions steered: shown to the model (the shim renders only the
+    # numbers it can check), never harvested.
+    warnings = body.get("warnings") if isinstance(body, dict) else None
+    return {"results": results,
+            "decisions": _bounded(body.get("decisions") if isinstance(body, dict) else None,
+                                  MAX_DECISION_ANSWERS_BYTES),
+            "warnings": _bounded(warnings if isinstance(warnings, list) else [],
+                                 MAX_DECISION_ANSWERS_BYTES) or []}
 
 
 def tavily_search(ctx: upstream.Ctx, req: dict) -> dict:
