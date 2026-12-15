@@ -1,4 +1,4 @@
-"""Suite-wide network guard (docs/egress-broker.md §8.1).
+"""Suite-wide network guard.
 
 Standing directive (tasks/session-constraints.md, 2026-09-06/07): no test,
 locally or in CI, may open a real network connection; HTTP clients are

@@ -1,4 +1,4 @@
-"""§8.1 hermetic exfil integration test: an injected agent cannot get a secret out.
+"""Hermetic exfil integration test: an injected agent cannot get a secret out.
 
 A scripted "injected agent" plays the attack through the real shims (their
 MCP tools/call dispatch) against the real broker (real TCP listener, real

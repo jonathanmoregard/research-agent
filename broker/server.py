@@ -118,6 +118,10 @@ class Broker:
         except RouteError as e:
             run.refuse(e.reason)
             return e.status, dict(e.extra, status="error", error=e.message), run, e.reason
+        except (ValueError, OverflowError, KeyError, TypeError):
+            # A malformed body no route check named: answered, never a dropped connection.
+            run.refuse("bad_request")
+            return 400, {"status": "error", "error": "bad request"}, run, "bad_request"
 
     def _dispatch(self, run: Run, path: str, body: dict) -> dict:
         if path in KEYED_ROUTES:

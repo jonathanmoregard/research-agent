@@ -2,7 +2,7 @@
 
 Budgets are deliberately generous starting points. Every run's usage is
 logged at deregistration; after a week of logs they get replaced by the
-observed p99 plus margin (docs/egress-broker.md §2.3, §8.4). They are
+observed p99 plus margin (docs/egress-broker.md §2.3). They are
 inputs, not fitted constants the design depends on.
 
 Upstream hosts, paths and methods are NOT here: they are code constants in

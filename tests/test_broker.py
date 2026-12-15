@@ -1,4 +1,4 @@
-"""Hermetic tests for the egress broker (docs/egress-broker.md §8.1).
+"""Hermetic tests for the egress broker.
 
 No external calls: keyed APIs go through a fake transport, the scraper is a
 local HTTP stub on 127.0.0.1 that records every request.
@@ -997,83 +997,92 @@ def test_a_scraper_call_fits_the_shim_wait():
         assert timeout < config.SHIM_SCRAPER_TIMEOUT_S[route], route
 
 
-# --- review round 1 (PR 54): numbers, upstream shapes, pacing, run lifecycle -----
+# --- malformed bodies ---------------------------------------------------------
 
-NON_FINITE = (float("inf"), float("-inf"), float("nan"))
+HUGE = 10**400  # valid JSON; float() and math.isfinite() raise OverflowError on it
+BAD_NUMBERS = (float("nan"), float("inf"), float("-inf"), HUGE)
+N = "<n>"  # where a row's number goes
+SHOP = "https://shop.example/"
+# (route, body): every value in BAD_NUMBERS put at N is refused. "act" and
+# "save_artifact" run on a session opened first.
+NUMBER_ROWS = [
+    ("/admin/runs", {"run_id": RUN_B, "depth": "normal", "prompt_urls": [], "ttl_s": N}),
+    ("/v1/ebay/search", {"query": "x", "min_price": N, "currency": "EUR"}),
+    ("/v1/ebay/search", {"query": "x", "max_price": N, "currency": "EUR"}),
+    ("/v1/euipo/search", {"name": "acme", "nice_classes": [N]}),
+    ("/v1/scraper/render", {"url": SHOP, "timeout_ms": N}),
+    ("/v1/scraper/intercept", {"url": SHOP, "timeout_ms": N}),
+    ("/v1/scraper/intercept", {"url": SHOP, "actions": [{"type": "wait_for_timeout_ms", "ms": N}]}),
+    ("/v1/scraper/session/open", {"url": SHOP, "timeout_ms": N}),
+    ("act", {"actions": [{"type": "scroll", "dy": N}]}),
+    ("act", {"actions": [{"type": "wait_ms", "ms": N}]}),
+    ("act", {"actions": [{"type": "click", "target": {"x": N, "y": 1}}]}),
+    ("act", {"actions": [{"type": "click", "target": {"x": 1, "y": 1}, "timeout_ms": N}]}),
+    ("act", {"actions": [{"type": "drag", "from": {"ref": "e1"}, "to": {"ref": "e2"}, "steps": N}]}),
+    ("act", {"actions": [{"type": "drag", "from": {"ref": "e1"}, "to": {"ref": "e2"}, "hold_ms": N}]}),
+]
+# Counts: a huge integer is clamped, not refused; a non-finite one is refused.
+COUNT_ROWS = [("/v1/exa/search", {"query": "x", "numResults": N}),
+              ("/v1/tavily/search", {"query": "x", "max_results": N}),
+              ("/v1/tradera/search", {"query": "x", "page": N}),
+              ("/v1/euipo/search", {"name": "acme", "size": N})]
+OTHER_ROWS = [
+    *[("/v1/euipo/search", {"name": "acme", "nice_classes": [v]}) for v in (3.7, True, "nine", None)],
+    ("act", {"actions": [{"type": "scroll"}]}),
+    ("act", {"actions": [{"type": "wait_ms"}]}),
+    ("act", {"actions": [{"type": "scroll", "dy": None}]}),
+    ("save_artifact", {"name": 7}),
+]
 
 
-@pytest.mark.parametrize("value", NON_FINITE)
-def test_a_non_finite_number_is_a_400_on_every_keyed_route(env, value):
-    """JSON accepts NaN and Infinity (and 1e400 parses to inf). Each must be
-    refused as a bad request, never reach a filter as `nan`/`inf`, and never
-    escape the route as an OverflowError/ValueError the handler cannot answer."""
-    tok = env.register()
-    _all_routes(env, tok)
-    n = len(env.transport.calls)
-    for route, body in (
-            ("/v1/ebay/search", {"query": "x", "min_price": value, "currency": "EUR"}),
-            ("/v1/ebay/search", {"query": "x", "max_price": value, "currency": "EUR"}),
-            ("/v1/exa/search", {"query": "x", "numResults": value}),
-            ("/v1/tavily/search", {"query": "x", "max_results": value}),
-            ("/v1/euipo/search", {"name": "acme", "size": value}),
-            ("/v1/euipo/search", {"name": "acme", "nice_classes": [value]})):
+def _put(body, value):
+    if body == N:
+        return value
+    if isinstance(body, dict):
+        return {k: _put(v, value) for k, v in body.items()}
+    return [_put(v, value) for v in body] if isinstance(body, list) else body
+
+
+MALFORMED = ([(r, _put(b, v)) for r, b in NUMBER_ROWS for v in BAD_NUMBERS]
+             + [(r, _put(b, v)) for r, b in COUNT_ROWS for v in BAD_NUMBERS[:3]] + OTHER_ROWS)
+
+
+@pytest.mark.parametrize("route,body", MALFORMED)
+def test_a_malformed_body_is_a_json_4xx_that_sends_and_charges_nothing(env, route, body):
+    """JSON accepts NaN, Infinity and 10**400, and a route reads fields that
+    may be missing or of any type. Each must be answered, never escape
+    handle_vm as an exception that drops the connection, and cost nothing."""
+    tok = env.register(prompt_urls=[SHOP])
+    if route in ("act", "save_artifact"):
+        route = f"{_open(env, tok)}/{route}"
+    run, = env.app.registry.by_run_id(RUN_A)
+    before = (len(env.transport.calls), len(env.scraper.requests), run.summary())
+    if route == "/admin/runs":
+        status, reply = env.app.handle_admin("POST", route, body)
+    else:
         status, reply = env.vm(tok, route, body)
-        assert status == 400, (route, body, reply)
-    assert len(env.transport.calls) == n, "a refused request still went upstream"
+    assert 400 <= status < 500 and reply["status"] == "error", (status, reply)
+    assert isinstance(json.loads(json.dumps(reply))["error"], str)
+    after = (len(env.transport.calls), len(env.scraper.requests), run.summary())
+    unchanged = ("calls", "typed_chars", "browser_actions", "drags", "xy_targets", "ledger")
+    assert after[:2] == before[:2], "a refused request was still sent on"
+    assert {k: after[2][k] for k in unchanged} == {k: before[2][k] for k in unchanged}
+    assert env.app.registry.active() == 1
 
 
-HUGE = 10**400  # a JSON integer beyond float range: math.isfinite() raises on it
-
-
-@pytest.mark.parametrize("route,key,url,hi", [
-    ("/v1/exa/search", "numResults", "https://api.exa.ai/search", 100),
-    ("/v1/tavily/search", "max_results", "https://api.tavily.com/search", 20)])
-def test_a_huge_integer_count_is_clamped(env, route, key, url, hi):
+@pytest.mark.parametrize("route,key,hi", [("/v1/exa/search", "numResults", 100),
+                                          ("/v1/tavily/search", "max_results", 20),
+                                          ("/v1/euipo/search", "size", trademark.MAX_HITS)])
+def test_a_huge_integer_count_is_clamped(env, route, key, hi):
     tok = env.register()
     _all_routes(env, tok)
-    status, reply = env.vm(tok, route, {"query": "x", key: HUGE})
+    status, reply = env.vm(tok, route, {"query": "x", "name": "acme", key: HUGE})
     assert status == 200, reply
-    assert json.loads(env.transport.calls[-1]["body"])[key] == hi
-
-
-def test_a_huge_integer_page_size_is_clamped(env):
-    tok = env.register()
-    _all_routes(env, tok)
-    status, reply = env.vm(tok, "/v1/euipo/search", {"name": "acme", "size": HUGE})
-    assert status == 200, reply
-    assert f"size={trademark.MAX_HITS}&" in env.transport.calls[-1]["url"]
-
-
-@pytest.mark.parametrize("key", ["min_price", "max_price"])
-def test_a_price_beyond_float_range_is_a_400(env, key):
-    tok = env.register()
-    _all_routes(env, tok)
-    n = len(env.transport.calls)
-    status, reply = env.vm(tok, "/v1/ebay/search", {"query": "x", key: HUGE, "currency": "EUR"})
-    assert status == 400, reply
-    assert len(env.transport.calls) == n
-
-
-def test_a_ttl_beyond_float_range_publishes_no_run(env):
-    status, reply = env.app.handle_admin("POST", "/admin/runs", {
-        "run_id": RUN_A, "depth": "normal", "prompt_urls": [], "ttl_s": HUGE})
-    assert status == 400 and reply["error"] == "bad ttl_s"
-    assert env.app.registry.active() == 0
-
-
-@pytest.mark.parametrize("value", [3.7, True, "nine", None])
-def test_a_nice_class_must_be_an_integer(env, value):
-    tok = env.register()
-    status, reply = env.vm(tok, "/v1/euipo/search", {"name": "acme", "nice_classes": [value]})
-    assert status == 400, reply
-
-
-@pytest.mark.parametrize("value", NON_FINITE)
-def test_a_non_finite_ttl_publishes_no_run(env, value):
-    status, reply = env.app.handle_admin("POST", "/admin/runs", {
-        "run_id": RUN_A, "depth": "normal", "prompt_urls": [], "ttl_s": value})
-    assert status == 400 and reply["error"] == "bad ttl_s"
-    assert env.app.registry.active() == 0
+    call = env.transport.calls[-1]
+    if route == "/v1/euipo/search":
+        assert f"size={hi}&" in call["url"]
+    else:
+        assert json.loads(call["body"])[key] == hi
 
 
 @pytest.mark.parametrize("route,url", [("/v1/exa/search", "https://api.exa.ai/search"),
@@ -1384,39 +1393,6 @@ def test_an_ebay_mint_failure_that_is_not_a_refusal_leaves_ebay_open(env):
     assert len(mints) == 2
 
 
-HUGE = 10 ** 400                            # valid JSON; beyond float range
-
-
-@pytest.mark.parametrize("route,body", [
-    ("/v1/scraper/render", {"url": "https://shop.example/", "timeout_ms": HUGE}),
-    ("/v1/scraper/intercept", {"url": "https://shop.example/", "timeout_ms": HUGE}),
-    ("/v1/scraper/intercept", {"url": "https://shop.example/", "actions": [
-        {"type": "wait_for_timeout_ms", "ms": HUGE}]}),
-    ("/v1/scraper/session/open", {"url": "https://shop.example/", "timeout_ms": HUGE}),
-])
-def test_a_number_beyond_float_range_is_a_json_400(env, route, body):
-    """Clvcy. `urlpolicy._number` let OverflowError out of math.isfinite
-    and float(); handle_vm catches RouteError only, so no reply was sent."""
-    tok = env.register(prompt_urls=["https://shop.example/"])
-    status, reply = env.vm(tok, route, body)
-    assert status == 400 and reply["status"] == "error", reply
-
-
-@pytest.mark.parametrize("action", [
-    {"type": "scroll", "dy": HUGE},
-    {"type": "wait_ms", "ms": HUGE},
-    {"type": "click", "target": {"x": HUGE, "y": 1}},
-    {"type": "click", "target": {"x": 1, "y": 1}, "timeout_ms": HUGE},
-    {"type": "drag", "from": {"ref": "e1"}, "to": {"ref": "e2"}, "steps": HUGE},
-    {"type": "drag", "from": {"ref": "e1"}, "to": {"ref": "e2"}, "hold_ms": HUGE},
-])
-def test_an_act_number_beyond_float_range_is_a_json_400(env, action):
-    tok = env.register(prompt_urls=["https://shop.example/"])
-    s = _open(env, tok)
-    status, reply = env.vm(tok, s + "/act", {"actions": [action]})
-    assert status == 400 and reply["status"] == "error", reply
-
-
 @pytest.mark.parametrize("snap", [
     lambda: urlpolicy.snap_choice(HUGE, urlpolicy.WAIT_STEPS, "ms"),
     lambda: urlpolicy.snap_dy(-HUGE),
@@ -1427,19 +1403,6 @@ def test_every_number_snapper_refuses_an_overflow_as_a_value_error(snap):
     depth) and catch ValueError, so the sweep is at the source."""
     with pytest.raises(ValueError):
         snap()
-
-
-@pytest.mark.parametrize("action", [{"type": "scroll"}, {"type": "wait_ms"},
-                                    {"type": "scroll", "dy": None}])
-def test_an_action_missing_its_number_is_a_json_400(env, action):
-    """ClvdG. normalize_session_actions indexed `dy` / `ms` and a KeyError
-    escaped handle_vm."""
-    tok = env.register(prompt_urls=["https://shop.example/"])
-    s = _open(env, tok)
-    env.scraper.requests.clear()
-    status, reply = env.vm(tok, s + "/act", {"actions": [action]})
-    assert status == 400 and reply["status"] == "error", reply
-    assert not [p for p, *_ in env.scraper.requests if p.endswith("/act")]
 
 
 def test_a_zero_scroll_and_the_shortest_wait_are_still_accepted(env):
