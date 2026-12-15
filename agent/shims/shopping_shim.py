@@ -287,8 +287,10 @@ def format_tradera_items(body) -> str:
     for rec in records[:MAX_ITEMS]:
         h = normalize_tradera_item(rec)
         if not any(h.values()):
-            # The broker keeps only named fields: an unknown record is {}.
-            lines.append("- (no recognised Tradera field in this record)")
+            # The broker sends a record with no named field as {"raw": <capped json>}.
+            raw = rec.get("raw") if isinstance(rec, dict) else None
+            lines.append("- (unrecognised record) raw (capped): " + raw if isinstance(raw, str)
+                         else "- (no recognised Tradera field in this record)")
             continue
         parts = [_clip(h["title"]) or "(no title)"]
         if h["buy_now"] is not None:

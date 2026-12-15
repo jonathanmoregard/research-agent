@@ -393,6 +393,9 @@ def tradera_listing_url(value) -> str:
     return _url(urllib.parse.urlunsplit(("https",) + tuple(parts)[1:]))
 
 
+TRADERA_RAW_RECORD_CAP = 600
+
+
 def filter_tradera_item(rec) -> dict:
     if not isinstance(rec, dict):
         return {}
@@ -402,6 +405,11 @@ def filter_tradera_item(rec) -> dict:
     link = tradera_listing_url(rec.get("itemUrl") or rec.get("itemLink"))
     if link:
         out["itemUrl"] = link
+    if not out and rec:
+        # No named field at all (Tradera renamed them?): shown raw (capped),
+        # like an unrecognised response shape, so it is seen, not hidden.
+        # Nothing in it is harvested: only "itemUrl" feeds the ledger.
+        return {"raw": json.dumps(rec, ensure_ascii=False)[:TRADERA_RAW_RECORD_CAP]}
     return out
 
 
