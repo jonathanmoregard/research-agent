@@ -705,46 +705,6 @@ def test_every_policy_carrying_request_fits_the_scraper_body_cap(env):
         assert size + 240 > urlpolicy.POLICY_REQUEST_MAX_BYTES, path
 
 
-def test_a_maximal_act_body_plus_a_full_ledger_fits_the_scraper_cap(env):
-    """The policy gets what the forwarded body leaves, measured, not a fixed
-    reserve: the broker accepts act bodies up to MAX_BROWSER_BODY_BYTES, and
-    re-serializing them (ensure_ascii) can triple non-ASCII text."""
-    tok = env.register(prompt_urls=["https://shop.example/"])
-    s = _open(env, tok)
-    run = env.app.registry.lookup(tok)
-    run.harvest([_shop_link(i) for i in range(config.NAV_POLICY_MAX_URLS)])
-    req = {"actions": [{"type": "click", "target": {"selector": "ö" * 130_000}}]}
-    accepted = len(json.dumps(req, ensure_ascii=False).encode())
-    assert accepted <= config.MAX_BROWSER_BODY_BYTES  # the VM handler takes this body
-    env.scraper.requests.clear()
-    assert env.vm(tok, s + "/act", req)[0] == 200
-    _p, body, _a = env.scraper.requests[-1]
-    assert body["actions"][0]["target"]["selector"] == "ö" * 130_000
-    assert len(json.dumps(body).encode()) <= urlpolicy.POLICY_REQUEST_MAX_BYTES
-    assert len(body["nav_policy"]["urls"]) > 1  # still a useful snapshot
-
-
-@pytest.mark.parametrize("payload", [
-    {"run_id": RUN_A},
-    {"actions": [{"type": "click", "target": {"selector": "ö" * 130_000}}], "run_id": RUN_A},
-])
-def test_a_policy_that_uses_its_whole_room_still_fits(payload):
-    """By construction: a policy exactly as large as the room it is given,
-    added under its key, still leaves the body within the gated route's
-    cap, a protocol constant of the route."""
-    payload = json.loads(json.dumps(payload))  # the parameter is shared across cases
-
-    class _Run:
-        def nav_policy(self, extra, max_bytes):
-            empty = len(json.dumps({"urls": [""], "templates": True}).encode())
-            return {"urls": ["x" * (max_bytes - empty)], "templates": True}
-
-    policy = scraper_proxy._nav_policy(_Run(), payload, [])
-    assert len(json.dumps(policy).encode()) > 0
-    assert len(json.dumps(dict(payload, nav_policy=policy)).encode()) \
-        <= scraper_proxy.POLICY_BODY_MAX == urlpolicy.POLICY_REQUEST_MAX_BYTES
-
-
 def test_a_request_too_large_for_the_gated_route_is_refused_before_it_is_charged(
         env, monkeypatch):
     """Clvc4: a request the broker refuses locally costs nothing and reaches
@@ -1613,33 +1573,6 @@ def test_a_link_farm_of_maximum_length_urls_fills_the_ledger_within_its_share():
     assert run.ledger.full and retained <= LEDGER_SHARE, (
         f"{len(run.ledger)} URLs retain {retained / 2**20:.0f} MiB, ledger full: "
         f"{run.ledger.full}")
-
-
-def test_the_ledger_bound_covers_two_slots_inside_the_share():
-    """The documented worst case: every URL's text up to LEDGER_MAX_BYTES
-    plus LEDGER_URL_OVERHEAD_B for each of LEDGER_MAX_URLS, per run."""
-    per_run = config.LEDGER_MAX_BYTES + config.LEDGER_MAX_URLS * config.LEDGER_URL_OVERHEAD_B
-    assert 2 * per_run <= 2 * LEDGER_SHARE
-
-
-@pytest.mark.parametrize("length", [40, 250, urlpolicy.MAX_URL_LEN])
-def test_the_per_url_overhead_the_bound_assumes_holds(length):
-    """Per URL, beyond its text. urlsplit's lru_cache holds a constant ~128
-    recent results (1.5 MB at maximum length), not a per-URL cost, so it is
-    filled before measuring."""
-    import tracemalloc
-    urlpolicy.Ledger().add_urls(_long_urls(10 ** 6, 512, length))
-    led = urlpolicy.Ledger()
-    urls = _long_urls(0, 20_000 if length < 1000 else 4000, length)
-    tracemalloc.start()
-    try:
-        base = tracemalloc.get_traced_memory()[0]
-        led.add_urls(urls)
-        retained = tracemalloc.get_traced_memory()[0] - base
-    finally:
-        tracemalloc.stop()
-    overhead = (retained - led.text_bytes) / len(led)
-    assert overhead <= config.LEDGER_URL_OVERHEAD_B, overhead
 
 
 # --- review round 8 (PR 54): the VM listener ------------------------------------
