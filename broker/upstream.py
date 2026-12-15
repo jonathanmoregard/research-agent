@@ -177,9 +177,39 @@ def call(ctx: Ctx, api: str, method: str, url: str, headers: dict,
                          "timeout" if e.kind is Failure.TIMEOUT else "upstream") from None
 
 
+# Deepest JSON the broker takes in (an upstream API, the scraper, the VM).
+# Every walk over a parsed value (the reply scrub, the decisions URL check)
+# recurses, so a value nested past Python's recursion limit raised
+# RecursionError and the call got no reply. No real answer or request comes
+# near this depth.
+MAX_JSON_DEPTH = 64
+
+
+class TooDeep(ValueError):
+    pass
+
+
+def loads_bounded(text: str | bytes):
+    """json.loads, raising TooDeep for a value nested past MAX_JSON_DEPTH."""
+    try:
+        value = json.loads(text)
+    except RecursionError:
+        raise TooDeep() from None
+    stack = [(value, 1)]
+    while stack:
+        v, depth = stack.pop()
+        if isinstance(v, (dict, list)):
+            if depth > MAX_JSON_DEPTH:
+                raise TooDeep()
+            stack.extend((x, depth + 1) for x in (v.values() if isinstance(v, dict) else v))
+    return value
+
+
 def parse_json(api: str, data: bytes):
     try:
-        return json.loads(data.decode("utf-8", errors="replace"))
+        return loads_bounded(data.decode("utf-8", errors="replace"))
+    except TooDeep:
+        raise RouteError(502, f"{api} returned JSON nested too deep", "upstream") from None
     except json.JSONDecodeError:
         raise RouteError(502, f"{api} returned non-JSON", "upstream") from None
 

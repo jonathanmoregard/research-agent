@@ -281,8 +281,8 @@ class _Handler(BaseHTTPRequestHandler):
         if length == 0:
             return {}
         try:
-            body = json.loads(self.rfile.read(length))
-        except (json.JSONDecodeError, UnicodeDecodeError):
+            body = upstream.loads_bounded(self.rfile.read(length))
+        except (json.JSONDecodeError, UnicodeDecodeError, upstream.TooDeep):
             return None
         return body if isinstance(body, dict) else None
 

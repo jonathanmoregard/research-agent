@@ -20,7 +20,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 
-from broker import config
+from broker import config, upstream
 from broker.runs import RUN_GONE, RouteError, Run, log
 from scraper import urlpolicy
 
@@ -172,7 +172,10 @@ class Scraper:
         if len(raw) > MAX_SCRAPER_REPLY_BYTES:
             raise RouteError(502, "scraper response too large", "scraper_error")
         try:
-            body = json.loads(raw.decode("utf-8", errors="replace"))
+            body = upstream.loads_bounded(raw.decode("utf-8", errors="replace"))
+        except upstream.TooDeep:
+            raise RouteError(502, "scraper returned JSON nested too deep",
+                             "scraper_error") from None
         except json.JSONDecodeError:
             raise RouteError(502, "scraper returned non-json", "scraper_error") from None
         return status, body if isinstance(body, dict) else {}

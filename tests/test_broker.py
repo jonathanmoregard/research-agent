@@ -1826,6 +1826,66 @@ def test_a_numeric_credential_inside_a_reply_number_keeps_the_reply_json(env):
     assert status == 200 and reply["status"] == "ok", raw
 
 
+def _nested(depth: int, leaf) -> object:
+    for _ in range(depth):
+        leaf = [leaf]
+    return leaf
+
+
+@pytest.mark.parametrize("depth", [2000, 200000])
+def test_deeply_nested_upstream_json_gets_an_answer_and_no_secret(env, depth):
+    """Exa `decisions` pass through to the reply; nested ~2000 deep (which
+    json.loads accepts) the recursive reply scrub raised RecursionError, and
+    deeper still json.loads itself did: no reply for a call already charged.
+    The call must be answered, as JSON, with no credential in it."""
+    key = env.app.creds["exa-api-key"]
+    env.transport.answers["https://api.exa.ai/search"] = (200, (
+        b'{"results": [], "decisions": ' + b"[" * depth + json.dumps(key).encode()
+        + b"]" * depth + b"}"))
+    srv = _serve_vm(env.app)
+    try:
+        status, raw = _vm_call(srv, env.register(), "/v1/exa/search",
+                               {"query": "mailgun", "decisions": DECISIONS})
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert key.encode() not in raw
+    reply = json.loads(raw.decode("utf-8"))
+    assert status == 502 and reply == {
+        "status": "error", "error": "Exa returned JSON nested too deep"}, raw
+
+
+def test_deeply_nested_scraper_json_gets_an_answer(env):
+    """A scraper reply passes through to the VM; nested 2000 deep the reply
+    scrub raised RecursionError and the charged call got no reply."""
+    env.scraper.replies["/render"] = _page("https://x.example/", deep=_nested(2000, 1))
+    srv = _serve_vm(env.app)
+    try:
+        status, raw = _vm_call(srv, env.register(prompt_urls=["https://x.example/"]),
+                               "/v1/scraper/render", {"url": "https://x.example/"})
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    reply = json.loads(raw.decode("utf-8"))
+    assert status == 502 and reply == {
+        "status": "error", "error": "scraper returned JSON nested too deep"}, raw
+
+
+def test_deeply_nested_request_json_gets_an_answer(env):
+    """The same from the VM side: a `decisions` question nested 2000 deep
+    made the broker's URL check recurse past the limit, so the call got no
+    reply. It is refused as bad JSON, and Exa is not called."""
+    body = {"query": "x", "decisions": {"questions": {"q": _nested(2000, "x")}}}
+    srv = _serve_vm(env.app)
+    try:
+        status, raw = _vm_call(srv, env.register(), "/v1/exa/search", body)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert status == 400 and json.loads(raw)["error"] == "bad json", raw
+    assert env.transport.calls == []
+
+
 # The User-Agent each API saw before the cutover (agent/shims on main):
 # Exa, Tavily and EUIPO went out through curl_cffi with impersonate="chrome"
 # and no User-Agent header, so curl_cffi sent Chrome's; eBay and Tradera
