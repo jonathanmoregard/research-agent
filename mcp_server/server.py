@@ -1267,9 +1267,9 @@ def _broker_deregister(report_id: str) -> None:
 #
 # The first command refuses a guest whose /workspace still holds the
 # pre-broker run-agent.sh (exit 14, before a field is read): that script
-# would run the agent with no key and no URL gate. Then five NUL-terminated
-# stdin fields: the protocol version, the claude token, the codex auth JSON,
-# the broker run token, the prompt. No third-party key exists on this path.
+# would run the agent with no key and no URL gate. Then four NUL-terminated
+# stdin fields: the claude token, the codex auth JSON, the broker run token,
+# the prompt. No third-party key exists on this path.
 #
 # The prompt reaches run-agent.sh through a pipe (process substitution), not
 # a temp file: `exec` replaces the shell, so an EXIT trap removing a temp
@@ -1347,9 +1347,9 @@ def _dial_agent(
     """One ssh dial to the microvm (with rc=255 transport retry).
 
     Connects to the agent's sshd on RESEARCH_SSH_HOST:RESEARCH_SSH_PORT,
-    registers each attempt as a broker run, streams five null-terminated
-    fields over stdin (protocol version, provider auth, run token, prompt
-    body), waits for run-agent.sh inside the VM to complete, and
+    registers each attempt as a broker run, streams four null-terminated
+    fields over stdin (claude token, codex auth, run token, prompt body),
+    waits for run-agent.sh inside the VM to complete, and
     deregisters the run.
 
     Returns (exit_code, combined_output). Raises _BrokerUnavailable when no
