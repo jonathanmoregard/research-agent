@@ -928,10 +928,39 @@ def test_real_listeners_over_tcp_and_unix(env, tmp_path):
 
 
 def test_a_scraper_call_fits_the_shim_wait():
-    # The shim must always see the broker's answer, never its own timeout,
-    # even for a call that first waited the longest for a route slot.
+    # The shim must always see the broker's answer, never its own timeout.
     for route, timeout in config.SCRAPER_TIMEOUT_S.items():
-        assert config.ROUTE_SLOT_WAIT_S + timeout + 5 <= config.SHIM_SCRAPER_TIMEOUT_S[route], route
+        assert timeout + 5 <= config.SHIM_SCRAPER_TIMEOUT_S[route], route
+
+
+def test_a_queued_render_waits_for_a_slot_inside_the_shim_wait(env, monkeypatch):
+    """A deep run renders five results at once over four render slots, and the
+    agent never retries a failed render. So the fifth waits for a slot as long
+    as the shim's wait leaves beside the scraper's share (here longer than a
+    default render's whole page budget, not a fixed 10 s), and is answered
+    before the shim stops waiting."""
+    env.scraper.replies["/render"] = _page("https://x.example/")
+    tok = env.register(prompt_urls=["https://x.example/"])
+    held, waits, sent = threading.Semaphore(0), [], []  # all four slots taken
+
+    class Slots:
+        def acquire(self, timeout):
+            waits.append(timeout)
+            threading.Timer(0.2, held.release).start()  # one render finishes
+            return held.acquire(timeout=timeout)
+
+        def release(self):
+            held.release()
+
+    env.app._sems["render"] = Slots()
+    send = env.app.scraper.send_for_run
+    monkeypatch.setattr(env.app.scraper, "send_for_run",
+                        lambda *a, **k: sent.append(a[4]) or send(*a, **k))
+    status, reply = env.vm(tok, "/v1/scraper/render", {"url": "https://x.example/"})
+    assert status == 200, reply
+    (wait,), (scraper_wait,) = waits, sent
+    assert wait > 30
+    assert wait + scraper_wait + 5 <= config.SHIM_SCRAPER_TIMEOUT_S["render"]
 
 
 # --- malformed bodies ---------------------------------------------------------
@@ -1263,6 +1292,19 @@ def test_a_scraper_call_is_bounded_by_wall_clock(env, monkeypatch):
     elapsed = time.monotonic() - t0
     assert elapsed <= T + SLACK, f"render took {elapsed:.2f}s with a {T}s timeout"
     assert status == 502, reply
+
+
+def test_a_token_wait_never_runs_past_the_route_deadline(env):
+    """A call queued behind another call's OAuth mint stops at its own deadline."""
+    run = env.app.registry.lookup(env.register())
+    ctx = server.upstream.Ctx(run=run, creds=dict(CREDS), transport=env.transport,
+                              deadline=time.monotonic() + 0.3)
+    trademark.EUIPO_TOKEN.lock.acquire()  # another call is minting
+    threading.Timer(1.5, trademark.EUIPO_TOKEN.lock.release).start()
+    t0 = time.monotonic()
+    with pytest.raises(server.RouteError) as e:
+        trademark.euipo_search(ctx, {"name": "lamp"})
+    assert e.value.status == 504 and time.monotonic() - t0 < 1.0
 
 
 def test_a_pacing_wait_never_runs_past_the_route_deadline(env):

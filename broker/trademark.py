@@ -162,7 +162,7 @@ def euipo_search(ctx: upstream.Ctx, args: dict) -> dict:
         raise RouteError(503, "EUIPO not configured (no EUIPO client on the broker)",
                          "not_configured")
     ctx.run.spend("euipo")
-    token = EUIPO_TOKEN.get(lambda: _mint(ctx))
+    token = EUIPO_TOKEN.get(lambda: _mint(ctx), ctx)
     url = SEARCH_URL + "?" + urllib.parse.urlencode({"page": 0, "size": size, "filter": filt})
     status, data = upstream.call(ctx, "EUIPO search", "GET", url, {
         "Authorization": f"Bearer {token}",

@@ -129,26 +129,37 @@ class Broker:
             ctx = upstream.Ctx(run=run, creds=self.creds, transport=self.transport,
                                deadline=time.monotonic() + config.KEYED_ROUTE_DEADLINE_S,
                                sleep=self.sleep)
-            return self._limited(name, lambda: fn(ctx, body))
-        sp, sc = scraper_proxy, self.scraper
+            return self._limited(name, ctx.deadline - upstream.SEND_MARGIN_S,
+                                 lambda: fn(ctx, body))
+        sp, sc, until = scraper_proxy, self.scraper, self._slot_deadline
         if path == "/v1/scraper/render":
-            return self._limited("render", lambda: sp.render(sc, run, body))
+            return self._limited("render", until("render", body),
+                                 lambda: sp.render(sc, run, body))
         if path == "/v1/scraper/intercept":
-            return self._limited("render", lambda: sp.intercept(sc, run, body))
+            return self._limited("render", until("intercept", body),
+                                 lambda: sp.intercept(sc, run, body))
         if path == "/v1/scraper/session/open":
-            return self._limited("browse", lambda: sp.session_open(sc, run, body))
+            return self._limited("browse", until("open", body),
+                                 lambda: sp.session_open(sc, run, body))
         m = _SESSION_PATH.match(path)
         if m:
             sid, op = m.group(1), m.group(2)
             if op == "act":
-                return self._limited("browse", lambda: sp.session_act(
+                return self._limited("browse", until("act", body), lambda: sp.session_act(
                     sc, run, sid, body, self.registry.owner_of))
             return sp.session_op(sc, run, sid, op, body, self.registry.owner_of)
         raise RouteError(404, "not found", "not_found")
 
-    def _limited(self, name: str, fn):
+    @staticmethod
+    def _slot_deadline(route: str, body: dict) -> float:
+        """Until when a scraper call may wait for a slot: the scraper's share
+        still ends SHIM_MARGIN_S before the shim stops waiting."""
+        return (time.monotonic() + config.SHIM_SCRAPER_TIMEOUT_S[route]
+                - config.SHIM_MARGIN_S - scraper_proxy.scraper_wait_s(route, body))
+
+    def _limited(self, name: str, until: float, fn):
         sem = self._sems[name]
-        if not sem.acquire(timeout=config.ROUTE_SLOT_WAIT_S):
+        if not sem.acquire(timeout=max(0.0, until - time.monotonic())):
             raise RouteError(503, f"{name}: broker busy, retry shortly", "busy")
         try:
             return fn()

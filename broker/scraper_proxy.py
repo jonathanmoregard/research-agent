@@ -230,6 +230,16 @@ def _timeout(req: dict, default: int = 30000) -> int:
         raise RouteError(400, "timeout_ms must be a number", "bad_request") from None
 
 
+def scraper_wait_s(route: str, req: dict) -> float:
+    """How long the broker waits on the scraper for this call: the route's
+    SCRAPER_TIMEOUT_S less the page budget its timeout_ms leaves unused (the
+    scraper bounds render, intercept and open by timeout_ms; act has none)."""
+    if route == "act":
+        return config.SCRAPER_TIMEOUT_S[route]
+    unused_ms = urlpolicy.TIMEOUT_STEPS[-1] - _timeout(req)
+    return config.SCRAPER_TIMEOUT_S[route] - unused_ms / 1000
+
+
 def _typed(run: Run, fills: list[str], keys: list[str]) -> int:
     """Per-call typed rule + press grammar; returns the per-run cost."""
     for key in keys:
@@ -291,7 +301,7 @@ def render(scraper: Scraper, run: Run, req: dict) -> dict:
     timeout_ms = _timeout(req)
     status, out = scraper.send_for_run(run, Cost("render"), "/render",
                                        {"url": url, "timeout_ms": timeout_ms},
-                                       config.SCRAPER_TIMEOUT_S["render"])
+                                       scraper_wait_s("render", req))
     out = _ok_or_raise(status, out)
     # Never harvested: requested_url (model-authored).
     _harvest(run, out, [out.get("text"), out.get("html")])
@@ -321,7 +331,7 @@ def intercept(scraper: Scraper, run: Run, req: dict) -> dict:
     payload = {"url": url, "actions": actions, "capture_patterns": patterns,
                "timeout_ms": timeout_ms, "run_id": run.run_id}
     status, out = scraper.send_for_run(run, Cost("render", len(actions), typed), "/intercept",
-                                       payload, config.SCRAPER_TIMEOUT_S["intercept"],
+                                       payload, scraper_wait_s("intercept", req),
                                        _nav_policy(run, payload, [url]))
     out = _ok_or_raise(status, out)
     texts: list[str] = []
@@ -356,7 +366,7 @@ def session_open(scraper: Scraper, run: Run, req: dict) -> dict:
     payload = {"url": url, "viewport": viewport, "timeout_ms": timeout_ms,
                "run_id": run.run_id}
     status, out = scraper.send_for_run(run, Cost("browse", 1), "/session/open", payload,
-                                       config.SCRAPER_TIMEOUT_S["open"],
+                                       scraper_wait_s("open", req),
                                        _nav_policy(run, payload, [url]))
     out = _ok_or_raise(status, out)
     sid = out.get("session_id")

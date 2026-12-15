@@ -159,10 +159,14 @@ contains `://` or a host-plus-path token (`scraper/urlpolicy.py:search_query_err
 abandons a scraper command mid-run (an orphaned command would serialise every later one behind
 the single browser thread, `scraper/sessions.py:ACT_BUDGET_MS`). Keyed routes:
 `broker/config.py:KEYED_ROUTE_DEADLINE_S` (35 s) under `broker/config.py:SHIM_KEYED_TIMEOUT_S`
-(45 s); the deadline runs while the call waits for a route slot. Scraper routes: the slot wait
-(`broker/config.py:ROUTE_SLOT_WAIT_S`, 10 s) plus `broker/config.py:SCRAPER_TIMEOUT_S` under
+(45 s). Scraper routes: `broker/config.py:SCRAPER_TIMEOUT_S` under
 `broker/config.py:SHIM_SCRAPER_TIMEOUT_S`, mirrored in `agent/shims/broker_client.py:SCRAPER_TIMEOUT_S`
-(the jail cannot import `broker/`). Tests pin the ordering across all three files.
+(the jail cannot import `broker/`). Tests pin the ordering across all three files. Every wait
+inside a route (for a route slot, an OAuth token, marketplace pacing) runs inside one deadline
+set when the request arrives: keyed, the route deadline; scraper,
+`broker/config.py:SHIM_MARGIN_S` before the shim's wait, less the scraper's own share
+(`broker/scraper_proxy.py:scraper_wait_s`, smaller for a smaller `timeout_ms`). A default render
+queued behind four others can wait 40 s for a slot.
 
 ### 2.4 Run registration and auth
 

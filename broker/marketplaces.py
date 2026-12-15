@@ -326,7 +326,7 @@ def ebay_search(ctx: upstream.Ctx, args: dict) -> dict:
                               "broker). Report eBay as not searched; do not substitute "
                               "a scraped eBay page.", "not_configured")
     admit(ctx, "ebay", "eBay")
-    token = EBAY_TOKEN.get(lambda: _ebay_mint(ctx))
+    token = EBAY_TOKEN.get(lambda: _ebay_mint(ctx), ctx)
     pace(ctx, "ebay", "eBay")
     status, data = upstream.call(ctx, "eBay", "GET", url,
                                  dict(headers, Authorization=f"Bearer {token}"))

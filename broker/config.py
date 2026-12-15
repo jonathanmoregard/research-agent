@@ -95,11 +95,11 @@ KEYED_UPSTREAM_TIMEOUT_S = 30.0
 OAUTH_MINT_TIMEOUT_S = 10.0
 KEYED_ROUTE_DEADLINE_S = 35.0
 SHIM_KEYED_TIMEOUT_S = 45.0
-# How long a request waits for one of its route's UPSTREAM_CONCURRENCY slots
-# before `503 busy`. A keyed route's deadline already runs during this wait; a
-# scraper route's HTTP wait starts after it, so this wait plus
-# SCRAPER_TIMEOUT_S must stay under SHIM_SCRAPER_TIMEOUT_S (15 s apart).
-ROUTE_SLOT_WAIT_S = 10.0
+# A request waits for one of its route's UPSTREAM_CONCURRENCY slots inside
+# one deadline set when it arrives, then gets `503 busy`. Keyed: the route
+# deadline. Scraper: SHIM_MARGIN_S before the shim stops waiting, less what
+# the scraper call itself may take (scraper_proxy.scraper_wait_s).
+SHIM_MARGIN_S = 5.0
 # Connections the VM listener serves at once (one thread each); past it a
 # new connection is closed at once. A run token is checked from the headers,
 # so only a peer that sends them slowly can hold one for the 15 s read
@@ -113,6 +113,7 @@ ROUTE_SLOT_WAIT_S = 10.0
 VM_MAX_CONNECTIONS = 32
 # Scraper routes: broker -> scraper HTTP timeout per endpoint, for the whole
 # exchange (connect, send, every byte of the reply), not per socket operation.
+# At the largest timeout_ms; a call with a smaller one waits that much less.
 SCRAPER_TIMEOUT_S = {
     "render": 100.0,
     "intercept": 100.0,

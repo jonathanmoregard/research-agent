@@ -107,8 +107,12 @@ class TokenCache:
 
     RETIRED_KEPT = 4
 
-    def get(self, mint: Callable[[], tuple[str, float]], clock=time.time) -> str:
-        with self.lock:
+    def get(self, mint: Callable[[], tuple[str, float]], ctx: Ctx, clock=time.time) -> str:
+        """The live token, minted under the lock if stale. A wait for another
+        call's mint ends at this call's route deadline."""
+        if not self.lock.acquire(timeout=ctx.remaining(config.KEYED_ROUTE_DEADLINE_S)):
+            raise deadline_passed(ctx.deadline)
+        try:
             now = clock()
             if self.token and now < self.exp:
                 return self.token
@@ -117,6 +121,8 @@ class TokenCache:
             self.token = token
             self.exp = now + max(30.0, ttl - 60.0)
             return token
+        finally:
+            self.lock.release()
 
     def clear(self) -> None:
         with self.lock:
