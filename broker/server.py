@@ -75,14 +75,41 @@ class Broker:
                       for name in list(config.ROUTE_BUDGETS)}
 
     # --- secrets never leave ------------------------------------------------
-    def scrub(self, text: str) -> str:
+    def _secrets(self) -> list[str]:
         tokens = [t for c in (marketplaces.EBAY_TOKEN, trademark.EUIPO_TOKEN)
                   for t in c.secrets()]
-        secrets = [v for v in (*self.creds.values(), *tokens) if v and len(v) >= 6]
-        for s in secrets:
+        return [v for v in (*self.creds.values(), *tokens) if v and len(v) >= 6]
+
+    def scrub(self, text: str) -> str:
+        for s in self._secrets():
             if s in text:
                 text = text.replace(s, "[redacted]")
         return text
+
+    def reply_bytes(self, body: dict) -> bytes:
+        """A reply as sent: scrubbed value by value, never as serialized
+        text, so a redaction cannot break the JSON (an all-digit secret
+        inside a number). "replace": upstream JSON can carry half a
+        surrogate pair ("\\ud83d"), which json.loads keeps and UTF-8 cannot
+        encode."""
+        secrets = self._secrets()
+
+        def clean(v):
+            if isinstance(v, str):
+                for s in secrets:
+                    if s in v:
+                        v = v.replace(s, "[redacted]")
+                return v
+            if isinstance(v, dict):
+                return {clean(k): clean(x) for k, x in v.items()}
+            if isinstance(v, list):
+                return [clean(x) for x in v]
+            if isinstance(v, (int, float)) and not isinstance(v, bool) \
+                    and any(s in json.dumps(v) for s in secrets):
+                return "[redacted]"
+            return v
+
+        return json.dumps(clean(body), ensure_ascii=False).encode("utf-8", "replace")
 
     # --- VM listener ----------------------------------------------------------
     def vm_refusal(self, method: str, path: str, auth: str
@@ -237,9 +264,7 @@ class _Handler(BaseHTTPRequestHandler):
         return ca[0] if isinstance(ca, tuple) and ca else "unix"
 
     def _reply(self, status: int, body: dict) -> None:
-        # "replace": upstream JSON can carry half a surrogate pair ("\ud83d"),
-        # which json.loads keeps and UTF-8 cannot encode.
-        data = self.app.scrub(json.dumps(body, ensure_ascii=False)).encode("utf-8", "replace")
+        data = self.app.reply_bytes(body)
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))

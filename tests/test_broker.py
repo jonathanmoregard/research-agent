@@ -244,7 +244,7 @@ def test_keys_never_in_responses_or_logs(env, capsys):
     replies += [env.vm(tok, "/v1/exa/search", {"query": "x"}),
                 env.vm(tok, "/v1/ebay/search", {"query": "x"})]
     # Through the real HTTP writer (scrub happens there).
-    blob = "".join(env.app.scrub(json.dumps(r)) for _, r in replies)
+    blob = "".join(env.app.reply_bytes(r).decode() for _, r in replies)
     blob += capsys.readouterr().err
     for name, value in CREDS.items():
         assert value not in blob, name
@@ -1805,3 +1805,22 @@ def test_a_lone_surrogate_in_upstream_json_still_gets_a_reply(env):
     reply = json.loads(raw.decode("utf-8"))
     assert status == 200 and reply["status"] == "ok", raw
     assert reply["results"][0]["title"].startswith("cut ")
+
+
+def test_a_numeric_credential_inside_a_reply_number_keeps_the_reply_json(env):
+    """scrub() edited the serialized reply: an all-digit credential (a
+    Tradera app id is numeric) inside a number made it 7[redacted]8, which
+    is not JSON. The reply must stay JSON and still never carry the value."""
+    env.app.creds["tradera-app-id"] = "123456"
+    env.transport.answers["https://api.tradera.com/"] = (
+        200, {"items": [], "totalNumberOfItems": 71234568})
+    srv = _serve_vm(env.app)
+    try:
+        status, raw = _vm_call(srv, env.register(), "/v1/tradera/search",
+                               {"query": "vattenkokare"})
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert b"123456" not in raw, raw
+    reply = json.loads(raw.decode("utf-8"))
+    assert status == 200 and reply["status"] == "ok", raw
