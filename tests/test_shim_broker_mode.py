@@ -342,3 +342,32 @@ def test_codex_passes_the_broker_names_to_every_broker_shim():
 def test_mcp_json_has_no_env():
     cfg = json.loads((REPO / "agent" / ".mcp.json").read_text())
     assert all("env" not in s for s in cfg["mcpServers"].values())
+
+
+# --- close-out review: page-text answers fit the tool-result limit -------------------
+
+def test_exa_full_text_of_many_results_fits_the_agent_output_cap(broker, capsys):
+    """15 results x 8000 chars of fullText is ~120 KB, over the tool-result
+    limit render_shim already caps its answers at."""
+    broker.answer("/v1/exa/search", {"results": [
+        {"title": f"T{i}", "url": f"https://a.example/{i}", "publishedDate": "",
+         "author": "", "highlights": [], "text": "ж" * 8000} for i in range(15)]})
+    text, err, _ = call(exa_shim, "web_search_exa",
+                        {"query": "kettles", "numResults": 15, "fullText": True}, capsys)
+    assert not err, text
+    assert len(text.encode("utf-8")) <= render_shim.AGENT_OUTPUT_BYTES
+    assert "https://a.example/0" in text and "shim-truncated" in text
+    assert text.rstrip().endswith("</untrusted_external_content>")
+
+
+def test_tavily_raw_content_of_many_results_fits_the_agent_output_cap(broker, capsys):
+    broker.answer("/v1/tavily/search", {"answer": "", "results": [
+        {"title": f"T{i}", "url": f"https://a.example/{i}", "content": "c",
+         "raw_content": "ж" * 4000} for i in range(20)]})
+    text, err, _ = call(tavily_shim, "tavily_search",
+                        {"query": "kettles", "max_results": 20,
+                         "include_raw_content": True}, capsys)
+    assert not err, text
+    assert len(text.encode("utf-8")) <= render_shim.AGENT_OUTPUT_BYTES
+    assert "https://a.example/0" in text and "shim-truncated" in text
+    assert text.rstrip().endswith("</untrusted_external_content>")

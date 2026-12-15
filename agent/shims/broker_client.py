@@ -28,6 +28,12 @@ SCRAPER_TIMEOUT_S = {
     "close": 150.0,
 }
 MAX_REPLY_BYTES = 8 * 1024 * 1024
+# Ceiling on one search answer handed to the agent, as render_shim's
+# AGENT_OUTPUT_BYTES: past the clients' tool-result limit an answer is
+# spooled to a file instead of shown. 1 KiB of it is left for the untrusted
+# wrapper the shim adds after the cut.
+AGENT_OUTPUT_BYTES = 40 * 1024
+_WRAP_RESERVE_BYTES = 1024
 UNAVAILABLE = "broker unavailable (infra)"
 NO_TOKEN = ("no broker run token in this jail: the research-agent MCP server that "
             "started this run is out of date (reconnect the research-agent MCP)")
@@ -90,3 +96,14 @@ def post(path: str, body: dict, timeout_s: float,
         raise BrokerError(msg if isinstance(msg, str) and msg else f"broker HTTP {status}",
                           status, body if isinstance(body, str) else "")
     return reply
+
+
+def fit_output(text: str, hint: str) -> str:
+    """`text` cut to fit AGENT_OUTPUT_BYTES (UTF-8) once wrapped, with a
+    note naming `hint`, how to ask for less."""
+    data = text.encode("utf-8", "replace")
+    room = AGENT_OUTPUT_BYTES - _WRAP_RESERVE_BYTES
+    if len(data) <= room:
+        return text
+    note = f"\n\n[shim-truncated: answer over {AGENT_OUTPUT_BYTES // 1024} KiB; {hint}]"
+    return data[:room - len(note.encode("utf-8"))].decode("utf-8", "ignore") + note

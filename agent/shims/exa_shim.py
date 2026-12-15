@@ -271,7 +271,8 @@ def _tool_web_search_exa(args: dict) -> str:
                      if isinstance(r, dict)) or "(no results)"
     if decisions is not None:
         text = _format_decisions(body, decisions["questions"]) + "\n" + text
-    return _wrap_untrusted(text)
+    return _wrap_untrusted(broker_client.fit_output(
+        text, "lower numResults, or leave fullText off"))
 
 
 TOOL_IMPL = {

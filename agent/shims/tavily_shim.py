@@ -77,7 +77,8 @@ def _tool_tavily_search(args: dict) -> str:
             snippet = (r.get("content") or "")[:1000]
         lines.append(f"Title: {title}\nURL: {url}\n\n{snippet}\n\n---")
     text = "\n".join(lines) if lines else "(no results)"
-    return _wrap_untrusted(text)
+    return _wrap_untrusted(broker_client.fit_output(
+        text, "lower max_results, or leave include_raw_content off"))
 
 
 TOOL_IMPL = {
