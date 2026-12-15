@@ -928,9 +928,10 @@ def test_real_listeners_over_tcp_and_unix(env, tmp_path):
 
 
 def test_a_scraper_call_fits_the_shim_wait():
-    # The shim must always see the broker's answer, never its own timeout.
+    # The shim must always see the broker's answer, never its own timeout,
+    # even for a call that first waited the longest for a route slot.
     for route, timeout in config.SCRAPER_TIMEOUT_S.items():
-        assert timeout < config.SHIM_SCRAPER_TIMEOUT_S[route], route
+        assert config.ROUTE_SLOT_WAIT_S + timeout + 5 <= config.SHIM_SCRAPER_TIMEOUT_S[route], route
 
 
 # --- malformed bodies ---------------------------------------------------------

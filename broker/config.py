@@ -97,8 +97,9 @@ KEYED_ROUTE_DEADLINE_S = 35.0
 SHIM_KEYED_TIMEOUT_S = 45.0
 # How long a request waits for one of its route's UPSTREAM_CONCURRENCY slots
 # before `503 busy`. A keyed route's deadline already runs during this wait; a
-# scraper route's HTTP wait starts after it.
-ROUTE_SLOT_WAIT_S = 35.0
+# scraper route's HTTP wait starts after it, so this wait plus
+# SCRAPER_TIMEOUT_S must stay under SHIM_SCRAPER_TIMEOUT_S (15 s apart).
+ROUTE_SLOT_WAIT_S = 10.0
 # Connections the VM listener serves at once (one thread each); past it a
 # new connection is closed at once. A run token is checked from the headers,
 # so only a peer that sends them slowly can hold one for the 15 s read
