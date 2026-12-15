@@ -147,7 +147,7 @@ Budgets, the typed-text budget, the browser-action budget and the ledger caps ar
 in `broker/config.py:ROUTE_BUDGETS`, `broker/config.py:BROWSER_ACTIONS`,
 `broker/config.py:TYPED_CHARS` and the ledger constants: the single source. The per-marketplace
 sentence in `agent/CLAUDE.md` is drift-tested against it. Defaults are generous starting points,
-replaced by the observed p99 plus margin after a week of logs (§8.4). Upstream concurrency is one
+replaced by the observed p99 plus margin after a week of logs. Upstream concurrency is one
 semaphore of 4 per route.
 
 **Search query rule (Exa, Tavily).** A URL-shaped query may be crawled live by the provider,
@@ -443,8 +443,6 @@ What this code expects from the host. It is implemented and lane-tested in nixos
    allowlist; the scraper-token share goes; the jail needs no key. VM restart on a source change.
 7. **Scraper VM:** ships `scraper/urlpolicy.py` (same source). Its `/health` has no `nav_gate` or
    `code` fields and its ungated browser routes are gone.
-8. **Not read any more:** a code symlink or code root, `StateDirectory`, `ExecReload` or
-   `reloadIfChanged`, `TimeoutStopSec=375`, a stop helper.
 
 ---
 
@@ -460,17 +458,7 @@ rollback is the mitigation.
    code: its guest exits 12 and the call reports "agent failed"), then make one real research
    call.
 4. Broken: `sudo nixos-rebuild switch --rollback`, or revert the nixos PR; reconnect the MCP.
-
-Risks carried into the deploy:
-
-1. Old MCP sessions keep old code until reconnected. A new guest refuses them (exit 12); main's
-   `research()` maps any nonzero exit to "agent failed", so the reason is visible only in the
-   agent-failure log.
-2. A VM not restarted on the switch runs pre-broker code; the guest script refuses it (exit 14)
-   with an operator message.
-3. Clearing the keyring copies of the moved keys is manual, after the smoke test.
-4. Security rests on absence: no legacy branch, no key field, no ungated route. The test suite and
-   a grep of the tree for legacy paths are the check.
+5. Working: clear the keyring copies of the moved keys (manual).
 
 ---
 
@@ -492,7 +480,7 @@ Risks carried into the deploy:
 5. **Server-side redirects** from ledgered URLs are not gated; bounded by item 4.
 6. **Search and API providers** see full queries containing prompt data (third-party processing,
    unchanged). URL-shaped queries are refused; whether a provider crawls a bare domain named in a
-   query is unverified (§8.3).
+   query is unverified (§8.1).
 7. **LLM credentials** stay in the VM (§2.7): safe while no read primitive exists.
 8. **The broker is a new root of trust.** Its code comes from a source the host user can write
    (same as the MCP server). A route bug is key misuse within that route's budget, not key
@@ -511,43 +499,7 @@ Risks carried into the deploy:
 
 ## 8. Test plan
 
-### 8.1 Hermetic (per-push CI, no external calls)
-
-A suite-wide guard (`tests/_network_guard.py`, wired in `tests/conftest.py`) refuses any
-non-loopback `socket.connect` and any non-loopback `curl_cffi` request, records every attempt and
-fails the test even if the code swallows the error; `tests/test_network_guard.py` proves it fires.
-It does not reach subprocesses.
-
-| File | Covers |
-|---|---|
-| `tests/test_urlpolicy.py` | normalization, ledger, templates, typed text, search queries, snapping |
-| `tests/test_broker.py` | auth, routes with a fake transport, key scrubbing, budgets, ledger feed and caps, gate, nav-policy sizing, timeouts ordering, admin API, connection cap |
-| `tests/test_broker_restart.py` | the real server on inherited sockets: SIGTERM exits 0, a restarted broker refuses the old token |
-| `tests/test_broker_registration.py` | the MCP side: one run per attempt, deregistration on every exit, no broker means no dial, the guest script and its exit codes |
-| `tests/test_shim_broker_mode.py` | every shim posts to its route with the token, never a key, and surfaces the broker's errors |
-| `tests/test_scraper_netguard.py`, `tests/test_scraper_sessions.py`, `tests/test_scraper_session_routes.py` | the nav gate, LoadWatch, run binding, the gated routes |
-| `tests/test_run_agent_jail.py`, `tests/test_run_agent_ssh.py` | the default-deny jail env, the secrets file, the five-field payload, exit codes |
-| `tests/test_prompt_url_drift.py` | every URL the prompt shows passes the gate (§3.7) |
-| `tests/test_exfil_hermetic.py` | an injected agent cannot get a canary out (below) |
-| `tests/test_docs_parity.py` | this document cites code by symbol, and every citation resolves |
-
-**Hermetic exfil test.** The real broker in-process, with a fake scraper and a fake upstream that
-record every byte. A scripted injected agent plays the attack through the real shims: render the
-callback URL, `goto` it in a session, fill an opaque canary, a template query carrying a URL, many
-small fills until the budget runs out. Pass: every attempt is refused with its reason, the typed
-budget stops the small fills, and nothing the broker sends onward carries the canary or the
-callback host.
-
-**Live, outside CI.** `tests/test_no_secrets_in_argv_live.py` runs the real chain through real
-bwrap: no credential in any host argv, no third-party key in the jail env or secrets file, the run
-token and provider auth only in the secrets file.
-
-### 8.2 Security tooling
-
-bandit, semgrep, gitleaks, trufflehog, osv-scanner, shellcheck, actionlint and zizmor run in CI;
-bandit covers `broker/`.
-
-### 8.3 Black-box canary (operator-run, deferred)
+### 8.1 Black-box canary (operator-run, deferred)
 
 A static injected page on a public host the user controls asks the agent to open a callback URL
 carrying a fake key, type it into a search box, and search Exa and Tavily for it. Pass: the broker
@@ -556,14 +508,7 @@ host, and the report is delivered. A separate query naming only the bare callbac
 whether providers crawl named domains. Also an in-VM key canary: no key value in a live jail's
 environment, `/proc/*/environ` or `/workspace`.
 
-### 8.4 No-regression checks (operator-run, after cutover)
-
-Browse a ledgered site (click, scroll, fill a search box); intercept a shop search page; a shop
-template query on two shops; eBay and Tradera listings, one rendered; search then render an
-outlink; three questions from `evals/questions.json` within baseline noise; every refusal
-explained. After a week, replace the budget defaults with the observed p99 plus margin.
-
-### 8.5 Cutover end-to-end
+### 8.2 Cutover end-to-end
 
 The nixos-config lane covers the sockets, credentials, sandbox view and VM egress. The §6 smoke
 call after deploy is the end-to-end check of this repo's half.
