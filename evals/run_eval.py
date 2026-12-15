@@ -24,7 +24,6 @@ _SECRET_FILES = {
     "ANTHROPIC_API_KEY": "anthropic-api-key",
     "OPENAI_API_KEY": "openai-api-key",
     "EXA_API_KEY": "exa-api-key",
-    "TAVILY_API_KEY": "tavily-api-key",
     "CLAUDE_CODE_OAUTH_TOKEN": "claude-token",
 }
 

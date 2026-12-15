@@ -88,15 +88,17 @@ def _stop(proc: subprocess.Popen) -> int:
 
 def _wait_listening(admin_path: str) -> None:
     deadline = time.monotonic() + 10
+    last: object = None
     while True:
         try:
             status, _ = _request(_UnixHTTP(admin_path), "GET", "/admin/health")
             if status == 200:
                 return
-        except OSError:
-            pass
+            last = f"HTTP {status}"
+        except OSError as e:  # not listening yet: keep polling
+            last = e
         if time.monotonic() > deadline:
-            pytest.fail("broker never answered /admin/health")
+            pytest.fail(f"broker never answered /admin/health (last: {last!r})")
         time.sleep(0.05)
 
 

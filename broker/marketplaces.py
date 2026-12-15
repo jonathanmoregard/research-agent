@@ -319,7 +319,7 @@ def _ebay_mint(ctx: upstream.Ctx) -> tuple[str, float]:
         cap_s=config.OAUTH_MINT_TIMEOUT_S)
     if status >= 400:
         # A quota or policy refusal of the mint closes eBay for the run like
-        # one of the search (the legacy shim did the same): otherwise every
+        # one of the search (the pre-broker shim did the same): otherwise every
         # later search mints again into the same refusal.
         close_on_refusal(ctx, "ebay", status)
         raise RouteError(502, f"eBay auth HTTP {status}", "upstream", upstream_status=status)
