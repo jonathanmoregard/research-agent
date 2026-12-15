@@ -99,6 +99,10 @@ _QUESTION_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _QUESTION_KEYS = {"type", "instructions", "criteria"}
 _MAX_QUESTION_CHARS = 5000
 _MAX_TOTAL_CHARS = 15000
+# The broker's cap on the whole object, measured as it measures it: escaped
+# JSON bytes, so a non-ASCII character counts 6 (mirrors
+# broker/search.py MAX_DECISIONS_BYTES; tests/test_shim_broker_mode.py pins it).
+_MAX_DECISIONS_BYTES = 24 * 1024
 
 
 def _text(value: object) -> bool:
@@ -163,6 +167,11 @@ def _validate_decisions(decisions: object) -> dict:
     total = sum(_validate_question(name, q) for name, q in questions.items())
     if total > _MAX_TOTAL_CHARS:
         raise RuntimeError(f"decisions: all questions total {total} chars, max {_MAX_TOTAL_CHARS}")
+    size = len(json.dumps(decisions).encode("utf-8"))
+    if size > _MAX_DECISIONS_BYTES:
+        raise RuntimeError(
+            f"decisions: {size} bytes as JSON, max {_MAX_DECISIONS_BYTES} "
+            "(a non-ASCII character counts 6): shorten the text")
     return decisions
 
 

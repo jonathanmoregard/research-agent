@@ -298,6 +298,39 @@ def test_shim_timeouts_mirror_the_broker():
     assert bc.SCRAPER_TIMEOUT_S == config.SHIM_SCRAPER_TIMEOUT_S
 
 
+def test_shim_decisions_cap_mirrors_the_broker():
+    from broker import search
+    assert exa_shim._MAX_DECISIONS_BYTES == search.MAX_DECISIONS_BYTES
+
+
+def _cyrillic_prompt_decisions(prompt_chars: int) -> dict:
+    return {"decisionPrompt": "\u0436" * prompt_chars,
+            "questions": {"q": {"type": "noul", "instructions": "Is it in stock?"}}}
+
+
+@pytest.mark.parametrize("prompt_chars", [1000, 4500])
+def test_decisions_the_shim_accepts_the_broker_accepts(prompt_chars):
+    """The shim and the broker measure `decisions` the same way: the shim
+    passed a 4500-char Cyrillic decisionPrompt (within its char limits)
+    that the broker refused as over 24 KiB of escaped JSON."""
+    from broker import search
+    from broker.runs import RouteError
+    d = _cyrillic_prompt_decisions(prompt_chars)
+    try:
+        exa_shim._validate_decisions(d)
+    except RuntimeError:
+        shim_ok = False
+    else:
+        shim_ok = True
+    try:
+        search._decisions({"decisions": d})
+    except RouteError:
+        broker_ok = False
+    else:
+        broker_ok = True
+    assert shim_ok == broker_ok, (prompt_chars, shim_ok, broker_ok)
+
+
 def test_codex_passes_the_broker_names_to_every_broker_shim():
     import tomllib
     cfg = tomllib.loads((REPO / "agent" / "codex-config.toml").read_text())
