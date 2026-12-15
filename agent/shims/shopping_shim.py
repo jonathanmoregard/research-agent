@@ -287,8 +287,8 @@ def format_tradera_items(body) -> str:
     for rec in records[:MAX_ITEMS]:
         h = normalize_tradera_item(rec)
         if not any(h.values()):
-            lines.append("- (unparsed record) raw: "
-                         + json.dumps(rec, ensure_ascii=False)[:600])
+            # The broker keeps only named fields: an unknown record is {}.
+            lines.append("- (no recognised Tradera field in this record)")
             continue
         parts = [_clip(h["title"]) or "(no title)"]
         if h["buy_now"] is not None:
@@ -312,10 +312,10 @@ def format_tradera_items(body) -> str:
         any_url = any_url or bool(h["url"])
     if not any_url:
         # The documented itemUrl was missing or unusable on every record:
-        # show one record raw so the actual shape is visible, instead of
-        # silently listing items nobody can open.
+        # show what the first record did carry, instead of silently listing
+        # items nobody can open.
         lines.append(
-            "(no usable listing URL in this response; first record raw: "
+            "(no usable listing URL in this response; first record's fields: "
             + json.dumps(records[0], ensure_ascii=False)[:1500] + ")")
     return "\n".join(lines)
 
