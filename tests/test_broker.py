@@ -393,6 +393,19 @@ def test_ebay_canonical_urls_are_ledgered(env):
     assert all(run.check(u).allowed for u in urls)
 
 
+def test_a_raw_tradera_record_feeds_nothing_to_the_ledger(env):
+    """A record with no named field goes back as a capped raw dump; a link
+    inside it is data for the model to read, never a ledgered URL."""
+    tok = env.register()
+    link = "https://www.tradera.com/item/99/renamed"
+    env.transport.answers[marketplaces.TRADERA_SEARCH_URL] = (
+        200, {"items": [{"ItemLink": link, "Title": "x"}], "totalNumberOfItems": 1})
+    status, reply = env.vm(tok, "/v1/tradera/search", {"query": "x"})
+    assert status == 200 and set(reply["items"][0]) == {"raw"}
+    assert link in reply["items"][0]["raw"]
+    assert not env.app.registry.lookup(tok).check(link).allowed
+
+
 # --- ledger feed --------------------------------------------------------------------------
 
 def test_search_results_feed_the_ledger_but_not_tavily_answer(env):
@@ -959,8 +972,42 @@ def test_a_queued_render_waits_for_a_slot_inside_the_shim_wait(env, monkeypatch)
     status, reply = env.vm(tok, "/v1/scraper/render", {"url": "https://x.example/"})
     assert status == 200, reply
     (wait,), (scraper_wait,) = waits, sent
-    assert wait > 30
     assert wait + scraper_wait + 5 <= config.SHIM_SCRAPER_TIMEOUT_S["render"]
+    assert wait > 30
+
+
+def test_a_call_that_gets_no_route_slot_is_answered_as_busy(env):
+    """A request whose route slots stay taken for its whole wait is answered
+    503 busy, never dropped and never sent upstream. A keyed route waits the
+    route deadline less SEND_MARGIN_S, so its answer still fits the shim."""
+    waits: list[float] = []
+
+    class Full:
+        """Every slot of the route taken for longer than any caller waits."""
+
+        def acquire(self, timeout):
+            waits.append(timeout)
+            return False
+
+        def release(self):
+            raise AssertionError("released a slot it never took")
+
+    env.app._sems["euipo"] = env.app._sems["render"] = Full()
+    tok = env.register(prompt_urls=["https://x.example/"])
+    status, reply, run, reason = env.app.handle_vm(
+        "POST", "/v1/euipo/search", f"Bearer {tok}", {"name": "lamp"})
+    assert (status, reason) == (503, "busy"), reply
+    assert reply["error"] == "euipo: broker busy, retry shortly"
+    keyed_wait = config.KEYED_ROUTE_DEADLINE_S - server.upstream.SEND_MARGIN_S
+    assert keyed_wait - 1.0 <= waits[0] <= keyed_wait, waits
+    assert keyed_wait + 5 <= config.SHIM_KEYED_TIMEOUT_S
+
+    status, reply, _run, reason = env.app.handle_vm(
+        "POST", "/v1/scraper/render", f"Bearer {tok}", {"url": "https://x.example/"})
+    assert (status, reason) == (503, "busy"), reply
+    assert reply["error"] == "render: broker busy, retry shortly"
+    assert run.summary()["refusals"] == {"busy": 2}
+    assert env.transport.calls == [] and env.scraper.requests == []
 
 
 # --- malformed bodies ---------------------------------------------------------
@@ -1295,16 +1342,35 @@ def test_a_scraper_call_is_bounded_by_wall_clock(env, monkeypatch):
 
 
 def test_a_token_wait_never_runs_past_the_route_deadline(env):
-    """A call queued behind another call's OAuth mint stops at its own deadline."""
+    """A call queued behind another call's OAuth mint stops at its own deadline.
+
+    The deadline has to leave a real wait beside SEND_MARGIN_S: with less than
+    that margin left the route is refused before it ever reaches the lock, so
+    an unbounded acquire would pass the test too. The refusal must therefore
+    come after waiting the whole budget, and no longer."""
+    wait = 0.4
     run = env.app.registry.lookup(env.register())
     ctx = server.upstream.Ctx(run=run, creds=dict(CREDS), transport=env.transport,
-                              deadline=time.monotonic() + 0.3)
+                              deadline=time.monotonic() + server.upstream.SEND_MARGIN_S + wait)
+    budget = server.upstream.SEND_MARGIN_S + wait  # what Ctx.remaining leaves the acquire
     trademark.EUIPO_TOKEN.lock.acquire()  # another call is minting
-    threading.Timer(1.5, trademark.EUIPO_TOKEN.lock.release).start()
-    t0 = time.monotonic()
-    with pytest.raises(server.RouteError) as e:
-        trademark.euipo_search(ctx, {"name": "lamp"})
-    assert e.value.status == 504 and time.monotonic() - t0 < 1.0
+    # Only so an unbounded acquire fails the test instead of hanging the suite.
+    hang_breaker = threading.Timer(budget + SLACK + 5.0,
+                                   trademark.EUIPO_TOKEN.lock.release)
+    hang_breaker.start()
+    try:
+        t0 = time.monotonic()
+        with pytest.raises(server.RouteError) as e:
+            trademark.euipo_search(ctx, {"name": "lamp"})
+        elapsed = time.monotonic() - t0
+    finally:
+        hang_breaker.cancel()
+        if trademark.EUIPO_TOKEN.lock.locked():
+            trademark.EUIPO_TOKEN.lock.release()
+    assert e.value.status == 504
+    assert elapsed >= wait, f"refused after {elapsed:.2f}s, without waiting for the mint"
+    assert elapsed < budget + SLACK, f"waited {elapsed:.2f}s on a {budget:.2f}s budget"
+    assert env.transport.calls == []
 
 
 def test_a_pacing_wait_never_runs_past_the_route_deadline(env):
