@@ -29,7 +29,7 @@ from __future__ import annotations
 import math
 import re
 from dataclasses import dataclass, field
-from urllib.parse import parse_qsl, quote, unquote_plus, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote, unquote_plus, urlsplit, urlunsplit
 
 MAX_URL_LEN = 4096
 # Body caps of the scraper's HTTP API, here so the broker (the sender) and the
@@ -258,24 +258,58 @@ def press_key_error(key) -> str | None:
 
 
 # Search query rule (Exa, Tavily). A provider may crawl a URL-shaped query
-# live, which would turn a search into a fetch of a model-built URL. A bare
-# domain ("ikea.se") stays allowed; a host followed by a path/query/fragment
-# with something after the delimiter is refused ("evil.example?k=..."),
-# while a version string like "3.12/3" is not (no letters after the dot).
-# The host may end in a root dot and carry a port, or be an IPv4/IPv6
-# literal ("evil.example.:443/c", "203.0.113.5/c", "[2001:db8::1]/c").
-_SEARCH_URLISH = re.compile(
-    r"(?:\.[a-z]{2,}\.?|\b\d{1,3}(?:\.\d{1,3}){3}\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])"
-    r"(?::\d{1,5})?[/?#](?=\S)", re.IGNORECASE)
+# live, which would turn a search into a fetch of a model-built URL. Decided
+# by parsing, not by a TLD pattern: each whitespace-separated token is cut
+# at the http(s) authority terminators (/ \ ? #), and a piece with something
+# after its terminator is refused when urlsplit reads a host out of it (or
+# out of any part after a ':' in it, where a host could start again). A
+# host is an IP literal (bracketed, or four numeric labels) or a name of two
+# or more labels whose last is not a number, read the way a URL parser reads
+# it: percent-decoded and split at every IDNA label dot. So a bare domain
+# ("ikea.se", nothing after it) stays allowed, as do "3.12.1/3.13" (numeric
+# last label: a version) and "16:9/4:3" (no dot), while "evil.рф/c",
+# "evil.example:/c" and "203.0.113.5/c" are refused.
+_AUTHORITY_END = re.compile(r"[/\\?#]")
+_IDNA_DOTS = re.compile("[.。．｡]")   # RFC 3490 §3.1
+_IPV4_PART = re.compile(r"0x[0-9a-f]*|[0-9]+", re.IGNORECASE)
 MAX_DOTTED_TOKEN = 40
 SEARCH_QUERY_REFUSAL = "search query must not contain a URL"
 
 
+def _names_host(authority: str) -> bool:
+    """True if a URL whose authority is `authority` names a host on the net."""
+    try:
+        host = urlsplit("//" + authority).hostname
+    except ValueError:  # an authority no URL parser accepts ("arr[0]")
+        return False
+    if not host:
+        return False
+    if ":" in host:     # only a bracketed literal, which urlsplit validated
+        return True
+    labels = [label for label in _IDNA_DOTS.split(unquote(host)) if label]
+    if len(labels) < 2:
+        return False
+    if not _IPV4_PART.fullmatch(labels[-1]):
+        return True
+    return len(labels) >= 4 and all(_IPV4_PART.fullmatch(label) for label in labels)
+
+
+def _token_names_url(token: str) -> bool:
+    start = 0
+    for m in _AUTHORITY_END.finditer(token):
+        piece = token[start:m.start()]
+        if m.end() < len(token) and (
+                _names_host(piece) or any(map(_names_host, piece.split(":")[1:]))):
+            return True
+        start = m.end()
+    return False
+
+
 def search_query_error(query: str) -> str | None:
-    if has_scheme_marker(query) or _SEARCH_URLISH.search(query or ""):
+    if has_scheme_marker(query):
         return SEARCH_QUERY_REFUSAL
     for token in (query or "").split():
-        if "." in token and len(token) > MAX_DOTTED_TOKEN:
+        if "." in token and len(token) > MAX_DOTTED_TOKEN or _token_names_url(token):
             return SEARCH_QUERY_REFUSAL
     return None
 

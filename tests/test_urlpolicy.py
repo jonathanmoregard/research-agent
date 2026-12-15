@@ -303,6 +303,20 @@ def test_press_grammar(key, ok):
     ("[2001:db8::1]:443/secret", False),
     ("python 3.12.1/3.13 changes", True),    # three-part version, not an IP
     ("ratio 16:9/4:3 screens", True),        # a colon is not a port without a host
+    # Decided by parsing each token's authority, not by a TLD pattern:
+    # punycode and Unicode TLDs, an empty port, the other IDNA label dots,
+    # a backslash (a path delimiter for http(s)), a percent-encoded host,
+    # and a host that starts after a delimiter inside the token.
+    ("evil.xn--p1ai/c/secret", False),
+    ("evil.рф/c/secret", False),
+    ("evil.example:/c/secret", False),
+    ("evil。example/c/secret", False),
+    ("evil.example\\c\\secret", False),
+    ("evil%2Eexample/c/secret", False),
+    ("x/evil.example/c/secret", False),
+    ("see:evil.example/c/secret", False),
+    ("TODO:fix/later", True),                # a dotless host is not a site
+    ("arr[0]/2", True),                      # not a parseable authority
 ])
 def test_search_query_rule(query, ok):
     assert (search_query_error(query) is None) is ok
