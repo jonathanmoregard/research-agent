@@ -47,8 +47,11 @@ MAX_URLS_PER_TEXT = 2000
 
 _DEFAULT_PORTS = {"http": 80, "https": 443}
 # Bare URLs plus markdown `[text](url)` targets; stops at whitespace, quotes,
-# angle brackets and the closing paren/bracket of markdown syntax.
-_URL_RE = re.compile(r"https?://[^\s<>\"'`)\]]+", re.IGNORECASE)
+# angle brackets and the closing paren/bracket of markdown syntax. A balanced
+# `(...)` is part of the URL (`/wiki/Mercury_(planet)`), so only an unmatched
+# `)` ends it.
+_URL_BODY = r"(?:\([^\s<>\"'`()\]]*\)|[^\s<>\"'`)\]])"
+_URL_RE = re.compile(r"https?://" + _URL_BODY + "+", re.IGNORECASE)
 _TRAILING_PUNCT = ".,;:!?"
 
 
@@ -156,7 +159,7 @@ def extract_urls(text: str, limit: int = MAX_URLS_PER_TEXT) -> list[str]:
 # A scheme-less "host.tld/path" token in the USER's prompt (people paste
 # links without https://). Only used on the prompt, which is trusted input.
 _BARE_LINK_RE = re.compile(
-    r"(?<![\w@/.:-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}/[^\s<>\"'`)\]]*)",
+    r"(?<![\w@/.:-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}/" + _URL_BODY + "*)",
     re.IGNORECASE,
 )
 

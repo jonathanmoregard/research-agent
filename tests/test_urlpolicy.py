@@ -349,6 +349,24 @@ def test_prompt_urls_include_bare_links():
     assert urls == ["https://a.example/x", "https://github.com/user/repo"]
 
 
+MERCURY = "https://en.wikipedia.org/wiki/Mercury_(planet)"
+
+
+@pytest.mark.parametrize("prompt", [
+    MERCURY,
+    f"Summarise {MERCURY}.",
+    f"Summarise [Mercury]({MERCURY}) please",
+    f"Summarise this (see {MERCURY})",
+    "Summarise en.wikipedia.org/wiki/Mercury_(planet)",
+])
+def test_a_url_with_balanced_parens_is_ledgered_whole(prompt):
+    ledger = Ledger()
+    ledger.add_urls(extract_prompt_urls(prompt))
+    assert check(MERCURY, ledger).allowed
+    assert extract_urls(f"[M]({MERCURY}) and (https://p.example/b).") == [
+        MERCURY, "https://p.example/b"]
+
+
 VP = {"width": 1280, "height": 800}
 
 
