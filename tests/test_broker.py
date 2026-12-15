@@ -1288,24 +1288,6 @@ def test_a_pacing_wait_never_runs_past_the_route_deadline(env):
     assert slept2 == [], f"a call 2 s after the last send waited {slept2}"
 
 
-def test_a_pace_refused_by_a_close_during_its_wait_gives_its_slot_back(env):
-    """Clvco, the same class: the wait ended in a refusal (the marketplace
-    closed meanwhile), so nothing was sent and the slot is released."""
-    tok = env.register()
-    run = env.app.registry.lookup(tok)
-    run.market_last["tradera"] = 100.0
-
-    def sleep(s):
-        with run.lock:
-            run.market_closed["tradera"] = "API answered HTTP 429"
-
-    ctx = server.upstream.Ctx(run=run, creds=dict(CREDS), transport=env.transport,
-                              deadline=200.0, sleep=sleep, clock=lambda: 100.0)
-    with pytest.raises(server.RouteError):
-        marketplaces.pace(ctx, "tradera", "Tradera")
-    assert run.market_last["tradera"] == 100.0
-
-
 @pytest.mark.parametrize("status", [403, 429])
 def test_an_ebay_mint_refusal_closes_ebay_for_the_run(env, status):
     """Clvcw. The pre-broker shopping shim closed eBay on a 403/429 from the token mint
@@ -1395,31 +1377,6 @@ def test_a_keyed_call_refused_for_its_own_deadline_stays_a_timeout(env, monkeypa
     monkeypatch.setattr(config, "KEYED_ROUTE_DEADLINE_S", 0.4)
     status, reply = env.vm(tok, "/v1/exa/search", {"query": "x"})
     assert (status, reply.get("error")) == (504, "timeout (broker route deadline)"), reply
-
-
-def test_a_late_wake_past_the_send_margin_gives_its_pacing_slot_back(env):
-    """CnVl-. The wait woke 0.2 s late, too close to the deadline to send:
-    the refusal now comes inside pace's rollback, so the next real call is
-    not held behind a send that never happened."""
-    tok = env.register()
-    run = env.app.registry.lookup(tok)
-    run.market_last["tradera"] = 100.0      # the last real send
-    clock = {"t": 100.0}
-
-    def late_sleep(s):
-        clock["t"] += s + 0.2
-
-    ctx = server.upstream.Ctx(run=run, creds=dict(CREDS), transport=env.transport,
-                              deadline=102.6, sleep=late_sleep, clock=lambda: clock["t"])
-    with pytest.raises(server.RouteError) as e:
-        marketplaces.tradera_search(ctx, {"query": "a"})
-    assert e.value.status == 504 and env.transport.calls == []
-    assert run.market_last["tradera"] == 100.0
-    slept: list[float] = []
-    ctx2 = server.upstream.Ctx(run=run, creds=dict(CREDS), transport=env.transport,
-                               deadline=200.0, sleep=slept.append, clock=lambda: 102.2)
-    marketplaces.pace(ctx2, "tradera", "Tradera")
-    assert slept == [], f"a call 2.2 s after the last send waited {slept}"
 
 
 def test_a_mint_queued_behind_a_refused_mint_is_not_sent(env):

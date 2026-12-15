@@ -67,13 +67,9 @@ def pace(ctx: upstream.Ctx, market: str, name: str) -> None:
     """Reserve this call's send time, MARKETPLACE_MIN_INTERVAL_S after the
     last reservation, and wait for it. Called right before the send, so
     nothing the route does first (an OAuth mint) eats into the interval. A
-    refusal that closed the marketplace during the wait still stops it.
-
-    A reservation stands for a send, so a call that will not send holds
-    none: one whose send time falls past the route's deadline is refused at
-    once, before anything is reserved, and
-    one refused after its wait gives its slot back. Otherwise a refused
-    call pushed the next real one a full interval later."""
+    call whose send time falls past the route's deadline is refused at once,
+    before anything is reserved. A refusal that closed the marketplace during
+    the wait still stops it."""
     run = ctx.run
     with run.lock:
         last = run.market_last.get(market)
@@ -81,24 +77,10 @@ def pace(ctx: upstream.Ctx, market: str, name: str) -> None:
         wait = 0.0 if last is None else max(0.0, config.MARKETPLACE_MIN_INTERVAL_S - (now - last))
         if ctx.deadline - (now + wait) <= upstream.SEND_MARGIN_S:
             raise upstream.deadline_passed(ctx.deadline)
-        slot = now + wait
-        run.market_last[market] = slot
+        run.market_last[market] = now + wait
     if wait > 0:
-        ctx.sleep(wait)   # meant to end SEND_MARGIN_S or more before the deadline
-        try:
-            _refuse_if_closed(ctx, market, name)
-            # A late wake can leave too little time to send: refuse here,
-            # inside the rollback, not later in upstream.call.
-            if ctx.deadline - ctx.clock() <= upstream.SEND_MARGIN_S:
-                raise upstream.deadline_passed(ctx.deadline)
-        except RouteError:
-            with run.lock:
-                if run.market_last.get(market) == slot:   # no later reservation
-                    if last is None:
-                        run.market_last.pop(market, None)
-                    else:
-                        run.market_last[market] = last
-            raise
+        ctx.sleep(wait)
+        _refuse_if_closed(ctx, market, name)
 
 
 def etiquette(ctx: upstream.Ctx, market: str, name: str) -> None:
