@@ -292,6 +292,17 @@ def test_press_grammar(key, ok):
     ("evil.example%3A%2F%2F", False),
     ("http%3A%2F%2Fevil.example", False),
     ("a." + "b" * 40, False),                # dotted token over 40 chars
+    # A port, a trailing root dot or an IP literal between host and path
+    # still makes a crawlable URL.
+    ("evil.example:443/c/secret", False),
+    ("evil.example./secret", False),
+    ("evil.example.:8443?k=secret", False),
+    ("203.0.113.5/secret", False),
+    ("203.0.113.5:8080#secret", False),
+    ("[2001:db8::1]/secret", False),
+    ("[2001:db8::1]:443/secret", False),
+    ("python 3.12.1/3.13 changes", True),    # three-part version, not an IP
+    ("ratio 16:9/4:3 screens", True),        # a colon is not a port without a host
 ])
 def test_search_query_rule(query, ok):
     assert (search_query_error(query) is None) is ok

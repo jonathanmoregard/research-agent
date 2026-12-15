@@ -262,7 +262,11 @@ def press_key_error(key) -> str | None:
 # domain ("ikea.se") stays allowed; a host followed by a path/query/fragment
 # with something after the delimiter is refused ("evil.example?k=..."),
 # while a version string like "3.12/3" is not (no letters after the dot).
-_SEARCH_URLISH = re.compile(r"\.[a-z]{2,}[/?#](?=\S)", re.IGNORECASE)
+# The host may end in a root dot and carry a port, or be an IPv4/IPv6
+# literal ("evil.example.:443/c", "203.0.113.5/c", "[2001:db8::1]/c").
+_SEARCH_URLISH = re.compile(
+    r"(?:\.[a-z]{2,}\.?|\b\d{1,3}(?:\.\d{1,3}){3}\.?|\[[0-9a-f.]*:[0-9a-f:.]*\])"
+    r"(?::\d{1,5})?[/?#](?=\S)", re.IGNORECASE)
 MAX_DOTTED_TOKEN = 40
 SEARCH_QUERY_REFUSAL = "search query must not contain a URL"
 
