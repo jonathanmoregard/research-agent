@@ -62,9 +62,9 @@ def test_an_attempt_registers_its_run_then_deregisters_it(broker_admin):
     # The user's prompt URLs, bare links included, are pre-ledgered.
     assert body["prompt_urls"] == ["https://shop.example/p/1", "https://kettles.example/k?x=1"]
     assert delete == ("DELETE", f"/admin/runs/{RUN}", None)
-    # The guest gets the version, provider auth, the run token and the prompt.
+    # The guest gets provider auth, the run token and the prompt.
     fields = _fields(calls[0])
-    assert fields[0] == "broker-v1" and fields[3] == "run-token-1"
+    assert len(fields) == 4 and fields[2] == "run-token-1"
 
 
 def test_each_retried_attempt_is_its_own_run(broker_admin):
@@ -75,7 +75,7 @@ def test_each_retried_attempt_is_its_own_run(broker_admin):
         rc, _ = server._dial_agent("x", RUN, "normal")
     assert rc == 0
     assert [r[0] for r in broker_admin.requests] == ["POST", "DELETE", "POST", "DELETE"]
-    assert [_fields(c)[3] for c in calls] == ["run-token-1", "run-token-2"]
+    assert [_fields(c)[2] for c in calls] == ["run-token-1", "run-token-2"]
 
 
 def test_a_timed_out_attempt_is_still_deregistered(broker_admin):
@@ -154,9 +154,7 @@ def test_research_on_a_pre_broker_guest_names_the_fix(research_env, monkeypatch)
 # --- the guest script, run for real against a stand-in run-agent.sh -----------
 
 _FAKE_RUN_AGENT = """#!/usr/bin/env bash
-# speaks RESEARCH_GUEST_PROTOCOL
-printf '%s\\n' "$1" "$RESEARCH_GUEST_PROTOCOL" "$CLAUDE_CODE_OAUTH_TOKEN" \\
-  "$CODEX_AUTH_JSON" "$RESEARCH_BROKER_TOKEN" > "$OUT"
+printf '%s\\n' "$1" "$CLAUDE_CODE_OAUTH_TOKEN" "$CODEX_AUTH_JSON" "$RESEARCH_BROKER_TOKEN" > "$OUT"
 cat "$2" >> "$OUT"
 """
 
@@ -174,25 +172,20 @@ def _guest(tmp_path: Path, run_agent: str, payload: str) -> tuple[subprocess.Com
     return p, out
 
 
-def _payload(version="broker-v1"):
-    return "".join(f + "\0" for f in (version, "ct", "", "tok 'q\" $x", "the\nprompt"))
+def _payload():
+    return "".join(f + "\0" for f in ("ct", "", "tok 'q\" $x", "the\nprompt"))
 
 
 def test_the_guest_script_hands_run_agent_the_fields_and_the_prompt(tmp_path):
     p, out = _guest(tmp_path, _FAKE_RUN_AGENT, _payload())
     assert p.returncode == 0, p.stderr
-    assert out.read_text() == f"{RUN}\nbroker-v1\nct\n\ntok 'q\" $x\nthe\nprompt"
+    assert out.read_text() == f"{RUN}\nct\n\ntok 'q\" $x\nthe\nprompt"
     # The prompt went through a pipe: nothing is left in the guest's home.
     assert sorted(x.name for x in tmp_path.iterdir()) == ["out.txt", "run-agent.sh"]
 
 
 def test_a_pre_broker_guest_is_refused_before_a_field_is_read(tmp_path):
-    p, out = _guest(tmp_path, _FAKE_RUN_AGENT.replace("RESEARCH_GUEST_PROTOCOL", "keys"),
+    p, out = _guest(tmp_path, _FAKE_RUN_AGENT.replace("RESEARCH_BROKER_TOKEN", "KEYS"),
                     _payload())
     assert p.returncode == server._GUEST_PRE_BROKER_RC
     assert "pre-broker" in p.stderr and not out.exists()
-
-
-def test_an_unknown_protocol_version_is_refused(tmp_path):
-    p, out = _guest(tmp_path, _FAKE_RUN_AGENT, _payload("broker-v9"))
-    assert p.returncode == 12 and not out.exists()

@@ -369,7 +369,7 @@ def test_run_agent_rejects_invalid_cap_before_running():
         capture_output=True,
         text=True,
         env=_env(RESEARCH_DEPTH="normal", RESEARCH_MEM_MAX="2GB",
-                 RESEARCH_GUEST_PROTOCOL="broker-v1", RESEARCH_BROKER_TOKEN="t"),
+                 RESEARCH_BROKER_TOKEN="t"),
     )
     assert r.returncode == 6, (r.returncode, r.stdout, r.stderr)
     assert "RESEARCH_MEM_MAX" in r.stderr

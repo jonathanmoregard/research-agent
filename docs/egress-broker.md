@@ -182,8 +182,8 @@ The model has only MCP tools and scoped Write. It never sees env, argv or the ss
    - The reply is `{"status": "ok", "token"}`: 32 random bytes, base64url. The broker stores
      only `sha256(token)`.
    - No broker, no dial: `mcp_server/server.py:_BrokerUnavailable` (§2.6).
-2. **Ship.** Five NUL-terminated stdin fields: protocol version `broker-v1`, Claude token, Codex
-   auth, run token, prompt. No third-party key, even when the MCP's own environment holds them.
+2. **Ship.** Four NUL-terminated stdin fields: Claude token, Codex auth, run token, prompt. No
+   third-party key, even when the MCP's own environment holds them.
    `mcp_server/server.py:_GUEST_SCRIPT` reads them and hands them to `run-agent.sh`, which puts
    the run token and the provider auth in a 0600 secrets file inside the jail (§4.4).
 3. **Use.** The shims send `Authorization: Bearer $RESEARCH_BROKER_TOKEN`
@@ -235,7 +235,7 @@ actions, owned scraper sessions, refusals by reason.
 | Upstream error | 502 `<API> HTTP <code>`, or a `broker/upstream.py:Failure` (`timeout`, `network error`, `response too large`). |
 | Key absent (empty credential) | 503 `<API> not configured`. |
 | Scraper down | 502 `scraper unavailable`. |
-| Scraper without the gated routes (older code) | 502 `broker/scraper_proxy.py:SCRAPER_OUTDATED`; nothing runs ungated. |
+| Scraper without the gated routes (older code) | Its 404 is the caller's error (`scraper HTTP 404`); nothing runs ungated. |
 
 ### 2.7 Claude OAuth and Codex auth: out of scope
 
@@ -367,7 +367,7 @@ a URL-shaped search query, `ledger_full`.
   closed. Templates come from the scraper's own copy of the module.
 - **No ungated twin.** A gated route requires `nav_policy` (otherwise `400 nav_policy is
   required`, nothing runs). The old ungated routes are gone, and a scraper running older code
-  answers the `/gated/` paths 404, which the broker reports as `SCRAPER_OUTDATED` (§2.6).
+  answers the `/gated/` paths 404, which fails the call (§2.6).
 - **Predicate:** GET (netguard) and one of: `check(url, Ledger(snapshot))` allows it; same site as
   the current top-level page (§0.4); the session's own entry URL. Each `act` replaces the snapshot
   before running, so links seen in the previous observation are clickable.
@@ -413,8 +413,7 @@ a POST submit is refused. Its typed values were bounded at the broker.
 
 | Code | Where | Meaning |
 |---|---|---|
-| 11 | `run-agent.sh` | `broker-v1` payload without a run token |
-| 12 | `run-agent.sh`, guest script | no or unknown protocol version: an MCP server from before the broker; reconnect the MCP |
+| 11 | `run-agent.sh` | no run token: an MCP server from before the broker; reconnect the MCP |
 | 13 | jail entry | the secrets file could not be sourced |
 | 14 | guest script | the VM's `run-agent.sh` predates the broker; `research()` returns `mcp_server/server.py:_GUEST_PRE_BROKER_ERROR` (restart `microvm@research-agent`) |
 
@@ -455,7 +454,7 @@ rollback is the mitigation.
 2. Merge the nixos PR. Auto-deploy switches, starts the broker sockets and restarts both VMs on
    the new source.
 3. Reconnect the research-agent MCP in every open Claude session (an old MCP process keeps old
-   code: its guest exits 12 and the call reports "agent failed"), then make one real research
+   code: its guest exits 11 and the call reports "agent failed"), then make one real research
    call.
 4. Broken: `sudo nixos-rebuild switch --rollback`, or revert the nixos PR; reconnect the MCP.
 5. Working: clear the keyring copies of the moved keys (manual).

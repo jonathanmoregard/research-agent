@@ -60,10 +60,10 @@ PROVIDER_CANARIES = {
     "CODEX_AUTH_JSON": '{"tokens":{"access_token":"CANARY-CODEX-AUTH"}}',
 }
 
-# What the MCP server's guest script exports: the protocol version and the
-# run token, and no third-party key.
+# What the MCP server's guest script exports: the run token, and no
+# third-party key.
 BROKER_TOKEN = "CANARY-BROKER-TOKEN"
-BROKER = {"RESEARCH_GUEST_PROTOCOL": "broker-v1", "RESEARCH_BROKER_TOKEN": BROKER_TOKEN}
+BROKER = {"RESEARCH_BROKER_TOKEN": BROKER_TOKEN}
 
 FAKE_BWRAP = r'''#!/usr/bin/env python3
 import json, os, sys
@@ -305,7 +305,7 @@ def test_no_credential_value_in_bwrap_argv(jail, provider):
 
 
 
-# --- the broker-v1 jail ---------------------------------------------------------
+# --- the broker jail ------------------------------------------------------------
 
 SECRETS_PATH = "/run/agent-secrets"
 # §8.1 channel 1: the non-secret names, set explicitly.
@@ -402,19 +402,12 @@ def test_broker_entry_point_refuses_without_the_secrets_file(jail, tmp_path):
     assert out.returncode != 0
 
 
-def test_broker_protocol_without_token_exits_11(jail):
+def test_a_call_without_a_run_token_is_refused_with_the_fix_named(jail):
+    """An MCP server from before the broker sends keys and no run token. The
+    guest runs no agent with keys: it refuses, says what to do, and starts
+    no jail."""
     p, rec, _ = jail(drop=("RESEARCH_BROKER_TOKEN",))
     assert p.returncode == 11, p.stderr
-    assert rec is None, "the jail must not start"
-
-
-def test_a_pre_broker_server_is_refused_with_the_fix_named(jail):
-    """An MCP server from before the broker sends keys and no protocol
-    version. The guest runs no agent with keys: it refuses, says why and
-    what to do, and starts no jail."""
-    p, rec, _ = jail(drop=("RESEARCH_GUEST_PROTOCOL", "RESEARCH_BROKER_TOKEN"))
-    assert p.returncode == 12, p.stderr
-    assert "predates the egress broker" in p.stderr
     assert "reconnect the research-agent MCP" in p.stderr
     assert rec is None, "the jail must not start"
 

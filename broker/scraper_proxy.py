@@ -30,11 +30,6 @@ MAX_SCRAPER_REPLY_BYTES = 16 * 1024 * 1024
 MAX_INTERCEPT_ACTIONS = 32
 MAX_ACT_ACTIONS = 20
 _SID_CHARS = set("0123456789abcdef")
-# The answer when a gated route is missing: the scraper VM runs code older
-# than this broker. Fail closed, in words the agent can pass on.
-SCRAPER_OUTDATED = ("scraper unavailable: the scraper VM runs code without the "
-                    "navigation gate (an operator must restart microvm@scraper); "
-                    "continue without browser tools")
 
 
 # The body cap of the scraper's gated routes, a protocol constant of the route
@@ -121,21 +116,12 @@ class Scraper:
     def _exchange(self, method: str, path: str, body: bytes | None, headers: dict,
                   timeout_s: float, limit: int) -> tuple[int, bytes]:
         """One HTTP exchange, all of it inside `timeout_s`. Returns (status,
-        body). No answer is OSError / http.client.HTTPException.
-
-        A reply sent before the body was read (an outdated scraper's 404 for
-        a gated route, a 400 for a body over its cap) is still read: the
-        scraper may reset the connection while the body is going out, after
-        its answer."""
+        body). No answer is OSError / http.client.HTTPException."""
         deadline = time.monotonic() + timeout_s
         url = urllib.parse.urlsplit(self.base)
         conn = _Connection(url.hostname or "127.0.0.1", url.port or 80, deadline)
         try:
-            try:
-                conn.request(method, path, body=body, headers=headers)
-            except (BrokenPipeError, ConnectionResetError):
-                if conn.sock is None:
-                    raise
+            conn.request(method, path, body=body, headers=headers)
             resp = conn.getresponse()
             return resp.status, resp.read(limit)
         finally:
@@ -164,9 +150,7 @@ class Scraper:
         ended (close_all marks it under the same lock) reaches nothing.
 
         With a `policy`, the call goes to the gated route (/gated + path),
-        which runs it only under the nav gate. A scraper without that route
-        (its VM runs code older than this broker) answers 404, and the call
-        fails closed with SCRAPER_OUTDATED: it is never resent ungated."""
+        which runs it only under the nav gate; there is no ungated fallback."""
         token = self.bearer()
         with run.lock:
             if run.retired:
@@ -174,12 +158,7 @@ class Scraper:
             run.charge(cost.route, cost.actions, cost.typed, cost.drags, cost.xy)
         if policy is None:
             return self._post(path, payload, timeout_s, token)
-        status, out = self._post("/gated" + path, dict(payload, nav_policy=policy),
-                                 timeout_s, token)
-        if status == 404:
-            log(f"run={run.run_id} scraper has no gated route for {path}")
-            raise RouteError(502, SCRAPER_OUTDATED, "scraper_outdated")
-        return status, out
+        return self._post("/gated" + path, dict(payload, nav_policy=policy), timeout_s, token)
 
     def _post(self, path: str, payload: dict, timeout_s: float,
               token: str) -> tuple[int, dict]:

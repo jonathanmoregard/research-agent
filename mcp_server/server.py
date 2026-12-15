@@ -1151,8 +1151,6 @@ _BROKER_DEREGISTER_TIMEOUT_S = 5.0
 _BROKER_REPLY_CAP = 64 * 1024
 # Room in a registration body for everything but `prompt_urls`.
 _REGISTER_BODY_RESERVE = 1024
-# The guest protocol this server speaks (the first stdin field).
-_GUEST_PROTOCOL = "broker-v1"
 # Guest exit code: the research VM runs code from before the broker.
 _GUEST_PRE_BROKER_RC = 14
 _GUEST_PRE_BROKER_ERROR = (
@@ -1283,17 +1281,13 @@ def _broker_deregister(report_id: str) -> None:
 # binary-safe fields without conflicting with the script source.
 _GUEST_SCRIPT = (
     "set -euo pipefail; "
-    "grep -q RESEARCH_GUEST_PROTOCOL /workspace/scripts/run-agent.sh || "
+    "grep -q RESEARCH_BROKER_TOKEN /workspace/scripts/run-agent.sh || "
     "{ echo 'guest: research VM runs pre-broker code' >&2; exit 14; }; "
-    "IFS= read -r -d '' RESEARCH_GUEST_PROTOCOL; "
-    '[ "$RESEARCH_GUEST_PROTOCOL" = broker-v1 ] || '
-    "{ echo 'guest: unknown protocol version' >&2; exit 12; }; "
     "IFS= read -r -d '' CLAUDE_CODE_OAUTH_TOKEN; "
     "IFS= read -r -d '' CODEX_AUTH_JSON; "
     "IFS= read -r -d '' RESEARCH_BROKER_TOKEN; "
     "IFS= read -r -d '' PROMPT_BODY; "
-    "export RESEARCH_GUEST_PROTOCOL CLAUDE_CODE_OAUTH_TOKEN CODEX_AUTH_JSON"
-    " RESEARCH_BROKER_TOKEN; "
+    "export CLAUDE_CODE_OAUTH_TOKEN CODEX_AUTH_JSON RESEARCH_BROKER_TOKEN; "
     'exec /workspace/scripts/run-agent.sh "$1" <(printf %s "$PROMPT_BODY")'
 )
 
@@ -1388,7 +1382,7 @@ def _dial_agent(
         # Order MUST match the reader in `_GUEST_SCRIPT` exactly. Missing
         # provider auth travels as an empty field so the wire format stays
         # stable; the agent then fails on auth.
-        fields = (_GUEST_PROTOCOL, claude_auth, codex_auth, token, full_prompt)
+        fields = (claude_auth, codex_auth, token, full_prompt)
         return "".join(f + "\0" for f in fields)
 
     ssh = _ssh_settings()

@@ -60,18 +60,12 @@ case "${PROVIDER}" in
   *) echo "run-agent: invalid RESEARCH_PROVIDER=${PROVIDER}" >&2; exit 7 ;;
 esac
 
-# Guest protocol. The MCP server's guest script exports
-# RESEARCH_GUEST_PROTOCOL=broker-v1 after reading its 4 stdin fields
-# (claude token, codex auth, broker run token, prompt). Anything else is a
-# server.py from before the egress broker: it sends API keys and no run
-# token, and this guest no longer runs an agent with keys. Refuse with a
-# line that names the fix rather than start an agent whose every tool fails.
-if [[ "${RESEARCH_GUEST_PROTOCOL:-}" != "broker-v1" ]]; then
-  echo "run-agent: this research-agent MCP server predates the egress broker (no broker run token); reconnect the research-agent MCP and retry" >&2
-  exit 12
-fi
+# The MCP server's guest script exports the broker run token it read from
+# stdin. A server from before the egress broker sends API keys and no token;
+# refuse with a line that names the fix rather than start an agent whose
+# every tool fails.
 if [[ -z "${RESEARCH_BROKER_TOKEN:-}" ]]; then
-  echo "run-agent: broker-v1 without RESEARCH_BROKER_TOKEN" >&2
+  echo "run-agent: no RESEARCH_BROKER_TOKEN (an MCP server from before the egress broker?); reconnect the research-agent MCP and retry" >&2
   exit 11
 fi
 

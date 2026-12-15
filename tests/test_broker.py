@@ -58,10 +58,6 @@ class FakeScraper(http.server.ThreadingHTTPServer):
         # path key -> (arrived, release): set `arrived` on receipt, reply once
         # `release` is set. For a test that must act while a call is at the scraper.
         self.gates: dict[str, tuple[threading.Event, threading.Event]] = {}
-        # Plays a scraper VM still on code without the gated routes: every
-        # /gated/ route is 404, answered before the body is read.
-        self.outdated = False
-        self.not_found: list[str] = []
         stub = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -74,11 +70,6 @@ class FakeScraper(http.server.ThreadingHTTPServer):
 
             def do_POST(self):
                 gated = self.path.startswith("/gated/")
-                if gated and stub.outdated:
-                    stub.not_found.append(self.path)
-                    self.close_connection = True
-                    self._send(404, {"status": "error", "error": "not found"})
-                    return
                 n = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(n) or b"{}")
                 if gated and not isinstance(body.get("nav_policy"), dict):
@@ -777,40 +768,25 @@ def test_a_request_too_large_for_the_gated_route_is_refused_before_it_is_charged
 # --- gated routes: open, act and intercept run only under the nav gate ----------
 
 def _three_policy_calls(env, tok, s):
-    env.scraper.replies["/intercept"] = (200, {"status": "ok", "captured": []})
+    env.scraper.replies.setdefault("/intercept", (200, {"status": "ok", "captured": []}))
     env.scraper.requests.clear()
     return [env.vm(tok, "/v1/scraper/session/open", {"url": "https://shop.example/"}),
             env.vm(tok, s + "/act", {"actions": [{"type": "goto", "url": "https://shop.example/"}]}),
             env.vm(tok, "/v1/scraper/intercept", {"url": "https://shop.example/"})]
 
 
-def test_an_outdated_scraper_fails_closed_and_says_why(env):
-    """A scraper VM still on code without the gated routes answers them 404.
-    Nothing is resent anywhere: the call fails with a reason the agent can
-    pass on, and the scraper ran none of them."""
+def test_a_scraper_404_on_a_gated_route_fails_closed(env):
+    """A scraper without a gated route answers it 404. The call fails and
+    nothing is resent to an ungated route."""
     tok = env.register(prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
     sid = s.rsplit("/", 1)[-1]
-    env.scraper.outdated = True
+    for key in ("/session/open", "/session/act", "/intercept"):
+        env.scraper.replies[key] = (404, {"status": "error", "error": "not found"})
     replies = _three_policy_calls(env, tok, s)
-    assert [st for st, _ in replies] == [502, 502, 502], replies
-    for _st, reply in replies:
-        assert reply["error"] == scraper_proxy.SCRAPER_OUTDATED
-        assert "restart microvm@scraper" in reply["error"]
-    assert env.scraper.requests == []
-    assert env.scraper.not_found == [
+    assert all(st >= 400 and r["status"] == "error" for st, r in replies), replies
+    assert [p for p, *_ in env.scraper.requests] == [
         "/gated/session/open", f"/gated/session/{sid}/act", "/gated/intercept"]
-
-
-def test_an_outdated_scrapers_404_is_read_before_a_large_body_is_sent(env):
-    """The 404 comes before the scraper reads the body; a body too big to
-    sit in the socket buffers must not turn it into "scraper unavailable"."""
-    tok = env.register(prompt_urls=["https://shop.example/"])
-    s = _open(env, tok)
-    env.scraper.outdated = True
-    act = [{"type": "click", "target": {"selector": "#" + "x" * 3000}} for _ in range(20)]
-    status, reply = env.vm(tok, s + "/act", {"actions": act})
-    assert (status, reply["error"]) == (502, scraper_proxy.SCRAPER_OUTDATED)
 
 
 def test_every_policy_route_goes_to_its_gated_route_with_the_policy(env):

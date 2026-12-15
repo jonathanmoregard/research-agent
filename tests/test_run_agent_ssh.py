@@ -4,9 +4,8 @@ Mocks subprocess.run so we can assert the exact ssh argv and stdin
 protocol without needing a running VM. Verifies:
 
 - ssh is invoked (not docker)
-- exactly five null-terminated fields land on stdin, in order:
-    protocol version (broker-v1), claude_token, codex_auth_json,
-    broker run token, prompt_body — and no third-party key, even when the
+- exactly four null-terminated fields land on stdin, in order:
+    claude_token, codex_auth_json, broker run token, prompt_body — and no third-party key, even when the
     MCP's own environment holds them
 - RESEARCH_DEPTH is set on the remote command
 - uuid is passed as a positional arg
@@ -87,7 +86,7 @@ def test_run_agent_uses_ssh_not_docker():
     assert "RESEARCH_DEPTH=normal" in joined
 
 
-def test_run_agent_stdin_is_the_broker_v1_fields():
+def test_run_agent_stdin_is_the_broker_fields():
     server = _import_server()
     captured = {}
 
@@ -106,9 +105,9 @@ def test_run_agent_stdin_is_the_broker_v1_fields():
     parts = data.split("\0")
     assert parts[-1] == ""
     fields = parts[:-1]
-    assert len(fields) == 5
-    assert fields[:4] == ["broker-v1", "ct-test", "", "run-token-1"]
-    assert "the prompt body" in fields[4]
+    assert len(fields) == 4
+    assert fields[:3] == ["ct-test", "", "run-token-1"]
+    assert "the prompt body" in fields[3]
     # Every third-party key is in this process's env; none goes to the guest.
     for value in ("exa-test-key", "tav-test-key", "euipo-id-test", "euipo-secret-test",
                   "ebay-id-test", "ebay-secret-test", "tradera-id-test", "tradera-key-test"):
@@ -138,10 +137,10 @@ def test_each_provider_receives_only_its_own_auth(monkeypatch):
 
     claude_fields = payloads[0].split("\0")[:-1]
     codex_fields = payloads[1].split("\0")[:-1]
-    assert claude_fields[1] == "claude-private"
-    assert claude_fields[2] == ""
-    assert codex_fields[1] == ""
-    assert "codex-private" in codex_fields[2]
+    assert claude_fields[0] == "claude-private"
+    assert claude_fields[1] == ""
+    assert codex_fields[0] == ""
+    assert "codex-private" in codex_fields[1]
     assert not any("exa" == f for f in claude_fields + codex_fields)
 
 
@@ -175,7 +174,7 @@ def test_run_agent_timeout_propagates():
             server._run_agent(prompt="x", report_id="0" * 32, depth="normal")
 
 
-def test_run_agent_missing_provider_auth_still_ships_five_fields(monkeypatch):
+def test_run_agent_missing_provider_auth_still_ships_four_fields(monkeypatch):
     """With no provider auth anywhere the payload still has exactly five
     NUL-terminated fields (empty auth fields), so the guest's reader never
     desynchronises; the agent then fails on auth with a clear error."""
@@ -202,9 +201,9 @@ def test_run_agent_missing_provider_auth_still_ships_five_fields(monkeypatch):
     parts = captured["input"].split("\0")
     assert parts[-1] == ""
     fields = parts[:-1]
-    assert len(fields) == 5
-    assert fields[:4] == ["broker-v1", "", "", "run-token-1"]
-    assert "hello world" in fields[4]
+    assert len(fields) == 4
+    assert fields[:3] == ["", "", "run-token-1"]
+    assert "hello world" in fields[3]
 
 
 def test_ssh_settings_empty_env_falls_through_to_default(monkeypatch):
