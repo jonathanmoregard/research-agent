@@ -20,7 +20,9 @@ from broker.runs import Run, RouteError
 MAX_UPSTREAM_BYTES = 4 * 1024 * 1024
 # A send with less than this left before its deadline is not made.
 SEND_MARGIN_S = 0.5
-USER_AGENT = "research-agent-broker/1.0 (personal read-only search)"
+# The User-Agent of a non-impersonated call (eBay, Tradera): the one these
+# APIs saw from the shopping shim before the broker made the calls.
+USER_AGENT = "research-agent-shopping-shim/1.0 (personal read-only search)"
 
 
 class Failure(enum.Enum):
@@ -164,7 +166,10 @@ def deadline_passed(deadline: float) -> RouteError:
 def call(ctx: Ctx, api: str, method: str, url: str, headers: dict,
          body: bytes | None = None, impersonate: bool = False,
          cap_s: float = config.KEYED_UPSTREAM_TIMEOUT_S) -> tuple[int, bytes]:
-    headers = {"User-Agent": USER_AGENT, "Accept": "application/json", **headers}
+    # An impersonated call sends no User-Agent of its own: curl_cffi then
+    # sends Chrome's, matching its Chrome TLS fingerprint, as the shims did.
+    ua = {} if impersonate else {"User-Agent": USER_AGENT}
+    headers = {**ua, "Accept": "application/json", **headers}
     try:
         return ctx.transport(method, url, headers, body, ctx.remaining(cap_s), impersonate)
     except TransportError as e:

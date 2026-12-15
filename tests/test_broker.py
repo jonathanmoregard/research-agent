@@ -38,7 +38,7 @@ class FakeTransport:
 
     def __call__(self, method, url, headers, body, timeout, impersonate):
         self.calls.append({"method": method, "url": url, "headers": dict(headers),
-                           "body": body, "timeout": timeout})
+                           "body": body, "timeout": timeout, "impersonate": impersonate})
         for prefix, (status, payload) in sorted(self.answers.items(), key=lambda kv: -len(kv[0])):
             if url.startswith(prefix):
                 data = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
@@ -1824,3 +1824,30 @@ def test_a_numeric_credential_inside_a_reply_number_keeps_the_reply_json(env):
     assert b"123456" not in raw, raw
     reply = json.loads(raw.decode("utf-8"))
     assert status == 200 and reply["status"] == "ok", raw
+
+
+# The User-Agent each API saw before the cutover (agent/shims on main):
+# Exa, Tavily and EUIPO went out through curl_cffi with impersonate="chrome"
+# and no User-Agent header, so curl_cffi sent Chrome's; eBay and Tradera
+# went through urllib with the shopping shim's own UA.
+PRE_CUTOVER_UA = {
+    "api.exa.ai": None, "api.tavily.com": None,
+    urllib.parse.urlsplit(trademark.AUTH_URL).hostname: None,
+    urllib.parse.urlsplit(trademark.SEARCH_URL).hostname: None,
+    "api.ebay.com": "research-agent-shopping-shim/1.0 (personal read-only search)",
+    "api.tradera.com": "research-agent-shopping-shim/1.0 (personal read-only search)",
+}
+
+
+def test_each_api_gets_the_user_agent_it_got_before_the_cutover(env):
+    """None = no User-Agent header, so the Chrome impersonation supplies
+    Chrome's own; a custom UA beside a Chrome TLS fingerprint is what a
+    WAF can newly trip on."""
+    _all_routes(env, env.register())
+    seen = {}
+    for c in env.transport.calls:
+        host = urllib.parse.urlsplit(c["url"]).hostname
+        seen[host] = (c["headers"].get("User-Agent"), c["impersonate"])
+    assert set(seen) == set(PRE_CUTOVER_UA), seen
+    for host, ua in PRE_CUTOVER_UA.items():
+        assert seen[host] == (ua, ua is None), host
