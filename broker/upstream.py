@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import Callable
 
 from broker import config
-from broker.runs import Run, RouteError
+from broker.runs import RUN_GONE, Run, RouteError
 
 MAX_UPSTREAM_BYTES = 4 * 1024 * 1024
 # A send with less than this left before its deadline is not made.
@@ -106,6 +106,9 @@ class TokenCache:
     exp: float = 0.0
     retired: list[str] = field(default_factory=list, repr=False)
     lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    # Guards token/retired only, never held across a mint: secrets() runs
+    # for every reply (an admin DELETE's too) and must not wait for one.
+    published: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     RETIRED_KEPT = 4
 
@@ -119,15 +122,16 @@ class TokenCache:
             if self.token and now < self.exp:
                 return self.token
             token, ttl = mint()
-            self._retire()
-            self.token = token
+            with self.published:
+                self._retire()
+                self.token = token
             self.exp = now + max(30.0, ttl - 60.0)
             return token
         finally:
             self.lock.release()
 
     def clear(self) -> None:
-        with self.lock:
+        with self.lock, self.published:
             self._retire()
             self.token, self.exp = "", 0.0
 
@@ -136,7 +140,7 @@ class TokenCache:
             self.retired = [self.token, *self.retired][:self.RETIRED_KEPT]
 
     def secrets(self) -> list[str]:
-        with self.lock:
+        with self.published:
             return [t for t in (self.token, *self.retired) if t]
 
 
@@ -170,6 +174,12 @@ def call(ctx: Ctx, api: str, method: str, url: str, headers: dict,
     # sends Chrome's, matching its Chrome TLS fingerprint, as the shims did.
     ua = {} if impersonate else {"User-Agent": USER_AGENT}
     headers = {**ua, "Accept": "application/json", **headers}
+    # Every keyed send (mints included) passes here: a call that waited for
+    # a slot, a mint or a marketplace interval while its run was revoked
+    # uses no credential (close_all marks the run retired at revocation).
+    with ctx.run.lock:
+        if ctx.run.retired:
+            raise RouteError(401, RUN_GONE, "unauthenticated")
     try:
         return ctx.transport(method, url, headers, body, ctx.remaining(cap_s), impersonate)
     except TransportError as e:

@@ -16,7 +16,9 @@ everything the pytest process itself does:
   * curl_cffi, whose libcurl opens its sockets in C where the `socket`
     patch never looks: `Session.request` / `AsyncSession.request` (under
     `curl_cffi.requests.request/get/post`) and, as the backstop under every
-    curl_cffi API, `Curl.setopt(CurlOpt.URL, …)`.
+    curl_cffi API, `Curl.setopt(CurlOpt.URL, …)`. libcurl connects where
+    the checked URL says only: every proxy is bypassed (NOPROXY "*") and
+    redirects come back unfollowed (FOLLOWLOCATION 0).
 
 Loopback (127.0.0.0/8, ::1, `localhost`) and AF_UNIX stay open: the stub
 brokers, scrapers and upstreams the suite runs are all there.
@@ -183,8 +185,16 @@ def _install() -> None:
     real_setopt = Curl.setopt
 
     def setopt(self, option, value):
+        # The URL check sees the URL, not the peer libcurl then connects to,
+        # so neither may differ from it: no proxy (explicit or libcurl's own
+        # http_proxy/ALL_PROXY), and no redirect followed in C.
         if option == CurlOpt.URL:
             GUARD.check_url(value, "curl_cffi Curl.setopt(URL)")
+            real_setopt(self, CurlOpt.NOPROXY, "*")
+        elif option == CurlOpt.NOPROXY:
+            value = "*"
+        elif option == CurlOpt.FOLLOWLOCATION:
+            value = 0
         return real_setopt(self, option, value)
 
     Curl.setopt = setopt

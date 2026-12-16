@@ -134,7 +134,7 @@ at 64 KiB (`act` and `intercept` 256 KiB).
 | `POST /v1/tradera/search` | `GET https://api.tradera.com/v4/search` | app id and key | canonical item URLs (`broker/marketplaces.py:tradera_listing_url`) | 25 / 25 |
 | `POST /v1/euipo/search` | OIDC token (cached), then trademark search | client credentials | none expected | 20 / 40 |
 | `POST /v1/scraper/render` | scraper `/render` | scraper bearer | final URL, `links[]`, URLs in text/HTML | 60 / 150 (with intercept) |
-| `POST /v1/scraper/intercept` | scraper `/gated/intercept` | bearer, `run_id`, `nav_policy` | final URL, captured URLs and bodies | shared with render |
+| `POST /v1/scraper/intercept` | scraper `/gated/intercept` | bearer, `run_id`, `nav_policy` | final URL, captured response URLs and bodies (never the request side) | shared with render |
 | `POST /v1/scraper/session/open` | scraper `/gated/session/open` | bearer, `run_id`, `nav_policy` | final URL, `links[]`, aria snapshot | 60 / 150 (with act) |
 | `POST /v1/scraper/session/<sid>/act` | scraper `/gated/session/<sid>/act` | as open | as open | shared with open |
 | `POST /v1/scraper/session/<sid>/{screenshot,save_artifact,close}` | same paths | bearer, `run_id` from the token | none | none |

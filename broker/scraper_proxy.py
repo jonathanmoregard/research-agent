@@ -339,14 +339,16 @@ def intercept(scraper: Scraper, run: Run, req: dict) -> dict:
     out = _ok_or_raise(status, out)
     texts: list[str] = []
     urls: list[str] = []
+    # The response side only: a captured request's URL and POST data are
+    # what the page built from this call's actions (fill text included),
+    # model-authored input that never feeds the ledger (§2.5).
     for cap in out.get("captured") or []:
-        if not isinstance(cap, dict):
+        part = cap.get("response") if isinstance(cap, dict) else None
+        if not isinstance(part, dict):
             continue
-        for side in ("request", "response"):
-            part = cap.get(side) if isinstance(cap.get(side), dict) else {}
-            if isinstance(part.get("url"), str):
-                urls.append(part["url"])
-            texts.append(part.get("body"))
+        if isinstance(part.get("url"), str):
+            urls.append(part["url"])
+        texts.append(part.get("body"))
     run.harvest(urls)
     _harvest(run, out, texts)
     return _strip(out)

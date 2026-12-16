@@ -1978,3 +1978,114 @@ def test_each_api_gets_the_user_agent_it_got_before_the_cutover(env):
     assert set(seen) == set(PRE_CUTOVER_UA), seen
     for host, ua in PRE_CUTOVER_UA.items():
         assert seen[host] == (ua, ua is None), host
+
+
+# --- CodeRabbit round on #57 (adjudicated, reproduced) ----------------------------
+
+def test_intercept_never_ledgers_the_captured_request_side(env):
+    """A captured request's URL and POST data are what the page built from
+    the call's own actions (fill text included): model-authored input,
+    which never feeds the ledger (docs/egress-broker.md §2.5). Only the
+    response side is an observation."""
+    tok = env.register(prompt_urls=["https://spa.example/"])
+    env.scraper.replies["/intercept"] = (200, {
+        "status": "ok", "requested_url": "https://spa.example/", "final_url": "https://spa.example/",
+        "captured": [{"request": {"url": "https://spa.example/api?q=a",
+                                  "body": '{"site": "https://elsewhere.example/x"}'},
+                      "response": {"url": "https://spa.example/api?q=a",
+                                   "body": '{"u": "https://hit.example/1"}'}}],
+        "links": []})
+    status, _ = env.vm(tok, "/v1/scraper/intercept", {
+        "url": "https://spa.example/", "capture_patterns": ["/api"],
+        "actions": [{"type": "fill", "selector": "#site", "text": "elsewhere example x"}]})
+    assert status == 200
+    run = env.app.registry.lookup(tok)
+    assert run.check("https://hit.example/1").allowed
+    assert run.check("https://spa.example/api?q=a").allowed      # the response's own URL
+    assert not run.check("https://elsewhere.example/x").allowed  # request POST data
+
+
+def test_a_keyed_call_still_queued_when_its_run_is_revoked_sends_nothing(env):
+    """A request that passed the token check and waits for a route slot
+    while the run is deregistered must not then use the key: RUN_GONE, and
+    no upstream call."""
+    tok = env.register()
+    env.transport.answers["https://api.exa.ai/search"] = (200, {"results": []})
+    real = env.app._sems["exa"]
+    waiting = threading.Event()
+
+    class Watched:
+        def acquire(self, timeout=None):
+            waiting.set()
+            return real.acquire(timeout=timeout)
+
+        def release(self):
+            real.release()
+
+    for _ in range(config.UPSTREAM_CONCURRENCY):
+        real.acquire()
+    env.app._sems["exa"] = Watched()
+    out = {}
+    t = threading.Thread(target=lambda: out.setdefault(
+        "r", env.vm(tok, "/v1/exa/search", {"query": "x"})))
+    t.start()
+    try:
+        assert waiting.wait(5)
+        assert env.app.handle_admin("DELETE", f"/admin/runs/{RUN_A}", {})[0] == 200
+    finally:
+        for _ in range(config.UPSTREAM_CONCURRENCY):
+            real.release()
+        t.join(10)
+    assert out["r"] == (401, {"status": "error", "error": server.RUN_GONE})
+    assert env.transport.calls == []
+
+
+def test_euipo_auth_error_body_never_reaches_the_vm(env):
+    """The mint posts the client secret form-encoded, so an auth error body
+    that echoes the request carries it percent-encoded, which the literal
+    scrub does not match. Like the eBay mint, only the status goes back."""
+    secret = "s3cr+t/val=ue-euipo"
+    env.app.creds["euipo-client-secret"] = secret
+    sent = []
+
+    def echo(method, url, headers, body, timeout, impersonate):
+        sent.append(url)
+        if url == trademark.AUTH_URL:
+            return 401, b'{"error": "invalid_client", "request": "' + body + b'"}'
+        return 404, b"{}"
+
+    env.app.transport = echo
+    status, reply = env.vm(env.register(), "/v1/euipo/search", {"name": "acme"})
+    assert status == 502 and reply["upstream_status"] == 401, reply
+    raw = env.app.reply_bytes(reply)
+    assert urllib.parse.quote_plus(secret).encode() not in raw, raw
+    assert secret.encode() not in raw and sent == [trademark.AUTH_URL]
+
+
+def test_a_reply_is_not_held_behind_an_oauth_mint(env):
+    """Every reply is scrubbed of the cached OAuth tokens. Reading them
+    must not wait for a mint in flight (up to OAUTH_MINT_TIMEOUT_S): an
+    admin DELETE's reply then outlived the MCP's 5 s timeout."""
+    minting, release = threading.Event(), threading.Event()
+
+    def slow_auth(method, url, headers, body, timeout, impersonate):
+        if url == trademark.AUTH_URL:
+            minting.set()
+            release.wait(10)
+            return 200, b'{"access_token": "euipo-access-tok", "expires_in": 600}'
+        return 200, b'{"trademarks": []}'
+
+    env.app.transport = slow_auth
+    tok = env.register()
+    search_t = threading.Thread(target=lambda: env.vm(tok, "/v1/euipo/search", {"name": "acme"}))
+    search_t.start()
+    done = threading.Event()
+    try:
+        assert minting.wait(5)
+        reply_t = threading.Thread(target=lambda: (env.app.reply_bytes({"status": "ok"}),
+                                                   done.set()))
+        reply_t.start()
+        assert done.wait(1.0), "reply_bytes waited for the mint"
+    finally:
+        release.set()
+        search_t.join(10)

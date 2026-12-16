@@ -159,3 +159,55 @@ def test_loopback_names(network_guard, host):
                                   "api.exa.ai", "", None])
 def test_non_loopback_names(network_guard, host):
     assert not network_guard.is_loopback(host)
+
+
+def _loopback_stub(status: int, headers: dict | None = None):
+    import http.server
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(status)
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def test_curl_cffi_does_not_follow_a_loopback_redirect_off_the_host(network_guard):
+    """libcurl follows a redirect in C, past every Python-side URL check:
+    a loopback stub answering 302 to an outside host must not take the
+    request there. The redirect comes back to the test unfollowed."""
+    srv = _loopback_stub(302, {"Location": f"http://{OUTSIDE_IP}:9/"})
+    try:
+        from curl_cffi import requests as cfrequests
+        r = cfrequests.get(f"http://127.0.0.1:{srv.server_address[1]}/", timeout=3)
+        assert r.status_code == 302 and r.url.startswith("http://127.0.0.1:")
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert network_guard.violations == []
+
+
+def test_curl_cffi_ignores_an_environment_proxy_for_loopback(network_guard, monkeypatch):
+    """libcurl reads http_proxy itself: the URL check passes a loopback URL
+    whose bytes would then go to an outside proxy. No proxy is used."""
+    for name in ("http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"):
+        monkeypatch.setenv(name, f"http://{OUTSIDE_IP}:9")
+    for name in ("no_proxy", "NO_PROXY"):
+        monkeypatch.setenv(name, "")
+    srv = _loopback_stub(204)
+    try:
+        from curl_cffi import requests as cfrequests
+        r = cfrequests.get(f"http://127.0.0.1:{srv.server_address[1]}/", timeout=3)
+        assert r.status_code == 204
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert network_guard.violations == []

@@ -132,7 +132,9 @@ def _mint(ctx: upstream.Ctx) -> tuple[str, float]:
         }).encode("ascii"),
         impersonate=True, cap_s=config.OAUTH_MINT_TIMEOUT_S)
     if status >= 400:
-        raise upstream.upstream_error("EUIPO auth", status, data)
+        # The status only, as the eBay mint: this request carried the client
+        # secret form-encoded, and a body echoing it would pass the literal scrub.
+        raise RouteError(502, f"EUIPO auth HTTP {status}", "upstream", upstream_status=status)
     tok = upstream.parse_json("EUIPO auth", data)
     access = tok.get("access_token") if isinstance(tok, dict) else None
     if not access or not isinstance(access, str):
