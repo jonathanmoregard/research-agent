@@ -28,7 +28,8 @@ def _query(req: dict) -> tuple[str, list[str]]:
         raise RouteError(400, f"query too long (max {MAX_QUERY_CHARS} chars)", "bad_request")
     text, domains = urlpolicy.search_terms(q)
     if not text:
-        raise RouteError(400, "query is empty", "bad_request")
+        raise RouteError(400, "query needs search words besides site: filters" if domains
+                         else "query is empty", "bad_request")
     return text, domains
 
 

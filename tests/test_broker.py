@@ -540,6 +540,9 @@ def test_search_query_reaches_the_provider_as_plain_words(env, route, url, _filt
     # Nothing left after the rewrite: an empty query, like a blank one.
     status, reply = env.vm(tok, route, {"query": "://?#"})
     assert status == 400 and reply["error"] == "query is empty"
+    # Only site: filters: said so, rather than "empty".
+    status, reply = env.vm(tok, route, {"query": "site:arxiv.org"})
+    assert status == 400 and reply["error"] == "query needs search words besides site: filters"
     assert len(env.transport.calls) == 2
 
 
