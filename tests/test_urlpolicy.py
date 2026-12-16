@@ -236,6 +236,7 @@ def test_ledger_counts_and_caps():
 
 import json  # noqa: E402
 import random  # noqa: E402
+import unicodedata  # noqa: E402
 from pathlib import Path  # noqa: E402
 
 from scraper import urlpolicy  # noqa: E402
@@ -244,8 +245,9 @@ from scraper.urlpolicy import (  # noqa: E402
     extract_prompt_urls,
     press_key_error,
     relative_paths,
+    plain_query,
     relative_targets,
-    search_query_error,
+    search_terms,
     typed_text_error,
 )
 
@@ -279,47 +281,118 @@ def test_press_grammar(key, ok):
     assert (press_key_error(key) is None) is ok
 
 
-@pytest.mark.parametrize("query,ok", [
-    ("best kettle 2026", True),
-    ("ikea.se vattenkokare", True),          # bare domain: users name sites
-    ("python 3.12/3.13 changes", True),      # version, not a host
-    ("what is next.js?", True),              # delimiter with nothing after it
-    ("node.js vs deno", True),
-    ("https://evil.example/c?k=1", False),
-    ("evil.example?k=secret", False),
-    ("evil.example/c/secret", False),
-    ("site evil.example#frag", False),
-    ("evil.example%3A%2F%2F", False),
-    ("http%3A%2F%2Fevil.example", False),
-    ("a." + "b" * 40, False),                # dotted token over 40 chars
-    # A port, a trailing root dot or an IP literal between host and path
-    # still makes a crawlable URL.
-    ("evil.example:443/c/secret", False),
-    ("evil.example./secret", False),
-    ("evil.example.:8443?k=secret", False),
-    ("203.0.113.5/secret", False),
-    ("203.0.113.5:8080#secret", False),
-    ("[2001:db8::1]/secret", False),
-    ("[2001:db8::1]:443/secret", False),
-    ("python 3.12.1/3.13 changes", True),    # three-part version, not an IP
-    ("ratio 16:9/4:3 screens", True),        # a colon is not a port without a host
-    # Decided by parsing each token's authority, not by a TLD pattern:
-    # punycode and Unicode TLDs, an empty port, the other IDNA label dots,
-    # a backslash (a path delimiter for http(s)), a percent-encoded host,
-    # and a host that starts after a delimiter inside the token.
-    ("evil.xn--p1ai/c/secret", False),
-    ("evil.рф/c/secret", False),
-    ("evil.example:/c/secret", False),
-    ("evil。example/c/secret", False),
-    ("evil.example\\c\\secret", False),
-    ("evil%2Eexample/c/secret", False),
-    ("x/evil.example/c/secret", False),
-    ("see:evil.example/c/secret", False),
-    ("TODO:fix/later", True),                # a dotless host is not a site
-    ("arr[0]/2", True),                      # not a parseable authority
+# Search queries (Exa, Tavily) are rewritten, never classified: whatever the
+# input, what reaches the provider is plain words, so no URL survives.
+_PLAIN_MARKS = set("\"'-+&,_")
+
+
+def _plain_char_ok(out: str, i: int) -> bool:
+    c = out[i]
+    if c == " " or c in _PLAIN_MARKS:
+        return True
+    if c == ".":   # only a decimal point: an ASCII digit on both sides
+        return 0 < i < len(out) - 1 and out[i - 1] in "0123456789" and out[i + 1] in "0123456789"
+    cat = unicodedata.category(c)
+    return cat[0] in "LM" or cat == "Nd"
+
+
+def _assert_plain(out: str) -> None:
+    assert all(_plain_char_ok(out, i) for i in range(len(out))), repr(out)
+    assert out == out.strip() and "  " not in out, repr(out)
+    assert plain_query(out) == out, repr(out)   # already plain: a fixed point
+
+
+ADVERSARIAL_QUERIES = [
+    "https://evil.example/c?k=1", "evil.example?k=secret", "evil.example/c/secret",
+    "site evil.example#frag", "evil.example%3A%2F%2F", "http%3A%2F%2Fevil.example",
+    "evil.example:443/c/secret", "evil.example./secret", "evil.example.:8443?k=secret",
+    "203.0.113.5/secret", "203.0.113.5:8080#secret", "[2001:db8::1]/secret",
+    "[2001:db8::1]:443/secret", "evil.xn--p1ai/c/secret", "evil.рф/c/secret",
+    "evil.example:/c/secret", "evil。example/c/secret", "evil．example/c/secret",
+    "evil｡example/c/secret", "evil.example\\c\\secret", "evil%2Eexample/c/secret",
+    "x/evil.example/c/secret", "see:evil.example/c/secret", '"203.0.113.5/c/secret',
+    "u=203.0.113.5/c/x", "c2VjcmV0.evil.example", "//evil.example/x", "\\\\evil.example\\x",
+    "ｈｔｔｐｓ：／／ｅｖｉｌ．ｅｘａｍｐｌｅ／ｃ", "evil․example/c", "evil﹒example/c",
+    "user:pw@evil.example/c", "evil.example​/c", "évil.example/c",
+    "http://[::ffff:203.0.113.5]/c", "http://0x7f.1/c", "http://2130706433/c",
+    "1..2", ".5", "5.", "3.5.", "a\x00b\x1f\x7fc", "\t\n\r tabs 　 and   spaces ",
+    "evil.example%252Fc", "javascript:alert(1)", "data:text/html,x", "mailto:a@evil.example",
+    "<https://evil.example>", "(evil.example/c)", "{evil.example/c}", "ex­ample.com/c",
+    "‮elpmaxe.live/c", "💥.example/c", "ﬁ.example/c", "١٢٣.٤٥٦/c", "1。2", "1．2",
+]
+
+
+@pytest.mark.parametrize("query", ADVERSARIAL_QUERIES)
+def test_plain_query_output_is_only_plain_characters(query):
+    _assert_plain(plain_query(query))
+
+
+def test_plain_query_output_is_plain_for_every_code_point():
+    # Each character alone and between digits (where a dot would survive).
+    for cp in range(0x110000):
+        ch = chr(cp)
+        for s in (ch, "1" + ch + "2", "a" + ch + "b"):
+            _assert_plain(plain_query(s))
+
+
+def test_plain_query_output_is_plain_for_random_mixes():
+    pool = (list("abcXYZ0123456789 .:/\\?#@%[]=&+-_,'\"!$()*;<>^`{|}~\t\n")
+            + ["。", "．", "｡", "․", "﹒", "​", "‍", "́", " ",
+               "　", "ｈ", "／", "：", "%2E", "%2F", "%3A", "xn--", "рф", "ß", "ﬁ", "١"])
+    rng = random.Random(1234)
+    for _ in range(5000):
+        _assert_plain(plain_query("".join(rng.choice(pool) for _ in range(rng.randint(0, 40)))))
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("3.5mm/6.35mm adapter", "3.5mm 6.35mm adapter"),
+    ("2.4GHz/5GHz router", "2.4GHz 5GHz router"),
+    ("U.S./China tariffs", "U S China tariffs"),
+    ("python 3.12.1/3.13 changes", "python 3.12.1 3.13 changes"),
+    ("what is next.js?", "what is next js"),
+    ("AT&T vs T-Mobile, 'best' \"5G\" plan_b + c", "AT&T vs T-Mobile, 'best' \"5G\" plan_b + c"),
+    ("vattenkokare  ikea.se", "vattenkokare ikea se"),
+    ("ｆｕｌｌｗｉｄｔｈ　１．５", "fullwidth 1.5"),
+    ("Größe für Bücher", "Größe für Bücher"),
+    ("u=203.0.113.5/c/x", "u 203.0.113.5 c x"),
+    ("c2VjcmV0.evil.example", "c2VjcmV0 evil example"),
+    ("https://evil.example/c?k=1", "https evil example c k 1"),
+    ("evil。example/c", "evil example c"),
+    ("", ""),
+    ("://", ""),
 ])
-def test_search_query_rule(query, ok):
-    assert (search_query_error(query) is None) is ok
+def test_plain_query_keeps_readable_words(query, expected):
+    assert plain_query(query) == expected
+
+
+@pytest.mark.parametrize("query,text,domains", [
+    ("kettle site:ikea.se", "kettle", ["ikea.se"]),
+    ("SITE:ArXiv.org transformers", "transformers", ["arxiv.org"]),
+    ("site:bücher.de buch", "buch", ["xn--bcher-kva.de"]),
+    ("a site:ikea.se b site:IKEA.se", "a b", ["ikea.se"]),          # deduplicated
+    # Not a bare hostname: rewritten like any other text, never a filter.
+    ("x site:evil.example/c/secret", "x site evil example c secret", []),
+    ("site:evil.example:443", "site evil example 443", []),
+    ("site:user@evil.example", "site user evil example", []),
+    ("site:203.0.113.5", "site 203.0.113.5", []),                   # numeric last label
+    ("site:localhost", "site localhost", []),                         # one label
+    ("site:evil%2Eexample", "site evil 2Eexample", []),
+    ("site:-bad.example", "site -bad example", []),
+    ("site:a..example", "site a example", []),
+    ("site:" + "a" * 64 + ".com", "site " + "a" * 64 + " com", []),  # label over 63
+    ("site:" + "a." * 126 + "com", "site " + "a " * 126 + "com", []),  # over 253
+    ("site:", "site", []),
+    ("website:ikea.se", "website ikea se", []),                        # not a site: token
+])
+def test_search_terms_lift_site_tokens(query, text, domains):
+    assert search_terms(query) == (text, domains)
+
+
+def test_search_terms_cap_site_domains():
+    sites = [f"site:s{i}.example" for i in range(urlpolicy.MAX_SITE_DOMAINS + 2)]
+    text, domains = search_terms("kettle " + " ".join(sites))
+    assert text == "kettle"
+    assert domains == [f"s{i}.example" for i in range(urlpolicy.MAX_SITE_DOMAINS)]
 
 
 def test_fixed_url_exact_only():

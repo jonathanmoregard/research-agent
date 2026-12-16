@@ -15,8 +15,8 @@ One module, imported natively by both sides, so the rules cannot drift:
         embedded URL),
       - an operator-listed fixed entry URL (exact match only).
   * Typed text: what the agent may type into a page (`fill`, `press`).
-  * Search queries: a query sent to a search provider must not be a URL,
-    because the provider may crawl it live.
+  * Search queries: a query sent to a search provider is rewritten to plain
+    words (no URL survives), because the provider may crawl one live.
   * Model-chosen numbers that page script can observe (coordinates, scroll,
     waits, viewport): snapped to coarse grids so they carry few bits.
 
@@ -28,8 +28,9 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from dataclasses import dataclass, field
-from urllib.parse import parse_qsl, quote, unquote, unquote_plus, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, unquote_plus, urlsplit, urlunsplit
 
 MAX_URL_LEN = 4096
 # Body caps of the scraper's HTTP API, here so the broker (the sender) and the
@@ -257,61 +258,70 @@ def press_key_error(key) -> str | None:
     return None
 
 
-# Search query rule (Exa, Tavily). A provider may crawl a URL-shaped query
-# live, which would turn a search into a fetch of a model-built URL. Decided
-# by parsing, not by a TLD pattern: each whitespace-separated token is cut
-# at the http(s) authority terminators (/ \ ? #), and a piece with something
-# after its terminator is refused when urlsplit reads a host out of it (or
-# out of any part after a ':' in it, where a host could start again). A
-# host is an IP literal (bracketed, or four numeric labels) or a name of two
-# or more labels whose last is not a number, read the way a URL parser reads
-# it: percent-decoded and split at every IDNA label dot. So a bare domain
-# ("ikea.se", nothing after it) stays allowed, as do "3.12.1/3.13" (numeric
-# last label: a version) and "16:9/4:3" (no dot), while "evil.рф/c",
-# "evil.example:/c" and "203.0.113.5/c" are refused.
-_AUTHORITY_END = re.compile(r"[/\\?#]")
-_IDNA_DOTS = re.compile("[.。．｡]")   # RFC 3490 §3.1
-_IPV4_PART = re.compile(r"0x[0-9a-f]*|[0-9]+", re.IGNORECASE)
-MAX_DOTTED_TOKEN = 40
-SEARCH_QUERY_REFUSAL = "search query must not contain a URL"
+# Search queries (Exa, Tavily). A provider may crawl a URL-shaped query live,
+# which would turn a search into a fetch of a model-built URL. Queries are not
+# classified (a URL detector kept missing shapes and refusing real queries);
+# every query is rewritten so that no URL can survive it: NFKC, then keep
+# letters, combining marks, decimal digits and " ' - + & , _, and a '.' only
+# between two ASCII digits (3.5mm, 2.4GHz); every other character becomes a
+# space. Nothing is refused for its shape. `site:<domain>` is lifted out first
+# and goes to the provider's domain filter, never into the query text, when
+# the domain is a bare hostname.
+_PLAIN_MARKS = frozenset("\"'-+&,_")
+_ASCII_DIGITS = frozenset("0123456789")
+MAX_SITE_DOMAINS = 5
+MAX_HOSTNAME_LEN = 253
+_SITE_TOKEN = re.compile(r"(?<!\S)site:(\S*)", re.IGNORECASE)
+_LDH_LABEL = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 
 
-def _names_host(authority: str) -> bool:
-    """True if a URL whose authority is `authority` names a host on the net."""
+def _plain_char(s: str, i: int) -> bool:
+    c = s[i]
+    if c in _PLAIN_MARKS:
+        return True
+    if c == ".":
+        return 0 < i < len(s) - 1 and s[i - 1] in _ASCII_DIGITS and s[i + 1] in _ASCII_DIGITS
+    cat = unicodedata.category(c)
+    return cat[0] in "LM" or cat == "Nd"
+
+
+def plain_query(query: str) -> str:
+    """`query` as plain words: total, never refuses, never keeps a URL."""
+    s = unicodedata.normalize("NFKC", query or "")
+    return " ".join("".join(c if _plain_char(s, i) else " " for i, c in enumerate(s)).split())
+
+
+def site_domain(value: str) -> str | None:
+    """`value` as a lowercase ASCII hostname, or None: two or more
+    letter/digit/hyphen labels (a Unicode name is IDNA-encoded), the last
+    starting with a letter (so no IPv4 form), at most 253 chars, and no
+    port, path or userinfo."""
     try:
-        host = urlsplit("//" + authority).hostname
-    except ValueError:  # an authority no URL parser accepts ("arr[0]")
-        return False
-    if not host:
-        return False
-    if ":" in host:     # only a bracketed literal, which urlsplit validated
-        return True
-    labels = [label for label in _IDNA_DOTS.split(unquote(host)) if label]
-    if len(labels) < 2:
-        return False
-    if not _IPV4_PART.fullmatch(labels[-1]):
-        return True
-    return len(labels) >= 4 and all(_IPV4_PART.fullmatch(label) for label in labels)
+        host = value.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return None
+    labels = host.split(".")
+    if len(host) > MAX_HOSTNAME_LEN or len(labels) < 2 or not labels[-1][:1].isalpha():
+        return None
+    return host if all(_LDH_LABEL.fullmatch(label) for label in labels) else None
 
 
-def _token_names_url(token: str) -> bool:
-    start = 0
-    for m in _AUTHORITY_END.finditer(token):
-        piece = token[start:m.start()]
-        if m.end() < len(token) and (
-                _names_host(piece) or any(map(_names_host, piece.split(":")[1:]))):
-            return True
-        start = m.end()
-    return False
+def search_terms(query: str) -> tuple[str, list[str]]:
+    """A search query as (plain query text, domains for the provider's
+    domain filter). Each `site:<domain>` with a valid hostname is lifted
+    into the domains (deduplicated, the first MAX_SITE_DOMAINS kept, the
+    rest dropped); any other `site:` token is rewritten like other text."""
+    domains: list[str] = []
 
+    def lift(m: re.Match[str]) -> str:
+        domain = site_domain(m.group(1))
+        if domain is None:
+            return m.group(0)
+        if domain not in domains and len(domains) < MAX_SITE_DOMAINS:
+            domains.append(domain)
+        return " "
 
-def search_query_error(query: str) -> str | None:
-    if has_scheme_marker(query):
-        return SEARCH_QUERY_REFUSAL
-    for token in (query or "").split():
-        if "." in token and len(token) > MAX_DOTTED_TOKEN or _token_names_url(token):
-            return SEARCH_QUERY_REFUSAL
-    return None
+    return plain_query(_SITE_TOKEN.sub(lift, query or "")), domains
 
 
 # --- operator-curated URL shapes --------------------------------------------

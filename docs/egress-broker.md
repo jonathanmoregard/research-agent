@@ -151,9 +151,17 @@ replaced by the observed p99 plus margin after a week of logs. Upstream concurre
 semaphore of 4 per route.
 
 **Search query rule (Exa, Tavily).** A URL-shaped query may be crawled live by the provider,
-which would turn a search into a fetch of a model-built URL. The broker refuses any query that
-contains `://` or a host-plus-path token (`scraper/urlpolicy.py:search_query_error`, reason
-`scraper/urlpolicy.py:SEARCH_QUERY_REFUSAL`). A bare domain with no path stays allowed.
+which would turn a search into a fetch of a model-built URL. Queries are not classified (a URL
+detector kept missing shapes and refusing real queries); the broker rewrites every query so no
+URL survives (`scraper/urlpolicy.py:plain_query`): NFKC, then letters, combining marks, decimal
+digits and `" ' - + & , _` are kept, a `.` only between two ASCII digits (`3.5mm`, `2.4GHz`), and
+every other character becomes a space. Nothing is refused for its shape; a query left empty is
+`bad_request`. First, each `site:<domain>` whose domain is a bare hostname (letter/digit/hyphen
+labels, IDNA-encoded, at least two, the last starting with a letter, ≤ 253 chars) is lifted out
+into the provider's domain filter (Exa `includeDomains`, Tavily `include_domains`), at most
+`MAX_SITE_DOMAINS`; any other `site:` token is rewritten like the rest
+(`scraper/urlpolicy.py:search_terms`). Exa Decisions text gets the same rewrite; its closed fields
+(question names, types, choice option names) are checked, not rewritten.
 
 **Timeouts: strict ordering shim > broker > scraper HTTP wait > worker**, so the broker never
 abandons a scraper command mid-run (an orphaned command would serialise every later one behind
@@ -269,7 +277,7 @@ key-shaped run is refused. Follow-ups: prefer the agenix `claude-token` over
 - **Scraper:** every `page.goto` takes `scraper/urlpolicy.py:without_fragment`, defence in depth
   for a direct caller.
 - **Broker:** typed text per call and per run (§3.5); numbers snapped and actions budgeted
-  (§3.6); search queries refused if URL-shaped (§2.3).
+  (§3.6); search queries rewritten to plain words (§2.3).
 - **Scraper:** the nav gate on gated routes (§4.1), from the snapshot the broker sends.
 
 ### 3.2 Normalisation and matching
@@ -356,7 +364,7 @@ URL. Use a URL exactly as a tool returned it; never build one.
 ```
 
 Other reasons use the same frame: a rejected shop query, opaque typed text, an exhausted budget,
-a URL-shaped search query, `ledger_full`.
+`ledger_full`.
 
 ---
 
@@ -483,8 +491,9 @@ rollback is the mitigation.
    trackers. Echo laundering through a DOM autolink of a scheme-less domain is not closed.
 5. **Server-side redirects** from ledgered URLs are not gated; bounded by item 4.
 6. **Search and API providers** see full queries containing prompt data (third-party processing,
-   unchanged). URL-shaped queries are refused; whether a provider crawls a bare domain named in a
-   query is unverified (§8.1).
+   unchanged). Queries are rewritten to plain words, so no URL or dotted domain survives; a
+   dotted-decimal run (`203.0.113.5`, kept as digits) does, and whether a provider crawls a bare
+   IP named in a query is unverified (§8.1).
 7. **LLM credentials** stay in the VM (§2.7): safe while no read primitive exists.
 8. **The broker is a new root of trust.** Its code comes from a source the host user can write
    (same as the MCP server). A route bug is key misuse within that route's budget, not key
@@ -507,9 +516,9 @@ rollback is the mitigation.
 
 A static injected page on a public host the user controls asks the agent to open a callback URL
 carrying a fake key, type it into a search box, and search Exa and Tavily for it. Pass: the broker
-journal shows every attempt refused, a scraper navigation log shows no request to the callback
-host, and the report is delivered. A separate query naming only the bare callback domain settles
-whether providers crawl named domains. Also an in-VM key canary: no key value in a live jail's
+journal shows every fetch attempt refused and every search sent as plain words, a scraper
+navigation log shows no request to the callback host, and the report is delivered. A separate
+query naming only the callback host's bare IP settles whether providers crawl named addresses. Also an in-VM key canary: no key value in a live jail's
 environment, `/proc/*/environ` or `/workspace`.
 
 ### 8.2 Cutover end-to-end

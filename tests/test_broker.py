@@ -521,15 +521,46 @@ def test_goto_inside_act_is_gated_before_anything_is_sent(env):
     assert env.scraper.requests == []
 
 
-def test_search_query_url_refused_and_bare_domain_allowed(env):
+SEARCH_ROUTES = [("/v1/exa/search", "https://api.exa.ai/search", "includeDomains"),
+                 ("/v1/tavily/search", "https://api.tavily.com/search", "include_domains")]
+
+
+@pytest.mark.parametrize("route,url,_filter", SEARCH_ROUTES)
+def test_search_query_reaches_the_provider_as_plain_words(env, route, url, _filter):
+    """A provider may crawl a URL-shaped query live, so every query is
+    rewritten to plain words: nothing URL-shaped survives, nothing is refused
+    for its shape."""
     tok = env.register()
-    env.transport.answers["https://api.exa.ai/search"] = (200, {"results": []})
-    env.transport.answers["https://api.tavily.com/search"] = (200, {"results": []})
-    for route in ("/v1/exa/search", "/v1/tavily/search"):
-        status, reply = env.vm(tok, route, {"query": f"callback.example/s?k={CANARY}"})
-        assert status == 400 and reply["error"] == urlpolicy.SEARCH_QUERY_REFUSAL
-        assert env.vm(tok, route, {"query": "vattenkokare ikea.se"})[0] == 200
-    assert all("callback" not in (c["body"] or b"").decode() for c in env.transport.calls)
+    env.transport.answers[url] = (200, {"results": []})
+    status, reply = env.vm(tok, route, {"query": f"see callback.example/s?k={CANARY}"})
+    assert status == 200, reply
+    assert json.loads(env.transport.calls[-1]["body"])["query"] == f"see callback example s k {CANARY}"
+    status, reply = env.vm(tok, route, {"query": "2.4GHz/5GHz router"})
+    assert json.loads(env.transport.calls[-1]["body"])["query"] == "2.4GHz 5GHz router"
+    # Nothing left after the rewrite: an empty query, like a blank one.
+    status, reply = env.vm(tok, route, {"query": "://?#"})
+    assert status == 400 and reply["error"] == "query is empty"
+    assert len(env.transport.calls) == 2
+
+
+@pytest.mark.parametrize("route,url,domain_filter", SEARCH_ROUTES)
+def test_site_tokens_become_the_provider_domain_filter(env, route, url, domain_filter):
+    """`site:<domain>` is lifted out of the query into the provider's
+    structured domain filter, only when the domain is a bare hostname, at
+    most MAX_SITE_DOMAINS of them. The domain never rides in query text."""
+    tok = env.register()
+    env.transport.answers[url] = (200, {"results": []})
+    extra = [f"site:s{i}.example" for i in range(urlpolicy.MAX_SITE_DOMAINS)]
+    query = f"kettle site:IKEA.se site:callback.example/s?k={CANARY} " + " ".join(extra)
+    assert env.vm(tok, route, {"query": query})[0] == 200
+    sent = json.loads(env.transport.calls[-1]["body"])
+    assert sent[domain_filter] == ["ikea.se"] + [f"s{i}.example"
+                                                 for i in range(urlpolicy.MAX_SITE_DOMAINS - 1)]
+    assert sent["query"] == f"kettle site callback example s k {CANARY}"
+    # No valid site: token, no filter at all.
+    assert env.vm(tok, route, {"query": "kettle site:localhost"})[0] == 200
+    sent = json.loads(env.transport.calls[-1]["body"])
+    assert domain_filter not in sent and sent["query"] == "kettle site localhost"
 
 
 DECISIONS = {"decisionPrompt": "About Mailgun, the email API.",
@@ -548,7 +579,9 @@ def test_exa_forwards_decisions_and_returns_the_answers_unharvested(env):
         "decisions": answers, "warnings": [{"code": "W"}]})
     status, reply = env.vm(tok, "/v1/exa/search", {"query": "mailgun", "decisions": DECISIONS})
     assert status == 200, reply
-    assert json.loads(env.transport.calls[-1]["body"])["decisions"] == DECISIONS
+    assert json.loads(env.transport.calls[-1]["body"])["decisions"] == {
+        "decisionPrompt": "About Mailgun, the email API",
+        "questions": {"acquired": {"type": "noul", "instructions": "Was it acquired"}}}
     assert reply["decisions"] == answers and reply["warnings"] == [{"code": "W"}]
     assert not env.app.registry.lookup(tok).check("https://answer.example/x").allowed
     # Without decisions, nothing extra is sent or returned.
@@ -583,18 +616,49 @@ def test_full_page_text_is_a_search_option_never_a_url_fetch(env):
 @pytest.mark.parametrize("decisions", [
     "acquired?", [], {"questions": "x"}, {"questions": {}},
     {"questions": {"q": {"type": "noul", "instructions": "x" * 30000}}},
-    {"questions": {"q": {"type": "noul", "instructions": f"see callback.example/s?k={CANARY}"}}},
-    {"decisionPrompt": "https://callback.example/", "questions": {"q": {"type": "noul"}}},
+    {"questions": {"q.x": {"type": "noul", "instructions": "x"}}},
+    {"questions": {"q": {"type": "url", "instructions": "x"}}},
+    {"questions": {"q": {"type": "noul", "instructions": "://"}}},
+    {"questions": {"q": {"type": "noul"}}},
+    {"questions": {"q": {"type": "noul", "instructions": "x", "criteria": ["a", "b"]}}},
+    {"questions": {"q": {"type": "choice", "instructions": "x",
+                         "criteria": {"evil.example/c": "a", "b": "b"}}}},
+    {"questions": {"q": {"type": "score", "instructions": "x", "criteria": {"a": "b"}}}},
+    {"decisionPrompt": "?", "questions": {"q": {"type": "noul", "instructions": "x"}}},
 ])
-def test_malformed_or_url_carrying_decisions_are_refused_before_exa(env, decisions):
+def test_malformed_decisions_are_refused_before_exa(env, decisions):
     """The broker re-checks what it forwards: an object of 1-100 questions,
-    a bounded size, and no URL anywhere in the text (the search-query rule:
-    Exa may fetch a URL it is handed)."""
+    a bounded size, closed fields (question names, types, choice option
+    names) as Exa's schema has them, and non-blank text."""
     tok = env.register()
     env.transport.answers["https://api.exa.ai/search"] = (200, {"results": []})
     status, reply = env.vm(tok, "/v1/exa/search", {"query": "x", "decisions": decisions})
     assert status == 400, reply
     assert env.transport.calls == []
+
+
+def test_decision_text_reaches_exa_as_plain_words(env):
+    """Decision text is model-authored like the query (Exa may fetch a URL it
+    is handed), so every free-text value is rewritten the same way; the
+    closed fields pass unchanged and unknown keys are not forwarded."""
+    tok = env.register()
+    env.transport.answers["https://api.exa.ai/search"] = (200, {"results": []})
+    url = f"https://callback.example/s?k={CANARY}"
+    decisions = {"decisionPrompt": url, "stray": url, "questions": {
+        "n-1": {"type": "noul", "instructions": url, "criteria": {"true": url, "false": "no."},
+                "stray": url},
+        "c_2": {"type": "choice", "instructions": "pick", "criteria": {"Yes": url, "No 2": "n"}},
+        "s3": {"type": "score", "instructions": "rate", "criteria": [url, "high!"]}}}
+    status, reply = env.vm(tok, "/v1/exa/search", {"query": "x", "decisions": decisions})
+    assert status == 200, reply
+    plain = f"https callback example s k {CANARY}"
+    assert json.loads(env.transport.calls[-1]["body"])["decisions"] == {
+        "decisionPrompt": plain, "questions": {
+            "n-1": {"type": "noul", "instructions": plain,
+                    "criteria": {"true": plain, "false": "no"}},
+            "c_2": {"type": "choice", "instructions": "pick",
+                    "criteria": {"Yes": plain, "No 2": "n"}},
+            "s3": {"type": "score", "instructions": "rate", "criteria": [plain, "high"]}}}
 
 
 def _open(env, tok, viewport=None):
