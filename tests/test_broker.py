@@ -2089,3 +2089,23 @@ def test_a_reply_is_not_held_behind_an_oauth_mint(env):
     finally:
         release.set()
         search_t.join(10)
+
+
+def test_each_refusal_is_counted_once_in_the_run_summary(env):
+    """The server counts every RouteError a route raises; a route that also
+    counted it itself doubled the summary the budget re-fit reads."""
+    tok = env.register(prompt_urls=["https://shop.example/"])
+    env.scraper.replies["/session/open"] = (200, {"status": "ok", "session_id": "ab" * 8,
+                                                  "final_url": "https://shop.example/",
+                                                  "snapshot": "", "links": []})
+    env.vm(tok, "/v1/scraper/session/open", {"url": "https://shop.example/"})
+    assert env.vm(tok, "/v1/scraper/render", {"url": "https://off.example/"})[0] == 403
+    assert env.vm(tok, f"/v1/scraper/session/{'ab' * 8}/act",
+                  {"actions": [{"type": "press", "key": "Bogus+Nope+Key"}]})[0] == 400
+    other = env.register(run_id=RUN_B, prompt_urls=["https://shop.example/"])
+    assert env.vm(other, f"/v1/scraper/session/{'ab' * 8}/act",
+                  {"actions": [{"type": "click", "target": {"ref": "e1"}}]})[0] == 403
+    run_a, run_b = env.app.registry.lookup(tok), env.app.registry.lookup(other)
+    refusals_a = run_a.summary()["refusals"]
+    assert sum(refusals_a.values()) == 2 and all(v == 1 for v in refusals_a.values()), refusals_a
+    assert run_b.summary()["refusals"] == {"other_run_session": 1}

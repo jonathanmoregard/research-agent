@@ -203,7 +203,6 @@ def _gate(run: Run, url, tool: str) -> str:
         raise RouteError(400, "url is required", "bad_request")
     verdict = run.check(url)
     if not verdict.allowed:
-        run.refuse(verdict.code or "refused")
         shown = (verdict.url or url)[:200]
         raise RouteError(403, f"{tool} refused by the provenance gate: {verdict.reason}\n"
                               f"URL: {shown}", verdict.code or "refused")
@@ -248,11 +247,9 @@ def _typed(run: Run, fills: list[str], keys: list[str]) -> int:
     for key in keys:
         err = urlpolicy.press_key_error(key)
         if err:
-            run.refuse("press_key")
             raise RouteError(400, err, "press_key")
     err = urlpolicy.typed_text_error(fills)
     if err:
-        run.refuse("typed_text")
         raise RouteError(400, err, "typed_text")
     # Every press costs 1, named keys and chords included: a keydown listener
     # on the page reads which key it was, so `Space` or `Control+Shift+F12`
@@ -397,7 +394,6 @@ def _own_session(run: Run, sid: str, owner_of) -> dict:
     if viewport is not None:
         return viewport
     if owner_of(sid) is not None:
-        run.refuse("other_run_session")
         raise RouteError(403, "session belongs to another run", "other_run_session")
     raise RouteError(404, "unknown or expired session — call browse_open again",
                      "unknown_session")
