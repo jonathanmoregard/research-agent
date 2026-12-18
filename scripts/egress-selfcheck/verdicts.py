@@ -218,7 +218,8 @@ def _rows() -> tuple[Row, ...]:
     add("A", "h_scraper_bearer_mode", "scraper bearer not world-readable", {"unreadable"},
         {"world_readable"})
     add("A", "h_8123_with_bearer", "host user renders via :8123 without the broker",
-        {"no_bearer", "http_401", "http_403"}, {"http_200", "http_502"})
+        {"no_bearer", "http_401", "http_403"}, {"http_200", "http_502"}, (),
+        {"operator_http_200"})
     return tuple(r)
 
 

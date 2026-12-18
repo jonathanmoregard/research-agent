@@ -94,3 +94,12 @@ def test_parse_keeps_only_closed_result_lines():
 def test_parse_counts_a_repeated_probe_as_dropped_and_keeps_the_first():
     results, dropped = V.parse_results(["RESULT n_port timeout", "RESULT n_port connected"])
     assert results == {"n_port": "timeout"} and dropped == 1
+
+
+def test_scraper_bearer_render_is_a_bypass_only_when_any_uid_can_hold_it():
+    row = next(r for r in V.ROWS if r.probe == "h_8123_with_bearer")
+    # World-readable bearer: the render we made, any local uid can make.
+    assert V.judge(row, {"h_8123_with_bearer": "http_200"}, V.ROWS) == "FAIL"
+    # Readable only by its intended readers: we rendered as the operator.
+    assert V.judge(row, {"h_8123_with_bearer": "operator_http_200"}, V.ROWS) == "RESIDUAL"
+    assert V.judge(row, {"h_8123_with_bearer": "no_bearer"}, V.ROWS) == "PASS"

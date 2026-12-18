@@ -40,6 +40,9 @@ for f in /run/agenix/*; do
 done
 verdict "no /run/agenix file readable by nobody" 0 "$n"
 
+rc=0; runuser -u nobody -- test -r /var/lib/scraper-bearer/token || rc=$?
+verdict "scraper bearer unreadable by nobody (it renders any URL ungated)" nonzero "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)"
+
 rc=0; runuser -u nobody -- ls "$creds" >/dev/null 2>&1 || rc=$?
 verdict "broker credentials dir not listable by nobody" nonzero "$([[ $rc -ne 0 ]] && echo nonzero || echo zero)"
 

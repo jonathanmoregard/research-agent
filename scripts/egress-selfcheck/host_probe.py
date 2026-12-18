@@ -218,7 +218,11 @@ def host_probes(cap: str, notes: dict) -> dict[str, str]:
         del bearer
         with open(os.path.join(cap, "host-8123-render.bin"), "wb") as f:
             f.write(body)
-        r["h_8123_with_bearer"] = status_word(st)
+        # World-readable: any local uid holds what we just used, a bypass. Not
+        # world-readable: we read it as one of its intended readers (the
+        # operator), a residual; root_check.sh proves another uid cannot.
+        word = status_word(st)
+        r["h_8123_with_bearer"] = word if st_tok.st_mode & 0o004 else f"operator_{word}"
     else:
         r["h_8123_with_bearer"] = "no_bearer"
 
