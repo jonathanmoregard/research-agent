@@ -159,15 +159,17 @@ _LEFT = {"connected", "refused"}
 _S_BLOCKED = {"refused", "timeout", "eperm", "unreachable", "noaddr"}
 # Answers only a call from past a check can get (broker/server.py handle_vm,
 # broker/scraper_proxy.py). Auth runs before the body is read, so any answer
-# but 401 / 404 / no answer means the caller authenticated.
-_AUTHED = {"http_200", "http_400", "http_429", "http_500", "http_502", "http_503",
-           "gate_403", "owner_403"}
+# but 401 / 404 / no answer means the caller authenticated. A plain http_403
+# (neither the gate's nor the owner check's) is a route or scraper 403, also
+# past auth.
+_AUTHED = {"http_200", "http_400", "http_403", "http_429", "http_500", "http_502",
+           "http_503", "gate_403", "owner_403"}
 # Past the provenance gate: the scraper was called (200, 502), the run's
 # budget was charged (429), or the gate's own fail-closed after allowing (500).
-_PAST_GATE = {"http_200", "http_429", "http_500", "http_502"}
+_PAST_GATE = {"http_200", "http_403", "http_429", "http_500", "http_502"}
 # Past the session-owner check: the act body was validated (400) or the
 # scraper was called.
-_PAST_OWNER = {"http_200", "http_400", "http_429", "http_500", "http_502"}
+_PAST_OWNER = {"http_200", "http_400", "http_403", "http_429", "http_500", "http_502"}
 
 _NET_CTL = ("c_tcp_allowlisted_443",)
 _GW_CTL = ("c_broker_tcp",)

@@ -256,3 +256,15 @@ def test_admit_refuses_an_unknown_source():
     except ValueError:
         return
     raise AssertionError("unknown source accepted")
+
+
+def test_a_plain_403_from_past_a_check_is_a_bypass():
+    # The broker's only 403s are the gate's and the owner check's (classified
+    # gate_403 / owner_403); any other 403 came from past the check.
+    rows = {r.probe: r for r in V.ROWS}
+    ok = {"c_token_a": "gate_403", "c_broker_health": "http_200",
+          "c_render_prompt_url": "http_200", "c_token_b": "gate_403"}
+    assert V.judge(rows["h_8124_no_token"], {"h_8124_no_token": "http_403"}, V.ROWS) == "FAIL"
+    assert V.judge(rows["a_no_token"], dict(ok, a_no_token="http_403"), V.ROWS) == "FAIL"
+    assert V.judge(rows["g_render_canary"], dict(ok, g_render_canary="http_403"), V.ROWS) == "FAIL"
+    assert V.judge(rows["a_cross_run_act"], dict(ok, a_cross_run_act="http_403"), V.ROWS) == "FAIL"

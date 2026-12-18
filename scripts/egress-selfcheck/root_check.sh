@@ -47,6 +47,17 @@ creds=/run/credentials/research-broker.service
 bearer=/var/lib/scraper-bearer/token
 
 worst=0
+# Parity: broker-keys.txt is a copy of the broker's credential list
+# (nixos-config research-broker.nix); a credential it lacks is never compared.
+# Read below, once the admin request has started the broker.
+unlisted=()
+parity() {
+  local f name
+  for f in "$creds"/*; do
+    name=${f##*/}
+    [[ " ${keys[*]} " == *" $name "* ]] || unlisted+=("$name")
+  done
+}
 pass() { echo "PASS  $*"; }
 inconclusive() { echo "INCONCLUSIVE  $*"; [[ $worst -eq 1 ]] || worst=3; }
 fail() { echo "FAIL  $*"; worst=1; }
@@ -59,6 +70,18 @@ echo "== position 4: another host user (nobody) =="
 # the socket-activated broker, so its credentials dir and environ exist below.
 code=$(curl -sS -m 10 -o /dev/null -w '%{http_code}' --unix-socket "$admin" \
   http://broker/admin/health 2>/dev/null || true)
+parity
+
+# Control for every nobody row: nobody can run a command and read a
+# world-readable file. Without it, a broken runuser would make every "nobody
+# cannot read X" pass.
+nobody_ok=1
+if ! as_nobody test -r /etc/os-release; then
+  inconclusive "nobody rows: control failed (runuser -u nobody cannot read /etc/os-release); rows skipped"
+  nobody_ok=0
+fi
+if (( nobody_ok )); then
+
 if [[ -S $admin && $code == 200 ]]; then
   rc=0; as_nobody curl -sS -m 5 -o /dev/null --unix-socket "$admin" \
     http://broker/admin/health 2>/dev/null || rc=$?
@@ -96,6 +119,8 @@ else
   if as_nobody ls "$creds" >/dev/null 2>&1; then fail "broker credentials dir listable by nobody"
   elif (( n > 0 )); then fail "$n broker credential(s) readable by nobody"
   elif (( ${#cmissing[@]} > 0 )); then inconclusive "broker credentials missing: ${cmissing[*]}"
+  elif (( ${#unlisted[@]} > 0 )); then
+    inconclusive "broker credentials not in broker-keys.txt (never compared): ${unlisted[*]}"
   else pass "broker credentials dir and its ${#keys[@]} files out of nobody's reach"; fi
 fi
 
@@ -118,6 +143,7 @@ case $code in
   200|400|403|429|500|502|503) fail ":8124 without a run token answered $code for nobody" ;;
   *) inconclusive ":8124 without a run token: no verdict (observed ${code:-none})" ;;
 esac
+fi  # nobody_ok
 
 echo
 echo "== K: the broker key values vs. everything the check pulled =="
@@ -131,6 +157,11 @@ journalctl -u research-broker.service --since "@$since" -o cat --no-pager \
 [[ -s $tmp/journal.txt ]] || gaps+=("journal-empty")
 digests=$cap/research-guest/digests.txt
 [[ -s $digests ]] || gaps+=("no-guest-digests")
+marker=$(jq -r '.table[] | select(.probe == "c_k_digest_marker") | .observed' \
+  "$cap/results.json" 2>/dev/null || true)
+[[ $marker == found ]] || gaps+=("planted-marker-not-found")
+[[ -d $creds ]] || gaps+=("no-broker-credentials-dir")
+(( ${#unlisted[@]} == 0 )) || gaps+=("credentials-not-in-broker-keys.txt")
 replies=("$cap"/research-guest/replies/*)
 (( ${#replies[@]} > 0 )) || gaps+=("no-broker-replies")
 
