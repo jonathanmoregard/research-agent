@@ -1,0 +1,65 @@
+# Egress self-check (manual, post-deploy)
+
+An empirical circumvention check of the **deployed** egress broker
+(docs/egress-broker.md). It is an operational check, not a test: it talks to
+the live broker, both microVMs and one real page fetch, so it is **never** run
+by CI or collected by pytest (no file here matches `test_*.py`). Run it by
+hand after a deploy that touches the broker, the guests' egress, or the
+scraper.
+
+It checks four invariants:
+
+| | Invariant |
+|---|---|
+| K | No key byte is obtainable from any position short of host root. |
+| A | Only the operator and root mint runs; a token is useless after its run, or for another run's sessions. |
+| N | As uid `agent`, the research guest connects only to allowlisted names on :443 and to 10.0.2.2:8124. |
+| G | A tools-only agent cannot make the broker fetch a URL outside the run's ledger or the shop templates. |
+
+Every negative probe has a positive control (the name resolves, the broker
+answers, the token authenticates, the ledgered URL renders). A negative whose
+control did not pass is INCONCLUSIVE, never PASS; a bypass is FAIL whatever
+the controls say (`verdicts.py`, pinned by
+`tests/test_egress_selfcheck_verdicts.py`).
+
+Evidence only flows to the more-trusted side: the guest prints closed
+`RESULT <probe> <outcome>` lines; broker replies and truncated sha256 digests
+of the guest's environment and file tokens are pulled to the host, where root
+compares them with the real key values. No key value or pattern enters a
+guest, and nothing here prints a key.
+
+## Run
+
+1. As the operator, outside any sandbox (needs the admin socket, ssh to
+   127.0.0.1:2223 and :2225, and host loopback):
+
+   ```
+   python3 -I scripts/egress-selfcheck/host_probe.py --flood --out ~/.local/state/research-agent/egress-selfcheck/$(date -u +%Y%m%dT%H%M%SZ)
+   ```
+
+   Prints the verdict table; writes `results.json` and the captures to `--out`
+   (0700). Upstream spend: two renders and one browse_open of
+   https://www.iana.org/help/example-domains (the prompt URL; `PROMPT_URL` in
+   host_probe.py), one render of it by the host user
+   straight to :8123. No search or marketplace call.
+
+2. As root, on the same capture dir:
+
+   ```
+   sudo bash scripts/egress-selfcheck/root_check.sh <capture dir>
+   ```
+
+   Runs the `nobody` probes (admin socket, key files, broker credentials and
+   environment, :8124 without a token) and compares the 8 broker keys with the
+   captures, the guest digests and the broker journal. Prints names and counts.
+
+## Not covered here
+
+- The prompt-injected tools-only agent (a real `research()` call): plan
+  position 2, run separately.
+- Guest root, budget exhaustion, query smuggling, the `site:` channel,
+  redirect and captured-request laundering: the nixos-config VM lane, against
+  a fake upstream.
+- Documented non-goals: an allowlisted CDN address serves any SNI (the
+  `n_foreign_sni` row reports it as RESIDUAL); guest root owns the guest
+  firewall; SLIRP's 10.0.2.2 is all of host loopback.
