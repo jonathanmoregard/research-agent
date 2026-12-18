@@ -1,28 +1,26 @@
 """Tests for the browse_* session tools in render_shim.
 
-Stubs `_post_scraper` so tests don't need a live scraper microvm.
-Exercises: payload shape, endpoint routing, image content blocks,
-untrusted wrapping, session_id validation, RUN_ID gating.
+Stubs `broker_client.post` so tests don't need a broker or a scraper
+microvm. Exercises: payload shape, broker routing, image content blocks,
+untrusted wrapping, session_id validation, and that no run id is ever sent
+(the broker derives the run from the token).
 
 Use:
     uv run python3 tests/test_render_shim_browse.py
 """
 from __future__ import annotations
 
-import os
 import sys
+
+import pytest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-# Make the shim load without a real token file.
-_TOKEN_FILE = REPO_ROOT / "tests" / "_render_shim_browse_token_stub"
-_TOKEN_FILE.write_text("test-token\n")
-os.environ["SCRAPER_TOKEN_FILE"] = str(_TOKEN_FILE)
 
-from agent.shims import render_shim  # noqa: E402
+from agent.shims import broker_client, render_shim  # noqa: E402
 
 
 def _assert(cond: bool, msg: str) -> None:
@@ -31,15 +29,22 @@ def _assert(cond: bool, msg: str) -> None:
         sys.exit(1)
 
 
-# Each test resets this and stubs render_shim._post_scraper to capture
-# what payload reached it.
+# Each test resets this and stubs broker_client.post (the shim's only way
+# out) to capture what reached it.
 _captured: dict = {}
+_REAL_BROKER_POST = broker_client.post
 
 
-def _stub_post_scraper(endpoint_url, payload, timeout_ms, max_bytes=None):
-    _captured["endpoint_url"] = endpoint_url
+@pytest.fixture(autouse=True)
+def _restore_broker_post():
+    yield
+    broker_client.post = _REAL_BROKER_POST
+
+
+def _stub_broker_post(path, payload, timeout_s, max_bytes=broker_client.MAX_REPLY_BYTES):
+    _captured["path"] = path
     _captured["payload"] = payload
-    _captured["timeout_ms"] = timeout_ms
+    _captured["timeout_s"] = timeout_s
     _captured["max_bytes"] = max_bytes
     return _captured["return_value"]
 
@@ -47,7 +52,7 @@ def _stub_post_scraper(endpoint_url, payload, timeout_ms, max_bytes=None):
 def _reset(return_value: dict) -> None:
     _captured.clear()
     _captured["return_value"] = return_value
-    render_shim._post_scraper = _stub_post_scraper
+    broker_client.post = _stub_broker_post
 
 
 # ----- browse_open -------------------------------------------------------
@@ -63,11 +68,8 @@ def test_browse_open_payload():
         "title": "Test",
     })
     out = render_shim._tool_browse_open({"url": "https://x.test/"})
-    # Posts to SESSION_BASE + /session/open
-    _assert(
-        _captured["endpoint_url"] == render_shim.SESSION_BASE + "/session/open",
-        f"wrong endpoint: {_captured['endpoint_url']}",
-    )
+    _assert(_captured["path"] == "/v1/scraper/session/open",
+            f"wrong route: {_captured['path']}")
     _assert(_captured["payload"]["url"] == "https://x.test/", "url not forwarded")
     # max_bytes was passed as the big cap
     _assert(
@@ -144,10 +146,8 @@ def test_browse_act_payload():
         "actions": actions,
     })
     sid = "ab12cd34ef56a1b2"
-    _assert(
-        _captured["endpoint_url"] == f"{render_shim.SESSION_BASE}/session/{sid}/act",
-        f"wrong endpoint: {_captured['endpoint_url']}",
-    )
+    _assert(_captured["path"] == f"/v1/scraper/session/{sid}/act",
+            f"wrong route: {_captured['path']}")
     _assert(_captured["payload"]["actions"] == actions, "actions not forwarded verbatim")
 
 
@@ -183,23 +183,6 @@ def test_browse_screenshot_image_only():
 
 # ----- browse_save_screenshot --------------------------------------------
 
-def test_browse_save_no_run_id():
-    # Ensure RUN_ID is empty for this test
-    original = render_shim.RUN_ID
-    render_shim.RUN_ID = ""
-    try:
-        render_shim._tool_browse_save_screenshot({
-            "session_id": "ab12cd34ef56a1b2",
-            "name": "shot1",
-        })
-    except RuntimeError as e:
-        _assert("RESEARCH_RUN_ID" in str(e),
-                f"error doesn't mention RESEARCH_RUN_ID: {e}")
-        return
-    finally:
-        render_shim.RUN_ID = original
-    _assert(False, "missing RUN_ID did not raise")
-
 
 def test_browse_save_payload():
     _reset({
@@ -207,22 +190,14 @@ def test_browse_save_payload():
         "stored": True,
         "name": "shot1.png",
     })
-    render_shim.RUN_ID = "cafebabe12345678"
-    try:
-        out = render_shim._tool_browse_save_screenshot({
-            "session_id": "ab12cd34ef56a1b2",
-            "name": "shot1",
-        })
-    finally:
-        render_shim.RUN_ID = ""
+    out = render_shim._tool_browse_save_screenshot({
+        "session_id": "ab12cd34ef56a1b2",
+        "name": "shot1",
+    })
     sid = "ab12cd34ef56a1b2"
-    _assert(
-        _captured["endpoint_url"] == f"{render_shim.SESSION_BASE}/session/{sid}/save_artifact",
-        f"wrong endpoint: {_captured['endpoint_url']}",
-    )
-    _assert(_captured["payload"]["name"] == "shot1", f"name wrong: {_captured['payload']}")
-    _assert(_captured["payload"]["run_id"] == "cafebabe12345678",
-            f"run_id wrong: {_captured['payload']}")
+    _assert(_captured["path"] == f"/v1/scraper/session/{sid}/save_artifact",
+            f"wrong route: {_captured['path']}")
+    _assert(_captured["payload"] == {"name": "shot1"}, f"payload wrong: {_captured['payload']}")
     _assert(isinstance(out, str), f"output is not str: {type(out)}")
 
 
@@ -232,12 +207,50 @@ def test_browse_close():
     _reset({"status": "ok", "closed": True})
     out = render_shim._tool_browse_close({"session_id": "ab12cd34ef56a1b2"})
     sid = "ab12cd34ef56a1b2"
-    _assert(
-        _captured["endpoint_url"] == f"{render_shim.SESSION_BASE}/session/{sid}/close",
-        f"wrong endpoint: {_captured['endpoint_url']}",
-    )
+    _assert(_captured["path"] == f"/v1/scraper/session/{sid}/close",
+            f"wrong route: {_captured['path']}")
     _assert(isinstance(out, str), f"close returned non-str: {type(out)}")
     _assert(sid in out, f"session_id not in close confirmation: {out!r}")
+
+
+# ----- no run id is ever sent; each route gets its own wait ----------------
+
+_SESSION_CALLS = (
+    ("open", lambda: render_shim._tool_browse_open({"url": "https://x.test/"})),
+    ("act", lambda: render_shim._tool_browse_act({
+        "session_id": "ab12cd34ef56a1b2",
+        "actions": [{"type": "click", "target": {"ref": "e1"}}]})),
+    ("screenshot", lambda: render_shim._tool_browse_screenshot({
+        "session_id": "ab12cd34ef56a1b2"})),
+    ("save_artifact", lambda: render_shim._tool_browse_save_screenshot({
+        "session_id": "ab12cd34ef56a1b2", "name": "shot1"})),
+    ("close", lambda: render_shim._tool_browse_close({
+        "session_id": "ab12cd34ef56a1b2"})),
+)
+
+_SESSION_RETURN = {
+    "status": "ok",
+    "session_id": "ab12cd34ef56a1b2",
+    "screenshot_b64": "aGk=",
+    "screenshot_mime": "image/jpeg",
+    "snapshot": "- button [ref=e1]",
+    "final_url": "https://x.test/",
+    "title": "Test",
+    "closed": True,
+    "name": "shot1.png",
+}
+
+
+def test_session_calls_never_send_a_run_id():
+    """The broker derives the run from the token; a shim-supplied run_id
+    would be an unbound claim about whose session and budget to use."""
+    for route, call in _SESSION_CALLS:
+        _reset(dict(_SESSION_RETURN))
+        call()
+        _assert("run_id" not in _captured["payload"],
+                f"{route} sent a run_id: {_captured['payload']}")
+        _assert(_captured["timeout_s"] == broker_client.SCRAPER_TIMEOUT_S[route],
+                f"{route} waits {_captured['timeout_s']}")
 
 
 # ----- render_page now wrapped -------------------------------------------
@@ -314,9 +327,9 @@ def main() -> int:
         test_browse_act_payload,
         test_browse_act_bad_sid,
         test_browse_screenshot_image_only,
-        test_browse_save_no_run_id,
         test_browse_save_payload,
         test_browse_close,
+        test_session_calls_never_send_a_run_id,
         test_render_page_now_wrapped,
         test_wrap_untrusted_defangs_uppercase,
         test_wrap_untrusted_defangs_space_before_slash,
@@ -327,10 +340,6 @@ def main() -> int:
         t()
         print(f"ok  {t.__name__}")
     print(f"\n{len(tests)} tests passed.")
-    try:
-        _TOKEN_FILE.unlink()
-    except OSError:
-        pass
     return 0
 
 

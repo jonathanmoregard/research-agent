@@ -7,18 +7,22 @@ sessions that ran `ps aux` captured live keys.
 
 This drives the real chain on this host, minus the VM:
 
-  server._dial_agent      real: secrets resolved from env, sent on ssh stdin
+  server._dial_agent      real: run registered with the (fake) broker admin
+                          socket, provider auth + run token sent on ssh stdin
   -> ssh                  fake: runs the remote command locally under a
                           clean login-style env, as sshd would
   -> bash -c _GUEST_SCRIPT -> scripts/run-agent.sh           real
   -> systemd-run --user --scope + memguard shim              real if available
   -> bwrap                REAL bubblewrap, behind a thin front that maps the
                           guest-only paths and swaps the agent for a probe
-  -> probe (jail pid 1)   dumps its own environ, then blocks
+  -> probe (jail pid 1)   dumps its own environ and /run/agent-secrets,
+                          then blocks
 
 Every /proc/*/cmdline on the host is scanned for per-run random dummy
 values throughout the launch and while the probe blocks. The probe's
-environ proves the keys still reach the jail. Skipped where unprivileged
+environ proves no third-party key reaches the jail (they are all exported
+in the MCP's own environment here, as by a stale wrapper), and the secrets
+file proves the run token and the provider auth do. Skipped where unprivileged
 bwrap cannot build a jail; tests/test_run_agent_jail.py holds the same argv
 invariant hermetically. Runs on FHS hosts too (GitHub's Ubuntu runners): the
 front adds the host's loader dirs, which only the probe needs.
@@ -71,7 +75,9 @@ pytestmark = pytest.mark.skipif(
 # FHS host) without touching what it dumps.
 PROBE = (
     "PATH=\"$PATH:/usr/bin:/bin\"; "
-    "cat /proc/1/environ > /scratch/env.bin && : > /scratch/ready && "
+    "cat /proc/1/environ > /scratch/env.bin && "
+    "{ cat /run/agent-secrets > /scratch/secrets.txt 2>/dev/null || :; } && "
+    ": > /scratch/ready && "
     "i=0; while [ ! -e /scratch/stop ] && [ $i -lt 1200 ]; do sleep 0.05; i=$((i+1)); done"
 )
 
@@ -145,7 +151,7 @@ def _scan_cmdlines(needles: dict[str, bytes]) -> tuple[set[str], int]:
 
 
 @pytest.fixture
-def chain(tmp_path, monkeypatch):
+def chain(tmp_path, monkeypatch, broker_admin):
     from mcp_server import server
 
     bin_dir = tmp_path / "bin"
@@ -178,6 +184,9 @@ def chain(tmp_path, monkeypatch):
     dummies = {k: f"dummy-{k.lower()}-{secrets.token_hex(12)}" for k in TOOL_KEYS}
     dummies["CLAUDE_CODE_OAUTH_TOKEN"] = f"dummy-claude-{secrets.token_hex(12)}"
     codex_token = f"dummy-codex-{secrets.token_hex(12)}"
+    run_token = f"dummy-run-{secrets.token_hex(12)}-"
+    broker_admin.token_prefix = run_token
+    run_token += "1"  # the first (only) attempt's registration
     codex_auth = tmp_path / "codex-auth.json"
     codex_auth.write_text(json.dumps({"tokens": {"access_token": codex_token}}))
     codex_auth.chmod(0o600)
@@ -197,6 +206,7 @@ def chain(tmp_path, monkeypatch):
     def run(provider: str):
         needles = {k: v.encode() for k, v in dummies.items()}
         needles["CODEX_AUTH_TOKEN"] = codex_token.encode()
+        needles["RESEARCH_BROKER_TOKEN"] = run_token.encode()
         result: dict = {}
 
         def dial():
@@ -233,6 +243,7 @@ def chain(tmp_path, monkeypatch):
         jail_env = dict(
             e.split("=", 1) for e in raw.decode().split("\0") if "=" in e
         )
+        secrets_file = (scratch / "secrets.txt").read_text()
         (scratch / "stop").touch()
         t.join(timeout=30)
         assert not t.is_alive(), "chain did not exit after the probe was released"
@@ -240,6 +251,7 @@ def chain(tmp_path, monkeypatch):
             "rc": result.get("rc"), "out": result.get("out", ""),
             "leaked": leaked, "seen": seen, "scope": scope,
             "scope_leaks": scope_leaks, "jail_env": jail_env,
+            "secrets_file": secrets_file, "run_token": run_token,
             "dummies": dummies,
         }
 
@@ -247,7 +259,7 @@ def chain(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("provider", ["claude", "codex"])
-def test_no_credential_in_any_argv_and_keys_reach_jail(chain, provider):
+def test_no_credential_in_any_argv_and_no_key_reaches_the_jail(chain, provider):
     r = chain(provider)
     assert r["rc"] == 0, r["out"]
     # The scan really saw the chain (run-agent.sh, bwrap, ... carry the uuid).
@@ -257,14 +269,18 @@ def test_no_credential_in_any_argv_and_keys_reach_jail(chain, provider):
     assert r["scope_leaks"] == set(), (
         f"credential values in the memguard scope description: {sorted(r['scope_leaks'])}")
 
-    env, dummies = r["jail_env"], r["dummies"]
+    env, dummies, sf = r["jail_env"], r["dummies"], r["secrets_file"]
     for k in TOOL_KEYS:
-        assert env.get(k) == dummies[k], f"{k} did not reach the jail"
+        assert k not in env and dummies[k] not in sf, f"{k} reached the jail"
+    # The run token and the provider auth come only through the secrets file.
+    assert f"RESEARCH_BROKER_TOKEN={r['run_token']}" in sf.splitlines()
+    assert "RESEARCH_BROKER_TOKEN" not in env and "CLAUDE_CODE_OAUTH_TOKEN" not in env
     if provider == "claude":
-        assert env.get("CLAUDE_CODE_OAUTH_TOKEN") == dummies["CLAUDE_CODE_OAUTH_TOKEN"]
+        assert f"CLAUDE_CODE_OAUTH_TOKEN={dummies['CLAUDE_CODE_OAUTH_TOKEN']}" in sf.splitlines()
     else:
-        assert "CLAUDE_CODE_OAUTH_TOKEN" not in env
+        assert "CLAUDE_CODE_OAUTH_TOKEN" not in sf
         assert env.get("CODEX_HOME") == "/home/agent/.codex"
     assert "CODEX_AUTH_JSON" not in env
     assert env.get("HOME") == "/home/agent"
-    assert env.get("RESEARCH_RUN_ID") == UUID
+    assert env.get("RESEARCH_BROKER_URL") == "http://10.0.2.2:8124"
+    assert "RESEARCH_RUN_ID" not in env

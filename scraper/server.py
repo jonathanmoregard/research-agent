@@ -8,6 +8,19 @@ POST /render
             "title", "html"}
           or {"status": "error", "error": "<short reason>"}
 
+POST /gated/intercept, /gated/session/open, /gated/session/<sid>/act
+    The broker's browser routes (docs/egress-broker.md §4.1): a required
+    `nav_policy` object, which the nav gate enforces on every top-level
+    navigation, and a required `run_id` on sessions. Bodies up to the policy
+    cap. There is no ungated twin of these routes. The /gated/ prefix makes
+    a scraper that lacks them (older code) answer 404, so the broker fails
+    the call closed instead of having it run ungated.
+
+POST /session/<sid>/screenshot, /session/<sid>/save_artifact,
+     /session/<sid>/close
+    Each names the run that opened the session (`run_id`, required); the
+    worker refuses any other run with 403.
+
 GET /health → {"status": "ok"}
 
 Per-request isolation: each call launches a fresh chromium process via
@@ -32,11 +45,21 @@ from urllib.parse import urlparse
 from playwright.sync_api import Error as PWError
 from playwright.sync_api import sync_playwright
 
-from netguard import blocked_hop, install_request_guard, is_blocked_host
+import netguard
+from netguard import (
+    blocked_hop,
+    install_request_guard,
+    is_blocked_host,
+)
+import urlpolicy
+from urlpolicy import press_key_error, typed_text_error
 from sessions import (
     ACT_BUDGET_MS,
     get_artifact_store,
     get_worker,
+    nav_ledger,
+    nav_predicate,
+    page_links,
     validate_actions,
     validate_artifact_name,
     validate_run_id,
@@ -46,7 +69,11 @@ PORT = int(os.environ.get("SCRAPER_PORT", "8000"))
 TOKEN_FILE = os.environ.get("SCRAPER_TOKEN_FILE", "/etc/scraper/token")
 
 MAX_URL_LEN = 4096
-MAX_REQUEST_BYTES = 64 * 1024
+MAX_REQUEST_BYTES = urlpolicy.REQUEST_MAX_BYTES
+# The gated routes carry the run's URL snapshot (`nav_policy`), so they get a
+# larger body cap; the broker sizes the policy to fit what the rest of the
+# request leaves (broker/scraper_proxy.py).
+MAX_POLICY_REQUEST_BYTES = urlpolicy.POLICY_REQUEST_MAX_BYTES
 MAX_TIMEOUT_MS = 60_000
 DEFAULT_TIMEOUT_MS = 30_000
 # Cap on returned HTML so a malicious target site can't balloon caller
@@ -122,8 +149,9 @@ def _clamp_timeout(v) -> int:
 
 
 _SESSION_PATH = re.compile(
-    r"^/session/([a-f0-9]{16})/(act|screenshot|save_artifact|close)$"
+    r"^/session/([a-f0-9]{16})/(screenshot|save_artifact|close)$"
 )
+_GATED_ACT_PATH = re.compile(r"^/gated/session/([a-f0-9]{16})/act$")
 _ARTIFACTS_PATH = re.compile(r"^/artifacts/([a-f0-9]{32})$")
 
 
@@ -243,6 +271,15 @@ def _validate_intercept_inputs(
                 re.compile(p)
             except re.error:
                 return f"action {i} url_pattern is not a valid regex"
+        if t == "fill" and not isinstance(action.get("text", ""), str):
+            return f"action {i} fill text must be a string"
+        if t == "press" and press_key_error(action.get("key")):
+            return f"action {i}: {press_key_error(action.get('key'))}"
+    typed = typed_text_error(
+        [a.get("text", "") for a in actions if a.get("type") == "fill"]
+    )
+    if typed:
+        return typed
     if not isinstance(capture_patterns, list):
         return "capture_patterns must be a list"
     if len(capture_patterns) > MAX_INTERCEPT_PATTERNS:
@@ -268,7 +305,8 @@ _RESPONSE_POLL_MS = 100
 
 def _do_action(page, action: dict, default_timeout_ms: int,
                seen_urls: list[str] | None = None,
-               deadline: float | None = None) -> None:
+               deadline: float | None = None,
+               watch: netguard.LoadWatch | None = None) -> None:
     """Apply one action. Raises Playwright errors on failure — the caller
     catches them and returns a structured error to the API client.
 
@@ -293,7 +331,9 @@ def _do_action(page, action: dict, default_timeout_ms: int,
     if t == "wait_for_selector":
         page.wait_for_selector(action["selector"], timeout=timeout)
     elif t == "wait_for_load_state":
-        page.wait_for_load_state(action.get("state", "domcontentloaded"), timeout=timeout)
+        # A navigation refused during the goto can leave the lifecycle
+        # event unreported for good (netguard.wait_for_load).
+        netguard.wait_for_load(page, action.get("state", "domcontentloaded"), timeout, watch)
     elif t == "wait_for_timeout_ms":
         page.wait_for_timeout(min(int(action.get("ms", 1000)), timeout))
     elif t == "wait_for_response":
@@ -329,6 +369,7 @@ def intercept(
     actions: list,
     capture_patterns: list,
     timeout_ms: int,
+    nav_policy: dict | None = None,
 ) -> dict:
     """Drive a SPA form and capture matching XHR responses.
 
@@ -342,7 +383,11 @@ def intercept(
     """
     captured: list[dict] = []
     seen_urls: list[str] = []
+    blocked_navs: list[str] = []
     compiled = [re.compile(p) for p in capture_patterns]
+    # Defence in depth: the broker already snapped every number.
+    actions = urlpolicy.normalize_intercept_actions(actions)
+    ledger = nav_ledger(nav_policy)
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
             headless=True,
@@ -355,11 +400,20 @@ def intercept(
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/120.0.0.0 Safari/537.36"
                 ),
-                viewport={"width": 1280, "height": 800},
+                viewport=dict(urlpolicy.DEFAULT_VIEWPORT),
                 accept_downloads=False,
+                service_workers="block",
             )
-            install_request_guard(ctx)
             page = ctx.new_page()
+            watch = netguard.LoadWatch(page)
+            # Top-level navigations (clicks, submits, JS) are gated against
+            # the run's snapshot; see sessions.nav_predicate.
+            install_request_guard(
+                ctx,
+                nav_allowed=nav_predicate(url, lambda: ledger, lambda: page.url),
+                on_blocked_nav=blocked_navs.append,
+                watch=watch,
+            )
 
             def on_response(response):
                 if len(seen_urls) < MAX_SEEN_RESPONSES:
@@ -405,18 +459,23 @@ def intercept(
                 # One budget for navigation AND actions, so the whole call
                 # stays inside timeout_ms (plus browser launch/teardown).
                 deadline = time.monotonic() + timeout_ms / 1000
-                resp = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                resp = netguard.goto(page, urlpolicy.without_fragment(url), "domcontentloaded",
+                                     timeout_ms, watch)
                 _refuse_blocked_hop(resp, page.url)
                 for action in actions:
-                    _do_action(page, action, timeout_ms, seen_urls, deadline)
+                    _do_action(page, action, timeout_ms, seen_urls, deadline, watch)
                 # A click/submit may have navigated (and redirected) too.
                 _refuse_blocked_hop(None, page.url)
-                return {
+                out = {
                     "status": "ok",
                     "requested_url": url,
                     "final_url": page.url,
                     "captured": captured,
+                    "links": page_links(page),
                 }
+                if blocked_navs:
+                    out["blocked_navigation"] = blocked_navs[0][:300]
+                return out
             finally:
                 ctx.close()
         finally:
@@ -446,11 +505,15 @@ def render(url: str, timeout_ms: int) -> dict:
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/120.0.0.0 Safari/537.36"
                 ),
-                viewport={"width": 1280, "height": 800},
+                viewport=dict(urlpolicy.DEFAULT_VIEWPORT),
                 # Don't accept any cookies / persist any state — the
                 # context is torn down at the end anyway, but explicit.
                 accept_downloads=False,
+                service_workers="block",
             )
+            # No navigation gate here: the only model input is the URL the
+            # broker already gated, and client-side redirects (consent
+            # walls, locale) must keep working (docs/egress-broker.md §0.1).
             install_request_guard(ctx)
             page = ctx.new_page()
             try:
@@ -458,7 +521,8 @@ def render(url: str, timeout_ms: int) -> dict:
                 # bounded chance to settle. Waiting for `networkidle` as
                 # the goto condition never finishes on pages that poll
                 # or stream (Amazon), so every such render timed out.
-                resp = page.goto(url, wait_until="load", timeout=timeout_ms)
+                resp = page.goto(urlpolicy.without_fragment(url), wait_until="load",
+                                 timeout=timeout_ms)
                 # Redirect hops bypass the route guard; never return a
                 # page that any hop of the chain placed on a blocked host.
                 _refuse_blocked_hop(resp, page.url)
@@ -499,6 +563,7 @@ def render(url: str, timeout_ms: int) -> dict:
                     "text": text,
                     "text_truncated": text_truncated,
                     "network_settled": network_settled,
+                    "links": page_links(page),
                 }
             finally:
                 ctx.close()
@@ -531,7 +596,8 @@ class Handler(BaseHTTPRequestHandler):
             return False
         return True
 
-    def _read_body(self) -> tuple[int, dict | None, str | None]:
+    def _read_body(self, max_bytes: int = MAX_REQUEST_BYTES
+                   ) -> tuple[int, dict | None, str | None]:
         """Returns (length, parsed_dict, error_string). Either parsed is set,
         or error is set. Empties everything else.
         """
@@ -539,7 +605,7 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             return 0, None, "bad length"
-        if length <= 0 or length > MAX_REQUEST_BYTES:
+        if length <= 0 or length > max_bytes:
             return length, None, "bad length"
         raw = self.rfile.read(length)
         try:
@@ -563,15 +629,31 @@ class Handler(BaseHTTPRequestHandler):
             return "host not allowed"
         return None
 
+    def _gated_body(self) -> dict | None:
+        """An open/act/intercept body; None once a 400 has been answered.
+        The policy cap, and `nav_policy` must be an object: a gated route
+        never runs a request without one."""
+        _length, req, err = self._read_body(MAX_POLICY_REQUEST_BYTES)
+        if err is None and not isinstance(req.get("nav_policy"), dict):
+            err = "nav_policy is required"
+        if err is not None or req is None:
+            self._json(400, {"status": "error", "error": err or "bad json"})
+            return None
+        return req
+
     def do_POST(self) -> None:  # noqa: N802 (BaseHTTPRequestHandler API)
         if self.path == "/render":
             self._do_render()
             return
-        if self.path == "/intercept":
+        if self.path == "/gated/intercept":
             self._do_intercept()
             return
-        if self.path == "/session/open":
+        if self.path == "/gated/session/open":
             self._do_session_open()
+            return
+        m = _GATED_ACT_PATH.match(self.path)
+        if m:
+            self._do_session_op(m.group(1), "act")
             return
         m = _SESSION_PATH.match(self.path)
         if m:
@@ -589,7 +671,12 @@ class Handler(BaseHTTPRequestHandler):
         try:
             out = get_worker().submit(cmd, timeout_s=timeout_s)
         except RuntimeError as e:
-            self._json(502, {"status": "error", "error": str(e)[:300]})
+            msg = str(e)
+            if msg.startswith("SessionForbidden"):
+                self._json(403, {"status": "error",
+                                 "error": "session belongs to another run"})
+                return
+            self._json(502, {"status": "error", "error": msg[:300]})
             return
         out["status"] = "ok"
         self._json(200, out)
@@ -597,9 +684,8 @@ class Handler(BaseHTTPRequestHandler):
     def _do_session_open(self) -> None:
         if not self._check_auth():
             return
-        _length, req, err = self._read_body()
-        if err is not None or req is None:
-            self._json(400, {"status": "error", "error": err or "bad json"})
+        req = self._gated_body()
+        if req is None:
             return
         url = req.get("url")
         if not isinstance(url, str) or not url or len(url) > MAX_URL_LEN:
@@ -609,36 +695,42 @@ class Handler(BaseHTTPRequestHandler):
         if host_err is not None:
             self._json(400, {"status": "error", "error": host_err})
             return
-        viewport = req.get("viewport")
-        if viewport is not None and not (
-            isinstance(viewport, dict)
-            and isinstance(viewport.get("width"), int)
-            and not isinstance(viewport.get("width"), bool)
-            and isinstance(viewport.get("height"), int)
-            and not isinstance(viewport.get("height"), bool)
-            and 320 <= viewport["width"] <= 1920
-            and 240 <= viewport["height"] <= 1080
-        ):
+        run_id = req.get("run_id")
+        if not validate_run_id(run_id):
+            self._json(400, {"status": "error", "error": "bad run_id"})
+            return
+        try:
+            # Snapped to a preset; only a non-object is malformed.
+            viewport = urlpolicy.snap_viewport(req.get("viewport"))
+        except ValueError:
             self._json(400, {"status": "error", "error": "bad viewport"})
             return
         timeout_ms = _clamp_timeout(req.get("timeout_ms"))
         # Browser launch + goto + observe: wait the goto timeout plus 60 s
         # launch/observe slack so we outlast the worker, never abandon it.
         self._submit({"op": "open", "url": url, "viewport": viewport,
-                      "timeout_ms": timeout_ms},
+                      "timeout_ms": timeout_ms, "run_id": run_id,
+                      "nav_policy": req["nav_policy"]},
                      timeout_s=timeout_ms / 1000 + 60)
 
     def _do_session_op(self, sid: str, op: str) -> None:
         if not self._check_auth():
             return
-        _length, req, err = self._read_body()
-        if err is not None or req is None:
-            # close/screenshot may come with an empty body; tolerate it.
-            # act/save_artifact require a valid body — return 400 on error.
-            if op in ("act", "save_artifact"):
+        if op == "act":
+            req = self._gated_body()
+            if req is None:
+                return
+        else:
+            _length, req, err = self._read_body()
+            if err is not None or req is None:
                 self._json(400, {"status": "error", "error": err or "bad json"})
                 return
-            req = {}
+        # Every session op names the run that opened the session; the
+        # worker refuses any other run with 403.
+        run_id = req.get("run_id")
+        if not validate_run_id(run_id):
+            self._json(400, {"status": "error", "error": "bad run_id"})
+            return
         if op == "act":
             actions = req.get("actions") or []
             verr = validate_actions(actions)
@@ -659,28 +751,27 @@ class Handler(BaseHTTPRequestHandler):
                         return
             # Worker bounds one act call to ACT_BUDGET_MS; wait that plus
             # 30 s queue/observe slack so we outlast it (see sessions.py).
-            self._submit({"op": "act", "session_id": sid, "actions": actions,
-                          "timeout_ms": _clamp_timeout(req.get("timeout_ms"))},
-                         timeout_s=ACT_BUDGET_MS / 1000 + 30)
+            cmd = {"op": "act", "session_id": sid, "actions": actions,
+                   "timeout_ms": _clamp_timeout(req.get("timeout_ms")),
+                   "run_id": run_id}
+            cmd["nav_policy"] = req["nav_policy"]
+            self._submit(cmd, timeout_s=ACT_BUDGET_MS / 1000 + 30)
             return
         if op == "screenshot":
             self._submit({"op": "screenshot", "session_id": sid,
-                          "full_page": bool(req.get("full_page"))})
+                          "full_page": bool(req.get("full_page")),
+                          "run_id": run_id})
             return
         if op == "save_artifact":
             name = req.get("name")
-            run_id = req.get("run_id")
             if not validate_artifact_name(name):
                 self._json(400, {"status": "error", "error": "bad artifact name"})
-                return
-            if not validate_run_id(run_id):
-                self._json(400, {"status": "error", "error": "bad run_id"})
                 return
             self._submit({"op": "save_artifact", "session_id": sid,
                           "name": name, "run_id": run_id})
             return
         if op == "close":
-            self._submit({"op": "close", "session_id": sid})
+            self._submit({"op": "close", "session_id": sid, "run_id": run_id})
             return
         self._json(404, {"status": "error", "error": "not found"})
 
@@ -735,9 +826,8 @@ class Handler(BaseHTTPRequestHandler):
     def _do_intercept(self) -> None:
         if not self._check_auth():
             return
-        _length, req, err = self._read_body()
-        if err is not None or req is None:
-            self._json(400, {"status": "error", "error": err or "bad json"})
+        req = self._gated_body()
+        if req is None:
             return
         url = req.get("url") or ""
         actions = req.get("actions") or []
@@ -760,7 +850,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"status": "error", "error": host_err})
             return
         try:
-            out = intercept(url, actions, capture_patterns, timeout_ms)
+            out = intercept(url, actions, capture_patterns, timeout_ms,
+                            req["nav_policy"])
         except BlockedDestination:
             self._json(400, {"status": "error",
                              "error": "host not allowed (redirected)"})

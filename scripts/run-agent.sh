@@ -9,7 +9,9 @@
 #   - /scratch is a fresh per-call directory (on guest /tmp) — the agent
 #     writes its report here; publish_report copies it to /out afterwards.
 #   - Read-only bind of /workspace/agent — CLAUDE.md + .mcp.json. Neither
-#     holds a secret: keys reach the MCP shims only through the jail env.
+#     holds a secret, and no third-party key enters the jail at all: the
+#     shims reach every keyed API and the scraper through the egress broker
+#     (docs/egress-broker.md) with this run's token.
 #   - Built-in tools: Write only (--tools), scoped to /scratch. No Read,
 #     Glob, Grep or Bash, so the agent cannot read its env, its config or
 #     anything else in the jail; see AGENT_ARGV below.
@@ -18,7 +20,9 @@
 #   - Writable bind of /tool-cache (when present) — persistent PRV +
 #     Bolagsverket SQLite indexes for the shims; see CACHE_ARGS below.
 #     The agent's own Write is NOT allowed there (Edit(//scratch/**)).
-#   - Network: inherited (exa + tavily MCPs need outbound).
+#   - Environment: default-deny (--clearenv); see ENV_ARGS below.
+#   - Network: inherited; the shims talk only to the broker at
+#     10.0.2.2:8124 (PRV and Bolagsverket fetch their open data directly).
 #   - Memory: bounded by a per-call cgroup cap; see MEMGUARD below and
 #     lib/memguard.sh.
 #
@@ -56,21 +60,31 @@ case "${PROVIDER}" in
   *) echo "run-agent: invalid RESEARCH_PROVIDER=${PROVIDER}" >&2; exit 7 ;;
 esac
 
+# The MCP server's guest script exports the broker run token it read from
+# stdin. A server from before the egress broker sends API keys and no token;
+# refuse with a line that names the fix rather than start an agent whose
+# every tool fails.
+if [[ -z "${RESEARCH_BROKER_TOKEN:-}" ]]; then
+  echo "run-agent: no RESEARCH_BROKER_TOKEN (an MCP server from before the egress broker?); reconnect the research-agent MCP and retry" >&2
+  exit 11
+fi
+
 # Per-depth tool allowlist. The prompt tells the agent *how* to use these;
 # we restrict *which* are callable at all.
-EXA_TOOLS="mcp__exa__web_search_exa,mcp__exa__web_fetch_exa"
-# tavily_shim.py implements tavily_search + tavily_extract and nothing else,
-# so there is no deep-only Tavily tier to allowlist.
-TAVILY_SEARCH="mcp__tavily-remote-mcp__tavily_search,mcp__tavily-remote-mcp__tavily_extract"
-# JS-render fallback. Crosses VMs (research-agent -> scraper microvm via
-# HTTP on 10.0.2.2:8123) and is an order of magnitude slower than an
-# extract API; the agent's CLAUDE.md gates calls to the thin-extract case.
+EXA_TOOLS="mcp__exa__web_search_exa"
+# tavily_shim.py implements tavily_search and nothing else. URL-fetch tools
+# (Exa /contents, Tavily /extract) are gone: their crawlers fetch any URL the
+# model writes, an exfil channel. Search can return full page text instead.
+TAVILY_SEARCH="mcp__tavily-remote-mcp__tavily_search"
+# Headless-browser tools. Cross VMs (broker -> scraper microvm), gated by
+# the broker's URL-provenance check, and an order of magnitude slower than a
+# search with full text; the agent's CLAUDE.md says when to use them.
 RENDER_TOOLS="mcp__render__render_page,mcp__render__intercept_page"
 # Interactive browser sessions (screenshot -> act loop) on the scraper VM.
 BROWSE_TOOLS="mcp__render__browse_open,mcp__render__browse_act,mcp__render__browse_screenshot,mcp__render__browse_save_screenshot,mcp__render__browse_close"
-# EUIPO trademark word-mark search (REST API, OAuth2). Inert unless
-# EUIPO_CLIENT_ID/SECRET are present in the env — the shim errors cleanly
-# on call when creds are absent, so listing it here is always safe.
+# EUIPO trademark word-mark search (REST API, OAuth2, credentials held by
+# the broker). The broker answers "not configured" when it has none, so
+# listing it here is always safe.
 TRADEMARK_TOOLS="mcp__trademark__trademark_search"
 # Bolagsverket (Swedish company register) name search via the free CC-BY
 # open-data bulk file. Self-contained — no creds. Builds a SQLite index
@@ -82,7 +96,8 @@ BOLAGSVERKET_TOOLS="mcp__bolagsverket__bolagsverket_search"
 # is impractical — see shim header).
 PRV_TOOLS="mcp__prv__prv_search"
 # Shopping search on the marketplaces' own read-only APIs (eBay Buy Browse,
-# Tradera REST v4). Same inert-without-creds behaviour as TRADEMARK_TOOLS.
+# Tradera REST v4), keys held by the broker. Same not-configured behaviour
+# as TRADEMARK_TOOLS.
 # Search only — neither shim can bid, buy or message.
 SHOPPING_TOOLS="mcp__shopping__ebay_search,mcp__shopping__tradera_search"
 # The one built-in the agent keeps (see --tools below), and only under
@@ -180,12 +195,32 @@ PROMPT_CONTENT="$(cat "${PROMPT_FILE}")"
 
 # No credential is ever written to a file the jail can see. agent/.mcp.json
 # is used as shipped: it carries no secrets and no `env` blocks, because
-# Claude Code starts stdio MCP servers with its own environment, which
-# already holds the keys exported below. (This used to render
-# the keys into a copy of .mcp.json bind-mounted into the agent's cwd,
-# where the agent's Read tool could open it.) Codex likewise passes the
-# names listed in codex-config.toml `env_vars` from its environment.
+# Claude Code starts stdio MCP servers with its own environment, which holds
+# the run token (see ENV_ARGS below). Codex likewise passes the names
+# listed in codex-config.toml `env_vars` from its environment.
 #
+# The per-call directories below (scratch, Codex state) are removed by an
+# EXIT trap installed BEFORE the first is made, so no exit path in between
+# (codex missing: 8, no Codex auth: 9) can leak one into the guest's /tmp.
+# Each path starts empty; cleanup skips an empty one.
+#
+# Cleanup runs after the run's result is decided and must never change it:
+# under `set -e` a failing command in the EXIT trap replaces the exit code
+# (exit 0 becomes 1). A path it cannot remove is logged and left behind.
+SCRATCH_DIR=""
+CODEX_STATE_DIR=""
+# shellcheck disable=SC2329  # invoked by the EXIT trap below
+remove_tree() {
+  [[ -n "$1" ]] || return 0
+  rm -rf -- "$1" || echo "run-agent: cleanup: cannot remove $1" >&2
+}
+# shellcheck disable=SC2329  # invoked by the EXIT trap below
+cleanup() {
+  remove_tree "${SCRATCH_DIR}"
+  remove_tree "${CODEX_STATE_DIR}"
+}
+trap cleanup EXIT
+
 # Per-call scratch directory, bound at /scratch inside the jail. Guest /tmp
 # (in-VM disk), never a host-visible share.
 SCRATCH_DIR=$(mktemp -d --suffix=.scratch)
@@ -198,7 +233,6 @@ chmod 700 "${SCRATCH_DIR}"
 # Codex auth and state live in a fresh directory on the guest's /tmp.  The
 # directory is bind-mounted into the already-ephemeral bwrap home, then removed
 # when this call exits.  The auth JSON arrived over ssh stdin, never argv.
-CODEX_STATE_DIR=""
 CODEX_AUTH_FD=""
 CODEX_BIND_ARGS=()
 if [[ "${PROVIDER}" == "codex" ]]; then
@@ -236,14 +270,6 @@ if [[ "${PROVIDER}" == "codex" ]]; then
 else
   unset CODEX_AUTH_JSON
 fi
-# shellcheck disable=SC2329  # invoked by the EXIT trap below
-cleanup() {
-  rm -rf -- "${SCRATCH_DIR}"
-  if [[ -n "${CODEX_STATE_DIR}" ]]; then
-    rm -rf -- "${CODEX_STATE_DIR}"
-  fi
-}
-trap cleanup EXIT
 
 # Build the bwrap invocation. Each run = fresh ephemeral FS.
 #
@@ -354,29 +380,49 @@ publish_report() {
   fi
 }
 
-# Credentials reach the jail by environment INHERITANCE, never as argv.
-# bwrap runs without --clearenv, so the jailed command starts with this
-# script's environment plus the --setenv entries below. A value in argv
-# (`--setenv KEY value`) is world-readable in /proc/<pid>/cmdline (`ps aux`)
-# for the whole call, and systemd-run makes the scope's description out of
-# it; agent sessions that ran `ps aux` captured live keys that way.
-# /proc/<pid>/environ, by contrast, is readable only with ptrace rights over
-# the process. Keep every secret off the bwrap and systemd-run command
-# lines, here and in any future --setenv.
+# Credentials never travel as argv. A value in argv (`--setenv KEY value`)
+# is world-readable in /proc/<pid>/cmdline (`ps aux`) for the whole call, and
+# systemd-run makes the scope's description out of it; agent sessions that
+# ran `ps aux` captured live keys that way. Keep every secret off the bwrap
+# and systemd-run command lines, here and in any future --setenv.
 #
-# `export` is a builtin, so no process ever carries these values in argv.
-# The two required keys abort the call under `set -u` when missing; the
-# optional ones default to "" so every shim sees the name defined.
-# CLAUDE_CODE_OAUTH_TOKEN rides the same inherited environment on the
-# claude path and was unset above on the codex path.
-export EXA_API_KEY="${EXA_API_KEY}" TAVILY_API_KEY="${TAVILY_API_KEY}"
-export EUIPO_CLIENT_ID="${EUIPO_CLIENT_ID:-}" EUIPO_CLIENT_SECRET="${EUIPO_CLIENT_SECRET:-}"
-export EBAY_CLIENT_ID="${EBAY_CLIENT_ID:-}" EBAY_CLIENT_SECRET="${EBAY_CLIENT_SECRET:-}"
-export TRADERA_APP_ID="${TRADERA_APP_ID:-}" TRADERA_APP_KEY="${TRADERA_APP_KEY:-}"
+# The jail environment is default-deny: `--clearenv`, then two channels:
+#   1. non-secret names by explicit `--setenv` (here, and HOME/PATH/... in
+#      the bwrap call below; CODEX_HOME in CODEX_BIND_ARGS);
+#   2. secret values — the run token, and CLAUDE_CODE_OAUTH_TOKEN on the
+#      claude path — as `NAME=value` lines written into a pipe that bwrap
+#      materialises as /run/agent-secrets (0600) INSIDE the sandbox. The
+#      jail's entry point sources it and execs the CLI, so a secret is in no
+#      argv and on no host-visible path.
+# Nothing is inherited, so a variable exported upstream tomorrow stays out
+# of the jail unless someone names it here. Never filter with --unsetenv.
+ENV_ARGS=(
+  --clearenv
+  --setenv LANG "${LANG:-C.UTF-8}"
+  --setenv RESEARCH_BROKER_URL "http://10.0.2.2:8124"
+)
+# printf is a builtin and the process substitution only forks, so no
+# process carries a value in argv. %q quotes for the bash entry point.
+SECRETS_FD=""
+exec {SECRETS_FD}< <(
+  printf 'RESEARCH_BROKER_TOKEN=%q\n' "${RESEARCH_BROKER_TOKEN}"
+  if [[ "${PROVIDER}" == "claude" ]]; then
+    printf 'CLAUDE_CODE_OAUTH_TOKEN=%q\n' "${CLAUDE_CODE_OAUTH_TOKEN:-}"
+  fi
+)
+SECRET_ARGS=(--perms 0600 --file "${SECRETS_FD}" /run/agent-secrets)
+# shellcheck disable=SC2016  # expanded by the jail's bash, not here
+ENTRY_ARGV=(
+  /run/current-system/sw/bin/bash -c
+  'set -a; . /run/agent-secrets || exit 13; set +a; exec "$@"'
+  agent-entry
+)
 
 agent_rc=0
 "${MEMGUARD_ARGV[@]}" \
 bwrap \
+  "${ENV_ARGS[@]}" \
+  "${SECRET_ARGS[@]}" \
   --ro-bind /nix/store /nix/store \
   --ro-bind /run/current-system /run/current-system \
   --ro-bind /run/systemd/resolve /run/systemd/resolve \
@@ -402,10 +448,10 @@ bwrap \
   --setenv HOME "${HOME_DIR}" \
   --setenv PATH "/run/current-system/sw/bin:/run/current-system/sw/sbin" \
   --setenv RESEARCH_SCRATCH_PATH "${SCRATCH_FILE}" \
-  --setenv RESEARCH_RUN_ID "${REPORT_UUID}" \
   "${CACHE_ARGS[@]}" \
   --setenv CLAUDE_STREAM_IDLE_TIMEOUT_MS "1800000" \
   -- \
+  "${ENTRY_ARGV[@]}" \
   "${AGENT_ARGV[@]}" || agent_rc=$?
 
 publish_report

@@ -1,26 +1,25 @@
 #!/usr/bin/env python3
-"""Stdio MCP server exposing Exa search/fetch via curl_cffi.
+"""Stdio MCP server exposing Exa search through the egress broker.
 
-Bypasses the hosted `mcp.exa.ai`, the Smithery-wrapped `exa-mcp-server`
-(breaks under Claude Code spawn path in bwrap), and stock Python HTTP
-clients (which Exa's WAF rejects — likely JA3/TLS fingerprint differential
-between Node fetch and Python requests/urllib). `curl_cffi` impersonates
-a real browser's TLS fingerprint, which Exa accepts.
+The broker holds the Exa key and makes the call (docs/egress-broker.md
+§2.3); this shim validates arguments (Decisions against Exa's schema),
+formats the results and wraps them as untrusted. There is no URL-fetch
+tool: Exa's crawler would fetch any URL the model writes. Search returns
+full page text instead (`fullText`).
 
 Protocol: MCP 2024-11-05 over stdio, JSON-RPC 2.0 line-delimited.
 """
 from __future__ import annotations
 
 import json
-import os
 import re
 import sys
 
-from curl_cffi import requests as cfrequests  # type: ignore
+try:  # imported as agent.shims.* (tests)
+    from agent.shims import broker_client
+except ImportError:  # run as a script in the jail: the sibling file
+    import broker_client  # type: ignore[no-redef]  # arftl-allow: suppression-marker — both import forms are required (see comments above); mypy necessarily sees two bindings
 
-EXA_API_KEY = os.environ.get("EXA_API_KEY", "")
-EXA_BASE = "https://api.exa.ai"
-IMPERSONATE = "chrome"
 _UNTRUSTED_TAG = re.compile(
     r"<(?=\s*/?\s*(?:untrusted_external_content|system-reminder)\b)",
     re.IGNORECASE,
@@ -29,12 +28,21 @@ _UNTRUSTED_TAG = re.compile(
 TOOLS = [
     {
         "name": "web_search_exa",
-        "description": "Search the web via Exa AI. Returns top N results with highlights.",
+        "description": "Search the web via Exa AI. Returns top N results with highlights, or full page text with fullText=true.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "query": {"type": "string", "description": "Search query"},
                 "numResults": {"type": "integer", "description": "Max results (1-100)", "default": 5},
+                "fullText": {
+                    "type": "boolean",
+                    "description": (
+                        "Return each result's full page text (up to ~8000 chars) "
+                        "instead of highlights. Use this to read search results "
+                        "in depth; there is no separate URL-fetch tool."
+                    ),
+                    "default": False,
+                },
                 "decisions": {
                     "type": "object",
                     "description": (
@@ -45,7 +53,8 @@ TOOLS = [
                         "types: {type:'noul', instructions, criteria?:{true,false}} -> "
                         "probability the statement is true; {type:'choice', "
                         "instructions, criteria:{option: when it applies}} (2-255 "
-                        "options); {type:'score', instructions, criteria:[levels, "
+                        "options; option names use only letters, digits, single "
+                        "spaces and \" ' - + & , _); {type:'score', instructions, criteria:[levels, "
                         "lowest first]} (2-10 levels). Max 5000 chars per question "
                         "(name+instructions+criteria), 15000 total. A 'refusal' answer means no "
                         "answer, not false/zero. Answers cite no sources: verify "
@@ -61,43 +70,7 @@ TOOLS = [
             "required": ["query"],
         },
     },
-    {
-        "name": "web_fetch_exa",
-        "description": "Fetch full text content of one or more URLs via Exa.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "urls": {
-                    "oneOf": [
-                        {"type": "string"},
-                        {"type": "array", "items": {"type": "string"}},
-                    ],
-                    "description": "Single URL or list of URLs to fetch",
-                },
-            },
-            "required": ["urls"],
-        },
-    },
 ]
-
-
-def _post(path: str, payload: dict) -> dict:
-    if not EXA_API_KEY:
-        raise RuntimeError("EXA_API_KEY not set in shim environment")
-    r = cfrequests.post(
-        f"{EXA_BASE}{path}",
-        json=payload,
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            "x-api-key": EXA_API_KEY,
-        },
-        impersonate=IMPERSONATE,
-        timeout=30,
-    )
-    if r.status_code >= 400:
-        raise RuntimeError(f"Exa HTTP {r.status_code}")
-    return r.json()
 
 
 def _wrap_untrusted(text: str) -> str:
@@ -106,14 +79,20 @@ def _wrap_untrusted(text: str) -> str:
     return f'<untrusted_external_content source="exa">\n{safe}\n</untrusted_external_content>'
 
 
-def _format_result(r: dict) -> str:
+FULL_TEXT_CHARS = 8000
+
+
+def _format_result(r: dict, full_text: bool = False) -> str:
     title = r.get("title") or "(untitled)"
     url = r.get("url") or ""
     published = r.get("publishedDate") or "N/A"
     author = r.get("author") or "N/A"
     hl = r.get("highlights") or []
     text = r.get("text") or ""
-    body = "\n".join(hl) if hl else text[:2000]
+    if full_text and text:
+        body = text[:FULL_TEXT_CHARS]
+    else:
+        body = "\n".join(hl) if hl else text[:2000]
     return f"Title: {title}\nURL: {url}\nPublished: {published}\nAuthor: {author}\n\n{body}\n\n---"
 
 
@@ -121,6 +100,10 @@ _QUESTION_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _QUESTION_KEYS = {"type", "instructions", "criteria"}
 _MAX_QUESTION_CHARS = 5000
 _MAX_TOTAL_CHARS = 15000
+# The broker's cap on the whole object, measured as it measures it: escaped
+# JSON bytes, so a non-ASCII character counts 6 (mirrors
+# broker/search.py MAX_DECISIONS_BYTES; tests/test_shim_broker_mode.py pins it).
+_MAX_DECISIONS_BYTES = 24 * 1024
 
 
 def _text(value: object) -> bool:
@@ -167,8 +150,9 @@ def _validate_question(name: str, q: object) -> int:
 
 
 def _validate_decisions(decisions: object) -> dict:
-    """Shape-check `decisions` locally: Exa's 400 body is never relayed (see
-    `_post`), so a bare "HTTP 400" would leave the agent guessing."""
+    """Shape-check `decisions` locally: Exa's 400 body is never relayed (the
+    broker answers "Exa HTTP 400"), so that alone would leave the agent
+    guessing."""
     if not isinstance(decisions, dict):
         raise RuntimeError("decisions must be an object")
     unknown = set(decisions) - {"questions", "decisionPrompt"}
@@ -184,6 +168,11 @@ def _validate_decisions(decisions: object) -> dict:
     total = sum(_validate_question(name, q) for name, q in questions.items())
     if total > _MAX_TOTAL_CHARS:
         raise RuntimeError(f"decisions: all questions total {total} chars, max {_MAX_TOTAL_CHARS}")
+    size = len(json.dumps(decisions).encode("utf-8"))
+    if size > _MAX_DECISIONS_BYTES:
+        raise RuntimeError(
+            f"decisions: {size} bytes as JSON, max {_MAX_DECISIONS_BYTES} "
+            "(a non-ASCII character counts 6): shorten the text")
     return decisions
 
 
@@ -272,36 +261,23 @@ def _tool_web_search_exa(args: dict) -> str:
     query = args.get("query") or ""
     num = int(args.get("numResults") or 5)
     num = max(1, min(num, 100))
-    payload = {
-        "query": query,
-        "type": "auto",
-        "numResults": num,
-        "contents": {"highlights": True},
-    }
+    full_text = args.get("fullText") is True
+    payload: dict = {"query": query, "numResults": num, "fullText": full_text}
     decisions = args.get("decisions")
     if decisions is not None:
         payload["decisions"] = _validate_decisions(decisions)
-    body = _post("/search", payload)
-    text = "\n".join(_format_result(r) for r in (body.get("results") or [])) or "(no results)"
+    # The broker holds the key and builds the Exa request.
+    body = broker_client.post("/v1/exa/search", payload, broker_client.KEYED_TIMEOUT_S)
+    text = "\n".join(_format_result(r, full_text) for r in (body.get("results") or [])
+                     if isinstance(r, dict)) or "(no results)"
     if decisions is not None:
         text = _format_decisions(body, decisions["questions"]) + "\n" + text
-    return _wrap_untrusted(text)
-
-
-def _tool_web_fetch_exa(args: dict) -> str:
-    urls = args.get("urls")
-    if isinstance(urls, str):
-        urls = [urls]
-    if not isinstance(urls, list):
-        raise RuntimeError("urls must be a string or list of strings")
-    body = _post("/contents", {"urls": urls, "text": True})
-    text = "\n".join(_format_result(r) for r in (body.get("results") or [])) or "(no results)"
-    return _wrap_untrusted(text)
+    return _wrap_untrusted(broker_client.fit_output(
+        text, "lower numResults, or leave fullText off"))
 
 
 TOOL_IMPL = {
     "web_search_exa": _tool_web_search_exa,
-    "web_fetch_exa": _tool_web_fetch_exa,
 }
 
 SERVER_INFO = {"name": "exa-shim", "version": "1.0.0"}
