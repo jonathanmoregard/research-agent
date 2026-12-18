@@ -139,6 +139,7 @@ class Broker:
         if run is None:  # revoked or expired since the headers were checked
             return 401, {"status": "error", "error": RUN_GONE}, None, "unauthenticated"
         if body is None:
+            run.refuse("bad_request")
             return 400, {"status": "error", "error": "bad json"}, run, "bad_request"
         try:
             return 200, dict(self._dispatch(run, path, body), status="ok"), run, ""

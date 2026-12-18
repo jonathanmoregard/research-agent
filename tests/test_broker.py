@@ -2102,10 +2102,17 @@ def test_each_refusal_is_counted_once_in_the_run_summary(env):
     assert env.vm(tok, "/v1/scraper/render", {"url": "https://off.example/"})[0] == 403
     assert env.vm(tok, f"/v1/scraper/session/{'ab' * 8}/act",
                   {"actions": [{"type": "press", "key": "Bogus+Nope+Key"}]})[0] == 400
+    assert env.vm(tok, f"/v1/scraper/session/{'ab' * 8}/act",
+                  {"actions": [{"type": "fill", "target": {"ref": "e1"},
+                                "text": "see https://off.example/"}]})[0] == 400
+    status, _reply, _run, _reason = env.app.handle_vm(
+        "POST", "/v1/scraper/render", f"Bearer {tok}", None)  # unparseable body
+    assert status == 400
     other = env.register(run_id=RUN_B, prompt_urls=["https://shop.example/"])
     assert env.vm(other, f"/v1/scraper/session/{'ab' * 8}/act",
                   {"actions": [{"type": "click", "target": {"ref": "e1"}}]})[0] == 403
     run_a, run_b = env.app.registry.lookup(tok), env.app.registry.lookup(other)
     refusals_a = run_a.summary()["refusals"]
-    assert sum(refusals_a.values()) == 2 and all(v == 1 for v in refusals_a.values()), refusals_a
+    assert refusals_a == {"not_in_ledger": 1, "press_key": 1, "typed_text": 1,
+                          "bad_request": 1}, refusals_a
     assert run_b.summary()["refusals"] == {"other_run_session": 1}
