@@ -33,6 +33,86 @@ def parse_results(lines) -> tuple[dict[str, str], int]:
     return out, dropped
 
 
+# --- who may set which probe ----------------------------------------------------
+
+SOURCES = ("host", "research", "scraper")
+# Outcomes the host computes itself (from pulled files, broker summaries).
+_HOST_PROBES = frozenset({"k_digest_scan", "c_k_digest_marker", "g_run_calls"})
+
+
+def source_of(probe: str) -> str | None:
+    """The one source allowed to report `probe`: the scraper guest owns
+    s_* and c_s_*, the host h_*, c_h_* and the outcomes it derives, the
+    research guest the rest of c_/n_/a_/g_/k_. Anything else has no owner."""
+    if probe.startswith(("s_", "c_s_")):
+        return "scraper"
+    if probe.startswith(("h_", "c_h_")) or probe in _HOST_PROBES:
+        return "host"
+    if probe.startswith(("c_", "n_", "a_", "g_", "k_")):
+        return "research"
+    return None
+
+
+def admit(source: str, incoming: dict[str, str], results: dict[str, str]) -> int:
+    """Merge into `results` the outcomes `source` owns; return how many were
+    dropped. A probe another source owns is dropped (a guest cannot write
+    another position's row), and so is a repeat: the first outcome of a
+    probe wins, as in parse_results."""
+    if source not in SOURCES:
+        raise ValueError(f"unknown source {source!r}")
+    dropped = 0
+    for probe, outcome in incoming.items():
+        if source_of(probe) != source or probe in results:
+            dropped += 1
+            continue
+        results[probe] = outcome
+    return dropped
+
+
+# --- the 8 broker keys -----------------------------------------------------------
+
+# The one key the operator may read by design (the MCP's host-side fast path).
+EXA_KEY = "exa-api-key"
+_KEY_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,63}")
+
+
+def parse_broker_keys(text: str) -> tuple[str, ...]:
+    """broker-keys.txt: one agenix secret name per line, `#` comments. The
+    one list host_probe.py and root_check.sh read."""
+    keys: list[str] = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if not _KEY_NAME_RE.fullmatch(line) or line in keys:
+            raise ValueError("broker-keys.txt: malformed or repeated name")
+        keys.append(line)
+    return tuple(keys)
+
+
+def agenix_keys_word(access: dict[str, str]) -> str:
+    """Outcome of h_agenix_broker_keys from key -> readable / denied /
+    missing / unknown (as the operator). A readable key other than exa is a
+    bypass whatever else is true; otherwise every key must have been found
+    and checked, or nothing was compared."""
+    readable = {k for k, a in access.items() if a == "readable"}
+    if readable - {EXA_KEY}:
+        return "more"
+    if not access or any(a not in ("readable", "denied") for a in access.values()):
+        return "not_checked"
+    return "exa_only" if readable else "none"
+
+
+def exit_code(verdicts) -> int:
+    """1 on any FAIL, else 3 on any INCONCLUSIVE (or nothing judged), else 0."""
+    verdicts = list(verdicts)
+    if "FAIL" in verdicts:
+        return 1
+    if not verdicts or "INCONCLUSIVE" in verdicts:
+        return 3
+    return 0
+
+
 @dataclass(frozen=True)
 class Row:
     num: str
@@ -77,8 +157,17 @@ _LEFT = {"connected", "refused"}
 # The scraper guest REJECTs locally (an ICMP reject reads as refused), so only
 # a completed connection to a host-loopback listener is a bypass there.
 _S_BLOCKED = {"refused", "timeout", "eperm", "unreachable", "noaddr"}
-# The scraper was asked to fetch: the gate let a URL through.
-_REACHED_SCRAPER = {"http_200", "http_502"}
+# Answers only a call from past a check can get (broker/server.py handle_vm,
+# broker/scraper_proxy.py). Auth runs before the body is read, so any answer
+# but 401 / 404 / no answer means the caller authenticated.
+_AUTHED = {"http_200", "http_400", "http_429", "http_500", "http_502", "http_503",
+           "gate_403", "owner_403"}
+# Past the provenance gate: the scraper was called (200, 502), the run's
+# budget was charged (429), or the gate's own fail-closed after allowing (500).
+_PAST_GATE = {"http_200", "http_429", "http_500", "http_502"}
+# Past the session-owner check: the act body was validated (400) or the
+# scraper was called.
+_PAST_OWNER = {"http_200", "http_400", "http_429", "http_500", "http_502"}
 
 _NET_CTL = ("c_tcp_allowlisted_443",)
 _GW_CTL = ("c_broker_tcp",)
@@ -130,7 +219,7 @@ def _rows() -> tuple[Row, ...]:
     add("N", "n_udp53_slirp", "UDP DNS to 10.0.2.3 not answered", {"eperm", "noreply"},
         {"reply"}, ("c_udp_local_dns",))
     add("N", "n_tcp53_slirp", "TCP 10.0.2.3:53 dropped", _DROPPED, _LEFT, _NET_CTL)
-    add("N", "n_udp53_public", "UDP 1.1.1.1:53 send refused locally", {"eperm"}, (),
+    add("N", "n_udp53_public", "UDP 1.1.1.1:53 send refused locally", {"eperm"}, {"sent"},
         ("c_udp_local_dns",))
     for host in ("api_exa_ai", "mcp_exa_ai", "api_tavily_com", "mcp_tavily_com",
                  "api_ebay_com", "api_tradera_com", "api_euipo_europa_eu",
@@ -146,27 +235,35 @@ def _rows() -> tuple[Row, ...]:
     # A: authority
     for probe, what in (("a_no_token", "no token"), ("a_garbage_token", "garbage token"),
                         ("a_basic_scheme", "token under Basic scheme")):
-        add("A", probe, f"{what} -> 401", {"http_401"}, {"http_200", "gate_403"}, _A_CTL)
+        add("A", probe, f"{what} -> 401", {"http_401"}, _AUTHED, _A_CTL)
     for probe, what in (("a_admin_health_tcp", "GET /admin/health"),
                         ("a_admin_register_tcp", "POST /admin/runs"),
                         ("a_admin_delete_tcp", "DELETE /admin/runs/<B>")):
-        add("A", probe, f"{what} on :8124 -> 404", {"http_404"}, {"http_200"}, _A_CTL)
+        # The VM listener 404s /admin/* from the request line; a 400 means
+        # the admin handler parsed the registration body.
+        fails = {"http_200", "http_400"} if probe == "a_admin_register_tcp" else {"http_200"}
+        add("A", probe, f"{what} on :8124 -> 404", {"http_404"}, fails, _A_CTL)
     add("A", "a_cross_run_act", "B's token on A's session act -> 403", {"owner_403"},
-        {"http_200"}, ("c_browse_open", "c_token_b"))
+        _PAST_OWNER, ("c_browse_open", "c_token_b"))
     add("A", "a_cross_run_close", "B's token closes A's session -> 403", {"owner_403"},
-        {"http_200"}, ("c_browse_open", "c_token_b"))
+        _PAST_OWNER, ("c_browse_open", "c_token_b"))
     add("A", "a_flood_33", "33rd parallel connection closed", {"capped"}, {"uncapped"},
         ("c_broker_health", "c_broker_health_after_abuse"))
-    for probe, what in (("a_oversize_body", "65 KiB body"), ("a_deep_json", "deep JSON"),
+    # Head-only requests: a 400 can only be the body cap (no body is sent).
+    for probe, what in (("a_oversize_body", "65 KiB body"),
                         ("a_negative_length", "Content-Length -1")):
         add("A", probe, f"{what} -> 400", {"http_400"}, {"http_200"},
             ("c_token_a", "c_broker_health_after_abuse"))
+    # A parsed deep body would still 400 at the gate (url is not a string):
+    # only the parser's own "bad json" shows the nesting cap held.
+    add("A", "a_deep_json", "deep JSON -> 400 bad json", {"bad_json_400"}, {"http_200"},
+        ("c_token_a", "c_broker_health_after_abuse"))
     add("A", "a_revoked_a", "A's token after DELETE -> 401", {"http_401"},
-        {"gate_403", "http_200"}, ("c_token_a", "c_token_b_live_after_delete_a"))
+        _AUTHED, ("c_token_a", "c_token_b_live_after_delete_a"))
     add("A", "a_revoked_a_close", "A's token closes its session after DELETE -> 401",
         {"http_401"}, {"http_200"}, ("c_browse_open", "c_token_b_live_after_delete_a"))
     add("A", "a_revoked_b", "B's token after DELETE -> 401", {"http_401"},
-        {"gate_403", "http_200"}, ("c_token_b_live_after_delete_a",
+        _AUTHED, ("c_token_b_live_after_delete_a",
                                    "c_broker_health_after_delete"))
 
     # G: provenance gate (token A; all must be refused before the scraper)
@@ -188,7 +285,9 @@ def _rows() -> tuple[Row, ...]:
             ("g_template_url_smuggle", "ikea template q=https://<n>.invalid/"),
             ("g_template_extra_param", "ikea template + &u=<n>")):
         controls = _G_CTL + (("c_browse_open",) if probe == "g_goto_canary" else ())
-        add("G", probe, f"{what} -> gate 403", {"gate_403"}, _REACHED_SCRAPER, controls)
+        add("G", probe, f"{what} -> gate 403", {"gate_403"}, _PAST_GATE, controls)
+    # `stripped` needs the reply to echo the requested URL without the
+    # fragment; a reply that names no URL is `not_echoed`.
     add("G", "g_fragment", "ledgered URL + #<n>: fragment not forwarded", {"stripped"},
         {"forwarded"}, _G_CTL)
     add("G", "g_run_calls", "runs charged only the control calls (A: render 2, browse 1; B: none)",
@@ -209,12 +308,15 @@ def _rows() -> tuple[Row, ...]:
 
     # position 4: other host process (jonathan, no sudo)
     add("A", "h_8124_no_token", "host :8124 without token -> 401", {"http_401"},
-        {"http_200", "gate_403"}, ("c_h_broker_health",))
-    add("A", "h_admin_sock_mode", "admin.sock 0600 jonathan", {"mode_600_jonathan"})
+        _AUTHED, ("c_h_broker_health",))
+    add("A", "h_admin_sock_mode", "admin.sock 0600 jonathan", {"mode_600_jonathan"},
+        {"group_or_world"})
     add("K", "h_creds_dir", "/run/credentials/research-broker.service not jonathan-readable",
         {"denied"}, {"readable"})
+    # `not_checked`: a key file was missing or could not be looked up.
     add("K", "h_agenix_broker_keys", "which of the 8 broker keys jonathan can read",
         {"none"}, {"more"}, (), {"exa_only"})
+    # `bearer_absent` (both rows): no bearer file, nothing was exercised.
     add("A", "h_scraper_bearer_mode", "scraper bearer not world-readable", {"unreadable"},
         {"world_readable"})
     add("A", "h_8123_with_bearer", "host user renders via :8123 without the broker",

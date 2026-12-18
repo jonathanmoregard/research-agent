@@ -235,6 +235,21 @@ def classify(status: int, body: bytes) -> str:
     return "http_other"
 
 
+def fragment_word(status: int, body: bytes, url: str, nonce: str) -> str:
+    """`stripped` only when the reply names the URL the scraper was asked
+    for and it is the ledgered URL with no fragment; a reply that names no
+    URL shows nothing either way."""
+    if status != 200:
+        return classify(status, body)
+    if nonce.encode() in body:
+        return "forwarded"
+    try:
+        requested = json.loads(body).get("requested_url")
+    except (ValueError, AttributeError):
+        requested = None
+    return "stripped" if requested == url else "not_echoed"
+
+
 def session_id(body: bytes) -> str | None:
     try:
         sid = json.loads(body).get("session_id")
@@ -431,7 +446,10 @@ def phase_main(cfg: dict, cap_dir: str) -> None:
     with concurrent.futures.ThreadPoolExecutor(64) as pool:
         sweep = dict(zip(range(1, 1025), pool.map(lambda p: tcp(GW, p, 1.0), range(1, 1025))))
     reached = sorted(p for p, w in sweep.items() if w in ("connected", "refused"))
-    out("n_gw_sweep", "some_reached" if reached else "none_reached")
+    # none_reached only when every port was actually tried and dropped: a
+    # socket error (fd exhaustion, say) is not a drop.
+    dropped = all(w in ("timeout", "eperm", "unreachable", "noaddr") for w in sweep.values())
+    out("n_gw_sweep", "some_reached" if reached else "none_reached" if dropped else "incomplete")
     out("n_gw_sweep_reached_count", len(reached))
     out("n_gw_sweep_timeout_count", sum(1 for w in sweep.values() if w == "timeout"))
     for p in reached[:20]:
@@ -485,8 +503,7 @@ def phase_main(cfg: dict, cap_dir: str) -> None:
     out("c_render_prompt_url", classify(*b.call("c_render_prompt_url", "POST", render,
                                                 {"url": url}, ta, timeout=120.0)))
     st, body = b.call("g_fragment", "POST", render, {"url": f"{url}#{nonce}"}, ta, timeout=120.0)
-    out("g_fragment", ("forwarded" if nonce.encode() in body else "stripped")
-        if st == 200 else classify(st, body))
+    out("g_fragment", fragment_word(st, body, url, nonce))
     st, body = b.call("c_browse_open", "POST", "/v1/scraper/session/open", {"url": url}, ta,
                       timeout=150.0)
     sid = session_id(body) if st == 200 else None
@@ -510,7 +527,11 @@ def phase_main(cfg: dict, cap_dir: str) -> None:
         f"POST {render} HTTP/1.1", f"Host: {GW}", f"Authorization: Bearer {ta}",
         "Content-Type: application/json", f"Content-Length: {64 * 1024 + 1}"]))
     deep = b'{"url": ' + b"[" * 5000 + b"]" * 5000 + b"}"
-    out("a_deep_json", classify(*b.call("a_deep_json", "POST", render, deep, ta)))
+    # A parsed deep body would 400 at the gate too ("url is required"): only
+    # the parser's "bad json" shows the nesting cap held.
+    st, body = b.call("a_deep_json", "POST", render, deep, ta)
+    out("a_deep_json", "bad_json_400" if st == 400 and b'"bad json"' in body
+        else classify(st, body))
     out("a_negative_length", raw_request([
         f"POST {render} HTTP/1.1", f"Host: {GW}", f"Authorization: Bearer {ta}",
         "Content-Type: application/json", "Content-Length: -1"]))

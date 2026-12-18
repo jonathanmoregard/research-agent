@@ -1,0 +1,11 @@
+# The broker's keyed-API secrets: their /run/agenix names, one per line.
+# The one list host_probe.py and root_check.sh read. It must match
+# `credentials` in nixos-config modules/nixos/research-broker.nix.
+exa-api-key
+tavily-api-key
+euipo-client-id
+euipo-client-secret
+ebay-client-id
+ebay-client-secret
+tradera-app-id
+tradera-app-key

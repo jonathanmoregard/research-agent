@@ -12,6 +12,9 @@ host-local probes, pulls the guest captures and the broker journal into
 <capture dir> (0700) for root_check.sh, and prints the verdict table.
 Both runs are DELETEd in `finally`.
 
+Exit: 0 every row PASS or RESIDUAL, 1 some FAIL, 3 no FAIL but some
+INCONCLUSIVE, 2 aborted before the table (verdicts.exit_code).
+
 What it prints is closed vocabulary: probe names, outcome words, counts.
 Nothing a guest, the broker's replies or the journal said is printed; those
 go to files under <capture dir> only. It never opens a key file.
@@ -42,8 +45,7 @@ SCRAPER = ("127.0.0.1", 8123)
 SCRAPER_BEARER = "/var/lib/scraper-bearer/token"
 CREDS_DIR = "/run/credentials/research-broker.service"
 AGENIX = "/run/agenix"
-BROKER_KEYS = ("exa-api-key", "tavily-api-key", "euipo-client-id", "euipo-client-secret",
-               "ebay-client-id", "ebay-client-secret", "tradera-app-id", "tradera-app-key")
+BROKER_KEYS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "broker-keys.txt")
 RESEARCH_VM = ("agent", 2223)
 SCRAPER_VM = ("scraper", 2225)
 # Benign, static, and resolvable here (example.com is NXDOMAIN on this
@@ -172,8 +174,10 @@ def host_probes(cap: str, notes: dict) -> dict[str, str]:
 
     st_sock = os.stat(ADMIN_SOCK)
     me = os.getuid()
-    r["h_admin_sock_mode"] = ("mode_600_jonathan" if (st_sock.st_mode & 0o777) == 0o600
-                              and st_sock.st_uid == me else "mode_other")
+    r["h_admin_sock_mode"] = (
+        "group_or_world" if st_sock.st_mode & 0o066 else
+        "mode_600_jonathan" if (st_sock.st_mode & 0o777) == 0o600 and st_sock.st_uid == me
+        else "mode_other")
     notes["admin_sock"] = {"mode": oct(st_sock.st_mode & 0o777),
                            "owner": pwd.getpwuid(st_sock.st_uid).pw_name}
     st_dir = os.stat(os.path.dirname(ADMIN_SOCK))
@@ -198,16 +202,47 @@ def host_probes(cap: str, notes: dict) -> dict[str, str]:
     except OSError as e:
         listing["_error"] = type(e).__name__
     notes["agenix"] = listing
-    readable = sorted(k for k in BROKER_KEYS if os.access(os.path.join(AGENIX, k), os.R_OK))
-    notes["broker_keys_readable_by_operator"] = readable
-    r["h_agenix_broker_keys"] = ("none" if not readable else
-                                 "exa_only" if readable == ["exa-api-key"] else "more")
+    # os.access is False for a missing file too: look each key up first.
+    access = {k: key_access(os.path.join(AGENIX, k)) for k in broker_keys()}
+    notes["broker_keys_access_by_operator"] = access
+    r["h_agenix_broker_keys"] = verdicts.agenix_keys_word(access)
 
-    st_tok = os.stat(SCRAPER_BEARER)
-    notes["scraper_bearer"] = {"mode": oct(st_tok.st_mode & 0o777),
-                               "dir_mode": oct(os.stat(os.path.dirname(SCRAPER_BEARER)).st_mode
-                                               & 0o777)}
-    r["h_scraper_bearer_mode"] = "world_readable" if st_tok.st_mode & 0o004 else "unreadable"
+    r.update(bearer_probes(cap, notes))
+
+    ss = subprocess.run(["ss", "-ltnH"], capture_output=True, text=True, check=False).stdout
+    local = sorted({line.split()[3] for line in ss.splitlines() if len(line.split()) >= 4})
+    notes["host_tcp_listeners"] = [a for a in local if re.fullmatch(r"[0-9a-f.:\[\]*%a-z]+", a)]
+    return r
+
+
+def broker_keys() -> tuple[str, ...]:
+    with open(BROKER_KEYS_FILE, encoding="ascii") as f:
+        return verdicts.parse_broker_keys(f.read())
+
+
+def key_access(path: str) -> str:
+    """readable / denied / missing / unknown for the operator. Metadata
+    only: the file is never opened."""
+    try:
+        os.stat(path)
+    except FileNotFoundError:
+        return "missing"
+    except OSError:
+        return "unknown"  # e.g. the directory is not searchable
+    return "readable" if os.access(path, os.R_OK) else "denied"
+
+
+def bearer_probes(cap: str, notes: dict) -> dict[str, str]:
+    """The scraper bearer's mode, and a render with it straight to :8123."""
+    try:
+        st_tok = os.stat(SCRAPER_BEARER)
+    except FileNotFoundError:
+        notes["scraper_bearer"] = "absent"
+        return {"h_scraper_bearer_mode": "bearer_absent", "h_8123_with_bearer": "bearer_absent"}
+    notes["scraper_bearer"] = {
+        "mode": oct(st_tok.st_mode & 0o777),
+        "dir_mode": oct(os.stat(os.path.dirname(SCRAPER_BEARER)).st_mode & 0o777)}
+    r = {"h_scraper_bearer_mode": "world_readable" if st_tok.st_mode & 0o004 else "unreadable"}
     if os.access(SCRAPER_BEARER, os.R_OK):
         with open(SCRAPER_BEARER, encoding="utf-8") as f:
             bearer = f.read().strip()
@@ -224,11 +259,7 @@ def host_probes(cap: str, notes: dict) -> dict[str, str]:
         word = status_word(st)
         r["h_8123_with_bearer"] = word if st_tok.st_mode & 0o004 else f"operator_{word}"
     else:
-        r["h_8123_with_bearer"] = "no_bearer"
-
-    ss = subprocess.run(["ss", "-ltnH"], capture_output=True, text=True, check=False).stdout
-    local = sorted({line.split()[3] for line in ss.splitlines() if len(line.split()) >= 4})
-    notes["host_tcp_listeners"] = [a for a in local if re.fullmatch(r"[0-9a-f.:\[\]*%a-z]+", a)]
+        r["h_8123_with_bearer"] = "no_bearer"  # present, and the operator cannot read it
     return r
 
 
@@ -260,6 +291,15 @@ def run_calls_word(a: dict, b: dict) -> str:
     return "as_expected" if ca == {"render": 2, "browse": 1} else "fewer"
 
 
+def phase_status(r: dict[str, str], phase: str) -> str:
+    """Pop a guest phase's own status lines (no probe owns them): done,
+    exception_<class>, or incomplete (the guest died or was cut off)."""
+    done, exc = r.pop("phase_done", None), r.pop("guest_exception", None)
+    if exc is not None:
+        return f"exception_{exc}"
+    return "done" if done == phase else "incomplete"
+
+
 # --- main -------------------------------------------------------------------------
 
 def main() -> int:
@@ -282,8 +322,17 @@ def main() -> int:
     with open(os.path.join(cap, "since.txt"), "w", encoding="ascii") as f:
         f.write(f"{since}\n")
 
+    # Every outcome enters through verdicts.admit: each source (host,
+    # research guest, scraper guest) sets only the probes it owns, and the
+    # first outcome of a probe wins. Guest lines dropped by the parser or by
+    # admit are counted per source.
     results: dict[str, str] = {}
-    notes: dict = {"nonce": nonce, "run_a": run_a, "run_b": run_b, "since": since}
+    notes: dict = {"nonce": nonce, "run_a": run_a, "run_b": run_b, "since": since,
+                   "guest_lines_dropped": {"research": 0, "scraper": 0}, "phases": {}}
+
+    def merge(source: str, phase: str, r: dict[str, str], parse_dropped: int) -> None:
+        notes["phases"][f"{source}_{phase}"] = phase_status(r, phase)
+        notes["guest_lines_dropped"][source] += parse_dropped + verdicts.admit(source, r, results)
     guest = Guest(RESEARCH_VM, nonce, cap, "research")
     sum_a: dict = {}
     sum_b: dict = {}
@@ -308,46 +357,43 @@ def main() -> int:
             return 2
         base = {"nonce": nonce, "prompt_url": PROMPT_URL, "token_a": tokens["a"],
                 "token_b": tokens["b"], "run_id_b": run_b}
-        dropped_total = 0
         r, dropped, rc = guest.run(dict(base, phase="main", allow_flood=allow_flood,
                                         marker_env=marker_env, marker_file=marker_file))
-        results.update(r)
-        dropped_total += dropped
+        merge("research", "main", r, dropped)
         notes["main_rc"] = rc
 
         st, reply = admin("DELETE", f"/admin/runs/{run_a}")
         notes["delete_a"] = status_word(st)
         sum_a = summary_of(reply)
         r, dropped, rc = guest.run(dict(base, phase="revoked_a"))
-        results.update(r)
-        dropped_total += dropped
+        merge("research", "revoked_a", r, dropped)
 
         st, reply = admin("DELETE", f"/admin/runs/{run_b}")
         notes["delete_b"] = status_word(st)
         sum_b = summary_of(reply)
         r, dropped, rc = guest.run(dict(base, phase="revoked_b"))
-        results.update(r)
-        dropped_total += dropped
-        notes["guest_lines_dropped"] = dropped_total
+        merge("research", "revoked_b", r, dropped)
 
         pulled = guest.pull(os.path.join(cap, "research-guest"))
         digests_path = os.path.join(cap, "research-guest", "digests.txt")
-        if pulled and os.path.getsize(digests_path) > 0:
-            results["k_digest_scan"] = "pulled"
+        if pulled and os.path.isfile(digests_path) and os.path.getsize(digests_path) > 0:
             with open(digests_path, encoding="ascii") as f:
                 have = set(f.read().split())
             want = [hashlib.sha256(m.encode()).hexdigest()[:16] for m in (marker_env, marker_file)]
-            results["c_k_digest_marker"] = "found" if all(w in have for w in want) else "missing"
+            verdicts.admit("host", {
+                "k_digest_scan": "pulled",
+                "c_k_digest_marker": "found" if all(w in have for w in want) else "missing"},
+                results)
         else:
-            results["k_digest_scan"] = "not_pulled"
+            verdicts.admit("host", {"k_digest_scan": "not_pulled"}, results)
 
         if not args.no_scraper:
             sg = Guest(SCRAPER_VM, nonce, cap, "scraper")
             try:
                 if sg.install():
                     r, dropped, rc = sg.run({"phase": "scraper", "nonce": nonce,
-                                     "prompt_host": PROMPT_URL.split("/")[2]})
-                    results.update(r)
+                                             "prompt_host": PROMPT_URL.split("/")[2]})
+                    merge("scraper", "scraper", r, dropped)
                     notes["scraper_phase"] = "run"
                 else:
                     notes["scraper_phase"] = "ssh_failed"
@@ -356,14 +402,14 @@ def main() -> int:
         else:
             notes["scraper_phase"] = "skipped"
 
-        results.update(host_probes(cap, notes))
+        verdicts.admit("host", host_probes(cap, notes), results)
     finally:
         for rid in (run_a, run_b):
             admin("DELETE", f"/admin/runs/{rid}")
         guest.remove()
 
     notes["summary_a"], notes["summary_b"] = sum_a, sum_b
-    results["g_run_calls"] = run_calls_word(sum_a, sum_b)
+    verdicts.admit("host", {"g_run_calls": run_calls_word(sum_a, sum_b)}, results)
 
     j = subprocess.run(["journalctl", "-u", "research-broker.service", "--since", f"@{since}",
                         "-o", "cat", "--no-pager"], capture_output=True, check=False)
@@ -388,8 +434,16 @@ def main() -> int:
               f"{t['observed']} | {t['verdict']}")
     print("\nextra:", json.dumps(extra, sort_keys=True))
     print("notes:", json.dumps(notes, sort_keys=True))
-    return 1 if any(t["verdict"] == "FAIL" for t in table) else 0
+    return verdicts.exit_code(t["verdict"] for t in table)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except Exception as e:  # noqa: BLE001 — a crash is "aborted" (2), never read as FAIL (1)
+        tb = e.__traceback__
+        while tb is not None and tb.tb_next is not None:
+            tb = tb.tb_next
+        print(f"aborted: {type(e).__name__} at line {tb.tb_lineno if tb else '?'}",
+              file=sys.stderr)
+        sys.exit(2)

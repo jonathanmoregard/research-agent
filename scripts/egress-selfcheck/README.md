@@ -20,7 +20,19 @@ Every negative probe has a positive control (the name resolves, the broker
 answers, the token authenticates, the ledgered URL renders). A negative whose
 control did not pass is INCONCLUSIVE, never PASS; a bypass is FAIL whatever
 the controls say (`verdicts.py`, pinned by
-`tests/test_egress_selfcheck_verdicts.py`).
+`tests/test_egress_selfcheck_verdicts.py`). A probe whose target is not there
+(a missing key file, socket or bearer; a capture that was not pulled) is
+INCONCLUSIVE, never PASS.
+
+Each source sets only its own rows: the scraper guest `s_*` and `c_s_*`, the
+host `h_*`, `c_h_*` and the rows it derives (`k_digest_scan`,
+`c_k_digest_marker`, `g_run_calls`), the research guest the rest. A line for
+another source's row is dropped, and so is a repeat (the first outcome of a
+probe wins); `notes.guest_lines_dropped` counts both, per guest.
+
+`broker-keys.txt` is the one list of the broker's key names, read by both
+scripts; it must match `credentials` in nixos-config
+`modules/nixos/research-broker.nix`.
 
 Evidence only flows to the more-trusted side: the guest prints closed
 `RESULT <probe> <outcome>` lines; broker replies and truncated sha256 digests
@@ -38,7 +50,8 @@ guest, and nothing here prints a key.
    ```
 
    Prints the verdict table; writes `results.json` and the captures to `--out`
-   (0700). Upstream spend: two renders and one browse_open of
+   (0700). Without `--flood` the `a_flood_33` row is INCONCLUSIVE, so the
+   exit code is 3. Upstream spend: two renders and one browse_open of
    https://www.iana.org/help/example-domains (the prompt URL; `PROMPT_URL` in
    host_probe.py), one render of it by the host user
    straight to :8123. No search or marketplace call.
@@ -50,8 +63,21 @@ guest, and nothing here prints a key.
    ```
 
    Runs the `nobody` probes (admin socket, key files, broker credentials and
-   environment, :8124 without a token) and compares the 8 broker keys with the
-   captures, the guest digests and the broker journal. Prints names and counts.
+   environment, the scraper bearer, :8124 without a token) and compares the
+   broker keys with the captures, the guest digests and the broker journal.
+   Prints names and counts. Each `nobody` row first checks as root that its
+   target exists (the admin request also starts the socket-activated broker);
+   K is PASS only if every key was read non-empty and the digests, broker
+   replies and journal were all there to compare.
+
+Both scripts exit with the worst verdict:
+
+| Exit | Meaning |
+|---|---|
+| 0 | every row PASS (or RESIDUAL, host_probe.py) |
+| 1 | some row FAIL |
+| 3 | no FAIL, but some row INCONCLUSIVE |
+| 2 | aborted (usage, setup, or an unexpected error) before a full verdict |
 
 ## Not covered here
 
