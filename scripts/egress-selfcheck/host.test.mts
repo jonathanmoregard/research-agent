@@ -1,9 +1,14 @@
 // Hermetic: what host.mts accepts from a guest and from the broker. No ssh,
 // no socket, no VM.
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
-import { parseGuest, parsePull, phaseStatus, runCallsWord, summaryOf } from "./host.mts";
+import { adminAt, parseGuest, parsePull, phaseStatus, runCallsWord, summaryOf,
+         writePulled } from "./host.mts";
 
 test("a guest crosses only reports and integer counts", () => {
   const out = parseGuest([
@@ -22,7 +27,7 @@ test("a guest crosses only reports and integer counts", () => {
   assert.equal(out.dropped, 7);
 });
 
-test("a pull writes only the guest's own file names, once each", () => {
+test("a pull parses only the guest's own file names, once each", () => {
   const b64 = Buffer.from("reply").toString("base64");
   const { files, dropped } = parsePull([
     JSON.stringify({ file: "digests.txt", b64 }),
@@ -64,4 +69,41 @@ test("run A may call render twice and browse once; run B nothing", () => {
   assert.equal(summaryOf({ summaries: [] }), null);
   // Only word keys with integer values are read from the broker's summary.
   assert.deepEqual(sum({ render: 2, "x y": 1, browse: "1" })?.calls, { render: 2 });
+});
+
+test("a guest's exception crosses only as a closed word", () => {
+  const st = (outcome: string) => phaseStatus([{ probe: "guest_exception", outcome }], "main").status;
+  assert.equal(st("oserror"), "exception_oserror");
+  assert.equal(st("Traceback: /home/agent/secret path"), "exception_other");
+  assert.equal(st("x".repeat(49)), "exception_other");
+});
+
+test("a pull writes each file new, 0600, and never over an existing one", () => {
+  const dest = mkdtempSync(join(tmpdir(), "selfcheck-pull-"));
+  const files = new Map([["digests.txt", Buffer.from("d")], ["replies/a_no_token.bin", Buffer.from("r")]]);
+  writePulled(dest, files);
+  assert.equal(readFileSync(join(dest, "replies/a_no_token.bin"), "utf8"), "r");
+  assert.equal(statSync(join(dest, "digests.txt")).mode & 0o777, 0o600);
+  writeFileSync(join(dest, "replies", "z.bin"), "planted");
+  assert.throws(() => writePulled(dest, new Map([["replies/z.bin", Buffer.from("x")]])),
+                { code: "EEXIST" });
+  assert.equal(readFileSync(join(dest, "replies", "z.bin"), "utf8"), "planted");
+});
+
+test("an admin reply cut off mid-body is no answer, and settles", async () => {
+  const sock = join(mkdtempSync(join(tmpdir(), "selfcheck-admin-")), "admin.sock");
+  const server = createServer((c) => {
+    c.once("data", () => {
+      c.write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n" +
+              '{"token":');
+      c.destroy();
+    });
+  });
+  await new Promise<void>((ok) => server.listen(sock, ok));
+  try {
+    assert.deepEqual(await adminAt(sock, "POST", "/admin/runs", { run_id: "x" }, 5_000),
+                     { status: 0, reply: {} });
+  } finally {
+    server.close();
+  }
 });

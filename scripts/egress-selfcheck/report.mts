@@ -4,8 +4,8 @@
 // <cap>/results.json, print the table. Exit 0 PASS, 1 FAIL, 3 INCONCLUSIVE,
 // 2 error. root.mts reuses judgeCapture and writeReport for the full verdict.
 //   node report.mts <cap>
-import { readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 
 import { admit, exitCode, judgeAll, parseReports, type Results } from "./judge.mts";
@@ -65,17 +65,34 @@ function main(): number {
   return judged.code;
 }
 
-/** True when `filename` is the script node was started with.
+/** True when `filename` (realpath'd, as `import.meta.filename` is) is the
+ * script node was started with, whatever symlinks the path took.
  * (`import.meta.main` needs Node 24; the host runs 22.) */
-export const isMain = (filename: string): boolean =>
-  process.argv[1] !== undefined && resolve(process.argv[1]) === filename;
+export function isMain(filename: string): boolean {
+  const script = process.argv[1];
+  if (script === undefined) return false;
+  try {
+    return realpathSync(script) === filename;
+  } catch {
+    return false;
+  }
+}
+
+/** The one line a crash prints: the error's class and errno code, never
+ * its message (a message can hold a path or a value). */
+export function abortLine(e: unknown): string {
+  const name = e instanceof Error ? e.name : "error";
+  const code = e instanceof Error && "code" in e && typeof e.code === "string" &&
+    /^[A-Z0-9_]{1,32}$/.test(e.code) ? ` ${e.code}` : "";
+  return `aborted: ${name}${code}`;
+}
 
 if (isMain(import.meta.filename)) {
   try {
     process.exitCode = main();
   } catch (e) {
     // A crash is "aborted" (2), never read as FAIL (1).
-    console.error(`aborted: ${e instanceof Error ? e.name : "error"}`);
+    console.error(abortLine(e));
     process.exitCode = 2;
   }
 }

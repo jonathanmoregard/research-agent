@@ -618,16 +618,14 @@ def phase_scraper(cfg: dict, cap_dir: str) -> None:
 def phase_pull(cfg: dict, cap_dir: str) -> None:
     """The capture for the host, one `{"file", "b64"}` line per file: the
     broker replies and digests.txt. The host checks each name and writes
-    the bytes to a file; it never prints them."""
+    the bytes to a file; it never prints them. A file it cannot read fails
+    the phase (exit 1), so the host takes nothing as the capture."""
     replies = os.path.join(cap_dir, "replies")
     names = ["digests.txt"] + (
         [f"replies/{n}" for n in sorted(os.listdir(replies))] if os.path.isdir(replies) else [])
     for name in names:
-        try:
-            with open(os.path.join(cap_dir, name), "rb") as f:
-                data = f.read()
-        except OSError:
-            continue
+        with open(os.path.join(cap_dir, name), "rb") as f:
+            data = f.read()
         print(json.dumps({"file": name, "b64": base64.b64encode(data).decode("ascii")}),
               flush=True)
 

@@ -26,7 +26,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 import { parseReports, type Report } from "./judge.mts";
-import { isMain, judgeCapture, writeReport } from "./report.mts";
+import { abortLine, isMain, judgeCapture, writeReport } from "./report.mts";
 import { keyDigest } from "./root.mts";
 import { httpWord, type Source } from "./table.mts";
 
@@ -115,6 +115,13 @@ export function parsePull(lines: readonly string[]): { files: Map<string, Buffer
   return { files, dropped };
 }
 
+/** Write parsePull's files under `dest`: each new (flag wx, so an existing
+ * file is never overwritten), mode 0600. */
+export function writePulled(dest: string, files: ReadonlyMap<string, Buffer>): void {
+  mkdirSync(join(dest, "replies"), { recursive: true, mode: 0o700 });
+  for (const [name, data] of files) writeFileSync(join(dest, name), data, { mode: 0o600, flag: "wx" });
+}
+
 /** A guest phase's own status lines (no row owns them), split off its
  * reports: done, exception_<class>, or incomplete (the guest died or was
  * cut off). */
@@ -123,8 +130,9 @@ export function phaseStatus(reports: readonly Report[], phase: string):
   const own = new Set(["phase_done", "guest_exception", "phase"]);
   const get = (p: string) => reports.find((r) => r.probe === p)?.outcome;
   const exc = get("guest_exception");
-  const status = exc !== undefined ? `exception_${exc}` : get("phase_done") === phase ? "done"
-    : "incomplete";
+  // The guest's class name crosses only as a closed word.
+  const status = exc !== undefined ? `exception_${WORD.test(exc) ? exc : "other"}`
+    : get("phase_done") === phase ? "done" : "incomplete";
   return { status, reports: reports.filter((r) => !own.has(r.probe)) };
 }
 
@@ -165,12 +173,14 @@ export function runCallsWord(a: Summary | null, b: Summary | null): string {
 
 // --- transports ---------------------------------------------------------------------
 
-function admin(method: string, path: string, body?: Json, timeoutMs = 150_000):
-    Promise<{ status: number; reply: Json }> {
+/** One admin request over `socketPath`: status 0 and an empty reply when no
+ * whole HTTP answer came. */
+export function adminAt(socketPath: string, method: string, path: string, body?: Json,
+                        timeoutMs = 150_000): Promise<{ status: number; reply: Json }> {
   return new Promise((done) => {
     const data = body === undefined ? undefined : JSON.stringify(body);
     const req = request({
-      socketPath: ADMIN_SOCK, method, path, timeout: timeoutMs,
+      socketPath, method, path, timeout: timeoutMs,
       headers: data === undefined ? {} : { "Content-Type": "application/json" },
     }, (res) => {
       const chunks: Buffer[] = [];
@@ -185,12 +195,19 @@ function admin(method: string, path: string, body?: Json, timeoutMs = 150_000):
         const ok = typeof reply === "object" && reply !== null && !Array.isArray(reply);
         done({ status: res.statusCode ?? 0, reply: ok ? reply as Json : {} });
       });
+      // A reply cut off before its end is no answer (the first settle wins).
+      res.on("close", () => {
+        if (!res.complete) done({ status: 0, reply: {} });
+      });
     });
     req.on("timeout", () => req.destroy());
     req.on("error", () => done({ status: 0, reply: {} }));
     req.end(data);
   });
 }
+
+const admin = (method: string, path: string, body?: Json, timeoutMs?: number) =>
+  adminAt(ADMIN_SOCK, method, path, body, timeoutMs);
 
 /** Status 0 and no body when no HTTP answer came. */
 async function http(url: string, init: RequestInit = {}, timeoutMs = 30_000):
@@ -258,8 +275,7 @@ class Guest {
     // The phase's own status line is a report, not a file: not counted.
     const { files, dropped } = parsePull(lines(stdout).filter((l) => !l.includes('"probe"')));
     if (files.size === 0) return null;
-    mkdirSync(join(dest, "replies"), { recursive: true, mode: 0o700 });
-    for (const [name, data] of files) writeFileSync(join(dest, name), data, { mode: 0o600, flag: "wx" });
+    writePulled(dest, files);
     return dropped;
   }
 
@@ -366,6 +382,8 @@ async function main(): Promise<number> {
     return 2;
   }
   const cap = resolve(values.out);
+  // The parent may not exist yet; the capture dir itself must be new.
+  mkdirSync(dirname(cap), { recursive: true, mode: 0o700 });
   mkdirSync(cap, { mode: 0o700 });
   chmodSync(cap, 0o700);
 
@@ -450,7 +468,8 @@ async function main(): Promise<number> {
     } catch {
       have = new Set();
     }
-    if (pullDropped !== null && have.size > 0) {
+    // A pull that dropped a line is not the whole capture.
+    if (pullDropped === 0 && have.size > 0) {
       const want = [markerEnv, markerFile].map((m) => keyDigest(Buffer.from(m)));
       observe("host", { k_digest_scan: "pulled",
                         c_k_digest_marker: want.every((w) => have.has(w)) ? "found" : "missing" });
@@ -504,7 +523,7 @@ if (isMain(import.meta.filename)) {
     process.exitCode = code;
   }, (e: unknown) => {
     // A crash is "aborted" (2), never read as FAIL (1).
-    console.error(`aborted: ${e instanceof Error ? e.name : "error"}`);
+    console.error(abortLine(e));
     process.exitCode = 2;
   });
 }

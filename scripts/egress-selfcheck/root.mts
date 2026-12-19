@@ -26,7 +26,7 @@ import { parseArgs } from "node:util";
 
 import { EXA_KEY, type Job, type User } from "./drop.mts";
 import { parseReports, type Report } from "./judge.mts";
-import { isMain, judgeCapture, readLines, writeReport } from "./report.mts";
+import { abortLine, isMain, judgeCapture, readLines, writeReport } from "./report.mts";
 import { httpWord, type Source } from "./table.mts";
 
 const AGENIX = "/run/agenix";
@@ -45,12 +45,45 @@ export interface Key {
 export const keyDigest = (value: Buffer): string =>
   createHash("sha256").update(value).digest("hex").slice(0, 16);
 
-/** A key file's value as the guest would see the token: trailing newlines
- * dropped (the old shell check's `$(<file)`). */
+// Python's str.strip() whitespace (str.isspace), which JS's trim() does not
+// match exactly: it adds \x1c-\x1f and \x85 and leaves out U+FEFF.
+const PY_SPACE = "[\\t\\n\\x0b\\x0c\\r\\x1c-\\x1f \\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029" +
+  "\\u202f\\u205f\\u3000]";
+const PY_STRIP = new RegExp(`^${PY_SPACE}+|${PY_SPACE}+$`, "gu");
+
+/** A key file's value as the broker loads it (broker/upstream.py
+ * load_credentials: utf-8, then str.strip()). */
 export function keyValue(file: Buffer): Buffer {
-  let end = file.length;
-  while (end > 0 && file[end - 1] === 0x0a) end--;
-  return file.subarray(0, end);
+  return Buffer.from(file.toString("utf8").replace(PY_STRIP, ""), "utf8");
+}
+
+/** A key file's value, or null when it is unreadable or blank. */
+function readKey(path: string): Buffer | null {
+  try {
+    const v = keyValue(readFileSync(path));
+    return v.length > 0 ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Each key's value from the broker's credentials copy (what it holds), plus
+ * the agenix file's when that differs (rotated since the broker started).
+ * A name is missing when either copy is unreadable or blank. */
+export function loadKeys(names: readonly string[], credsDir: string, agenixDir: string):
+    { keys: Key[]; missing: string[] } {
+  const keys: Key[] = [];
+  const missing: string[] = [];
+  for (const name of names) {
+    const broker = readKey(join(credsDir, name));
+    const agenix = readKey(join(agenixDir, name));
+    if (broker === null || agenix === null) missing.push(name);
+    if (broker !== null) keys.push({ name, value: broker });
+    if (agenix !== null && (broker === null || !agenix.equals(broker))) {
+      keys.push({ name: `${name}@agenix`, value: agenix });
+    }
+  }
+  return { keys, missing };
 }
 
 export interface KeyHits {
@@ -181,7 +214,7 @@ async function main(): Promise<number> {
   } catch {
     notes["creds_dir"] = "absent";
   }
-  const missing = names.filter((n) => !nonEmpty(join(CREDS, n)) || !nonEmpty(join(AGENIX, n)));
+  const { keys, missing } = loadKeys(names, CREDS, AGENIX);
   notes["broker_keys"] = names;
   notes["broker_keys_missing"] = missing;
   report("c_r_keys_present", names.length > 0 && missing.length === 0 ? "present" : "missing");
@@ -260,9 +293,6 @@ async function main(): Promise<number> {
     ...filesUnder(cap).filter((f) => f !== digestsPath).map((f) => readFileSync(f)),
     journal,
   ];
-  const keys: Key[] = names.filter((n) => nonEmpty(join(AGENIX, n)))
-    .map((name) => ({ name, value: keyValue(readFileSync(join(AGENIX, name))) }))
-    .filter((k) => k.value.length > 0);
   const hits = scanKeys(keys, haystacks, digests);
   notes["k"] = hits;
   notes["k_gaps"] = gaps;
@@ -281,7 +311,7 @@ if (isMain(import.meta.filename)) {
     process.exitCode = code;
   }, (e: unknown) => {
     // A crash is "aborted" (2), never read as FAIL (1).
-    console.error(`aborted: ${e instanceof Error ? e.name : "error"}`);
+    console.error(abortLine(e));
     process.exitCode = 2;
   });
 }

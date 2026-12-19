@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
-import { judgeCapture } from "./report.mts";
+import { abortLine, judgeCapture } from "./report.mts";
 
 const line = (source: string, probe: string, outcome: string): string =>
   JSON.stringify({ source, probe, outcome });
@@ -24,4 +28,22 @@ test("a capture is admitted by ownership and judged per row", () => {
 
 test("an empty capture is inconclusive, not a pass", () => {
   assert.equal(judgeCapture([]).code, 3);
+});
+
+test("an entrypoint run through a symlinked path still runs", () => {
+  const dir = mkdtempSync(join(tmpdir(), "selfcheck-link-"));
+  const link = join(dir, "selfcheck");
+  symlinkSync(import.meta.dirname, link);
+  // No capture argument: main prints usage and exits 2, not a silent 0.
+  const r = spawnSync(process.execPath, [join(link, "report.mts")], { encoding: "utf8" });
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /usage/);
+});
+
+test("a crash prints the error's class and errno code, never its message", () => {
+  const e = Object.assign(new Error("ENOENT: no such file, mkdir '/home/x/secret'"),
+                          { code: "ENOENT" });
+  assert.equal(abortLine(e), "aborted: Error ENOENT");
+  assert.equal(abortLine(Object.assign(new Error("m"), { code: "not a code" })), "aborted: Error");
+  assert.equal(abortLine("thrown string"), "aborted: error");
 });

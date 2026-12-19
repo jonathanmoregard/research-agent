@@ -4,7 +4,7 @@
   "type": "module",
   "description": "Type-check and test tooling for the egress self-check. No runtime dependencies.",
   "engines": {
-    "node": ">=22"
+    "node": ">=22.18"
   },
   "scripts": {
     "check": "tsc -p .",

@@ -34,7 +34,8 @@ has node and adding it would widen the system under check. Checks, from this
 directory: `npm ci --ignore-scripts`, then `npm run check` (strict tsc) and
 `npm test` (node --test); CI runs all three. `package.json` holds dev-only
 tooling (`typescript`, `@types/node`, pinned by `package-lock.json`); running
-the self-check needs only `node`.
+the self-check needs only `node` 22.18 or later (it runs `.mts` files
+directly).
 
 Each source sets only its own rows, as `source` in the table says. A line for
 another source's row is dropped, and so is a repeat (the first outcome of a
@@ -42,8 +43,11 @@ probe wins); `notes.guest_lines_dropped` counts both, per guest.
 
 The broker's key names are its systemd credentials
 (`/run/credentials/research-broker.service`), which only root can list, so
-there is no copy of the list to keep in step: `root.mts` reads the names
-there and the values from `/run/agenix`.
+there is no copy of the list to keep in step. `root.mts` reads the names and
+the values there, from the copy the broker holds, and normalizes them the
+way the broker loads them (utf-8, then Python's `str.strip()`). It also
+scans the `/run/agenix` file when its value differs (rotated since the
+broker started). A key that is blank in either place counts as missing.
 
 Evidence only flows to the more-trusted side: the guest prints NDJSON
 `{"probe", "outcome"}` lines (a closed word) and `{"count", "n"}` lines (an

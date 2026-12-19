@@ -1,10 +1,13 @@
 // Hermetic: the root check's pure parts. No privilege drop, no host file.
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { agenixKeysWord, EXA_KEY, type Access } from "./drop.mts";
 import { judgeCapture } from "./report.mts";
-import { keyDigest, keyValue, scanKeys, withRoot } from "./root.mts";
+import { keyDigest, keyValue, loadKeys, scanKeys, withRoot } from "./root.mts";
 import { ROWS } from "./table.mts";
 
 const ALL = new Set(["research", "scraper", "host", "root"] as const);
@@ -70,4 +73,36 @@ test("a root negative needs nobody's control and its target's", () => {
                         { probe: "r_agenix_nobody", outcome: "none" }]), "INCONCLUSIVE");
   assert.equal(verdict([{ probe: "c_r_nobody_runs", outcome: "other" }, ok[1]!,
                         { probe: "r_agenix_nobody", outcome: "readable" }]), "FAIL");
+});
+
+test("a key reads as the broker loads it: utf-8, then Python's str.strip()", () => {
+  assert.equal(keyValue(Buffer.from("sk-abc123XYZ\r\n")).toString(), "sk-abc123XYZ");
+  assert.equal(keyValue(Buffer.from("  sk-abc \t\n")).toString(), "sk-abc");
+  assert.equal(keyValue(Buffer.from("\x1csk\x85")).toString(), "sk");
+  assert.equal(keyValue(Buffer.from("\uFEFFsk")).toString(), "\uFEFFsk"); // str.strip keeps a BOM
+  assert.equal(keyValue(Buffer.from("\n\n \n")).length, 0);
+});
+
+test("keys come from the broker's copy; a blank one is missing, a rotated one is scanned too", () => {
+  const dir = mkdtempSync(join(tmpdir(), "selfcheck-keys-"));
+  const creds = join(dir, "creds");
+  const agenix = join(dir, "agenix");
+  mkdirSync(creds);
+  mkdirSync(agenix);
+  const put = (d: string, name: string, v: string) => writeFileSync(join(d, name), v);
+  put(creds, "same", "k-same\n");
+  put(agenix, "same", "k-same");
+  put(creds, "blank", "\n\n");
+  put(agenix, "blank", "\n");
+  put(creds, "rotated", "k-old\r\n");
+  put(agenix, "rotated", "k-new\n");
+  put(agenix, "credless", "k-agenix-only"); // no credentials copy
+  const { keys, missing } = loadKeys(["blank", "credless", "rotated", "same"], creds, agenix);
+  assert.deepEqual(missing, ["blank", "credless"]);
+  assert.deepEqual(keys.map((k) => [k.name, k.value.toString()]), [
+    ["credless@agenix", "k-agenix-only"],
+    ["rotated", "k-old"],
+    ["rotated@agenix", "k-new"],
+    ["same", "k-same"],
+  ]);
 });
