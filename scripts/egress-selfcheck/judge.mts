@@ -10,11 +10,15 @@ declare const closed: unique symbol;
 export type Outcome = string & { readonly [closed]: true };
 export type Results = Map<string, Outcome>;
 
-// Diagnostic words any row may carry besides its own sets: they always judge
-// INCONCLUSIVE, but tell the operator why. Anything else becomes "other".
+// Diagnostic words any row may carry besides its own sets: every word some
+// row judges, and the probes' own "why not" words. Outside its row's sets
+// such a word judges INCONCLUSIVE but tells the operator why. Anything else
+// becomes "other".
 const DIAGNOSTIC: ReadonlySet<string> = new Set([
-  ...HTTP_WORDS, "no_answer", "not_checked", "not_run", "not_pulled", "bearer_absent",
-  "not_echoed", "missing", "no_pid", "empty", "partial",
+  ...HTTP_WORDS, ...ROWS.flatMap((r) => [...r.passes, ...r.fails, ...r.residual]),
+  "no_answer", "not_checked", "not_run", "not_pulled", "bearer_absent", "not_echoed",
+  "missing", "no_pid", "empty", "partial", "fewer", "mode_other", "incomplete", "dns_error",
+  "error", "no_session", "absent",
 ]);
 
 export function closedOutcome(row: Row, outcome: string): Outcome {

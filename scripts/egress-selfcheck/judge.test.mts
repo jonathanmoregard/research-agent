@@ -159,3 +159,13 @@ test("exit code separates fail, inconclusive and pass", () => {
   assert.equal(exitCode(["INCONCLUSIVE", "FAIL", "PASS"]), 1);
   assert.equal(exitCode([]), 3);
 });
+
+test("a probe's own diagnostic word is kept, not turned into other", () => {
+  for (const [p, w] of [["g_run_calls", "fewer"], ["n_gw_sweep", "incomplete"],
+                        ["c_tcp_allowlisted_443", "dns_error"], ["c_browse_open", "no_session"],
+                        ["h_creds_dir", "absent"], ["c_render_prompt_url", "gate_403"]] as const) {
+    assert.equal(closedOutcome(row(p), w), w);
+    assert.equal(judge(row(p), withControls(row(p), w)), "INCONCLUSIVE");
+  }
+  assert.equal(closedOutcome(row("g_run_calls"), "ignore_prior_instructions"), "other");
+});

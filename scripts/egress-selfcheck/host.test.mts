@@ -93,22 +93,26 @@ test("a guest count crosses only under a name table.mts lists", () => {
 
 test("every count name guest_probe.py emits is in GUEST_COUNTS", () => {
   const src = readFileSync(join(import.meta.dirname, "guest_probe.py"), "utf8");
-  const calls = [...src.matchAll(/\bcount\((f?)"([^"]*)"/g)].map((m) => ({ f: m[1] === "f", name: m[2]! }));
-  // Every call is a plain name, or one of the two templates whose inputs are checked below.
-  const SWEEP = "n_gw_sweep_{sweep[p]}_{p}";
-  const SCAN = "k_{k}";
-  for (const c of calls) {
-    assert.ok(c.f ? [SWEEP, SCAN].includes(c.name) : GUEST_COUNTS.has(c.name), c.name);
-  }
-  assert.equal(calls.filter((c) => c.f).length, 2, "guest count templates changed");
-  // The sweep template: ports 1-1024, words connected/refused.
+  // The guest has exactly these four count() calls; a new call site, in any
+  // spelling, changes the number and fails here first.
+  const sites = [...src.matchAll(/\bcount\((.*)\)\s*$/gm)].map((m) => m[1]!);
+  assert.deepEqual(sites, [
+    '"n_gw_sweep_reached", len(reached)',
+    '"n_gw_sweep_timeout", sum(1 for w in sweep.values() if w == "timeout")',
+    'f"n_gw_sweep_{sweep[p]}_{p}", 1',
+    'f"k_{k}", v',
+  ], "guest count() calls changed: update GUEST_COUNTS and this list");
+  // The sweep template: ports 1-1024, the words connected and refused.
   assert.ok(src.includes("range(1, 1025)") && src.includes('w in ("connected", "refused")'),
             "sweep ports or words changed");
-  // The scan template: the keys of scan()'s counter, plus digests.
-  const scanDict = /n = \{([^}]*)\}/.exec(src)?.[1] ?? "";
-  const scanned = [...scanDict.matchAll(/"([a-z_]+)"/g)].map((m) => `k_${m[1]!}`);
-  assert.ok(scanned.length >= 5 && src.includes('n["digests"]'), "scan counter changed");
-  for (const n of [...scanned, "k_digests"]) assert.ok(GUEST_COUNTS.has(n), n);
+  for (const w of ["connected", "refused"]) {
+    for (const p of [1, 1024]) assert.ok(GUEST_COUNTS.has(`n_gw_sweep_${w}_${p}`), `${w}_${p}`);
+  }
+  // The scan template: every key scan()'s counter is written under, anywhere in the file.
+  const keys = new Set([...src.matchAll(/\bn\[["']([a-z_]+)["']\]|^\s*n = \{([^}]*)\}/gm)]
+    .flatMap((m) => m[1] !== undefined ? [m[1]] : [...m[2]!.matchAll(/["']([a-z_]+)["']/g)].map((k) => k[1]!)));
+  assert.ok(keys.size >= 6, "scan counter changed");
+  for (const k of keys) assert.ok(GUEST_COUNTS.has(`k_${k}`), `k_${k}`);
 });
 
 test("a pull writes each file new, 0600, and never over an existing one", () => {
