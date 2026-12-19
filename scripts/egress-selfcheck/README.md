@@ -19,14 +19,19 @@ It checks four invariants:
 Every negative probe has a positive control (the name resolves, the broker
 answers, the token authenticates, the ledgered URL renders). A negative whose
 control did not pass is INCONCLUSIVE, never PASS; a bypass is FAIL whatever
-the controls say (`verdicts.py`, pinned by
-`tests/test_egress_selfcheck_verdicts.py`). A probe whose target is not there
+the controls say. A probe whose target is not there
 (a missing key file, socket or bearer; a capture that was not pulled) is
 INCONCLUSIVE, never PASS.
 
-Each source sets only its own rows: the scraper guest `s_*` and `c_s_*`, the
-host `h_*`, `c_h_*` and the rows it derives (`k_digest_scan`,
-`c_k_digest_marker`, `g_run_calls`), the research guest the rest. A line for
+The rules are TypeScript: `table.mts` is the one list of rows (probe, owning
+position, controls, closed outcomes), `judge.mts` admits and judges, and
+`report.mts` judges a capture. `host_probe.py` writes its observations to
+`<cap>/observations.ndjson` and runs `node report.mts <cap>`, which writes
+`results.json` and prints the table. Tests: `node --test
+scripts/egress-selfcheck/*.test.mts` (CI runs them). The guests and the root
+check are still Python and bash; porting them is the next step.
+
+Each source sets only its own rows, as `source` in the table says. A line for
 another source's row is dropped, and so is a repeat (the first outcome of a
 probe wins); `notes.guest_lines_dropped` counts both, per guest.
 

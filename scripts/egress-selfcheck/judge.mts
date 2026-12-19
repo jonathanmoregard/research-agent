@@ -9,7 +9,8 @@ export type Results = Map<string, string>;
 // Diagnostic words any row may carry besides its own sets: they always judge
 // INCONCLUSIVE, but tell the operator why. Anything else becomes "other".
 const DIAGNOSTIC: ReadonlySet<string> = new Set([
-  ...HTTP_WORDS, "no_answer", "not_checked", "bearer_absent", "not_echoed",
+  ...HTTP_WORDS, "no_answer", "not_checked", "not_run", "not_pulled", "bearer_absent",
+  "not_echoed",
 ]);
 
 export function closedOutcome(row: Row, outcome: string): string {
@@ -91,19 +92,4 @@ export function exitCode(verdicts: readonly Verdict[]): 0 | 1 | 3 {
 
 export function judgeAll(results: Results): { row: Row; verdict: Verdict }[] {
   return ROWS.map((row) => ({ row, verdict: judge(row, results) }));
-}
-
-// The one key the operator may read by design (the MCP's host-side fast path).
-export const EXA_KEY = "exa-api-key";
-export type KeyAccess = "readable" | "denied" | "missing" | "unknown";
-
-/** Outcome of h_agenix_broker_keys. A readable key other than exa is a bypass
- * whatever else is true; otherwise every key must have been checked. */
-export function agenixKeysWord(access: ReadonlyMap<string, KeyAccess>): string {
-  const readable = [...access].filter(([, a]) => a === "readable").map(([k]) => k);
-  if (readable.some((k) => k !== EXA_KEY)) return "more";
-  if (access.size === 0 || [...access.values()].some((a) => a !== "readable" && a !== "denied")) {
-    return "not_checked";
-  }
-  return readable.length > 0 ? "exa_only" : "none";
 }

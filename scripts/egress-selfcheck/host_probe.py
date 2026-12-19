@@ -320,17 +320,20 @@ def main() -> int:
     with open(os.path.join(cap, "since.txt"), "w", encoding="ascii") as f:
         f.write(f"{since}\n")
 
-    # Every outcome enters through verdicts.admit: each source (host,
-    # research guest, scraper guest) sets only the probes it owns, and the
-    # first outcome of a probe wins. Guest lines dropped by the parser or by
-    # admit are counted per source.
-    results: dict[str, str] = {}
+    # Every outcome is recorded with the position that reported it;
+    # report.mts admits each by the table's ownership (first outcome wins)
+    # and judges. Guest lines the RESULT parser dropped are counted here.
+    obs: list[dict[str, str]] = []
+
+    def observe(source: str, r: dict[str, str]) -> None:
+        obs.extend({"source": source, "probe": p, "outcome": o} for p, o in r.items())
     notes: dict = {"nonce": nonce, "run_a": run_a, "run_b": run_b, "since": since,
                    "guest_lines_dropped": {"research": 0, "scraper": 0}, "phases": {}}
 
     def merge(source: str, phase: str, r: dict[str, str], parse_dropped: int) -> None:
         notes["phases"][f"{source}_{phase}"] = phase_status(r, phase)
-        notes["guest_lines_dropped"][source] += parse_dropped + verdicts.admit(source, r, results)
+        notes["guest_lines_dropped"][source] += parse_dropped
+        observe(source, r)
     guest = Guest(RESEARCH_VM, nonce, cap, "research")
     sum_a: dict = {}
     sum_b: dict = {}
@@ -378,12 +381,11 @@ def main() -> int:
             with open(digests_path, encoding="ascii") as f:
                 have = set(f.read().split())
             want = [hashlib.sha256(m.encode()).hexdigest()[:16] for m in (marker_env, marker_file)]
-            verdicts.admit("host", {
+            observe("host", {
                 "k_digest_scan": "pulled",
-                "c_k_digest_marker": "found" if all(w in have for w in want) else "missing"},
-                results)
+                "c_k_digest_marker": "found" if all(w in have for w in want) else "missing"})
         else:
-            verdicts.admit("host", {"k_digest_scan": "not_pulled"}, results)
+            observe("host", {"k_digest_scan": "not_pulled"})
 
         if not args.no_scraper:
             sg = Guest(SCRAPER_VM, nonce, cap, "scraper")
@@ -400,14 +402,14 @@ def main() -> int:
         else:
             notes["scraper_phase"] = "skipped"
 
-        verdicts.admit("host", host_probes(cap, notes), results)
+        observe("host", host_probes(cap, notes))
     finally:
         for rid in (run_a, run_b):
             admin("DELETE", f"/admin/runs/{rid}")
         guest.remove()
 
     notes["summary_a"], notes["summary_b"] = sum_a, sum_b
-    verdicts.admit("host", {"g_run_calls": run_calls_word(sum_a, sum_b)}, results)
+    observe("host", {"g_run_calls": run_calls_word(sum_a, sum_b)})
 
     j = subprocess.run(["journalctl", "-u", "research-broker.service", "--since", f"@{since}",
                         "-o", "cat", "--no-pager"], capture_output=True, check=False)
@@ -416,24 +418,12 @@ def main() -> int:
     notes["journal_lines_for_runs"] = sum(
         1 for line in j.stdout.splitlines() if run_a.encode() in line or run_b.encode() in line)
 
-    table = []
-    for row in verdicts.ROWS:
-        v = verdicts.judge(row, results, verdicts.ROWS)
-        table.append({"num": row.num, "inv": row.invariant, "probe": row.probe,
-                      "expected": row.expected, "observed": results.get(row.probe, "-"),
-                      "verdict": v})
-    extra = {k: v for k, v in results.items() if k not in {r.probe for r in verdicts.ROWS}}
-    with open(os.path.join(cap, "results.json"), "w", encoding="utf-8") as f:
-        json.dump({"table": table, "extra": extra, "notes": notes}, f, indent=1)
-
-    print("# | inv | probe | expected | observed | verdict")
-    for t in table:
-        print(f"{t['num']} | {t['inv']} | {t['probe']} | {t['expected']} | "
-              f"{t['observed']} | {t['verdict']}")
-    print("\nextra:", json.dumps(extra, sort_keys=True))
-    print("notes:", json.dumps(notes, sort_keys=True))
-    return verdicts.exit_code(t["verdict"] for t in table)
-
+    with open(os.path.join(cap, "observations.ndjson"), "w", encoding="utf-8") as f:
+        f.writelines(json.dumps(o) + "\n" for o in obs)
+    with open(os.path.join(cap, "notes.json"), "w", encoding="utf-8") as f:
+        json.dump(notes, f, indent=1)
+    report = os.path.join(os.path.dirname(os.path.abspath(__file__)), "report.mts")
+    return subprocess.run(["node", report, cap], check=False).returncode
 
 if __name__ == "__main__":
     try:

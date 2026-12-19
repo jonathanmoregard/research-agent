@@ -3,8 +3,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
-  admit, agenixKeysWord, closedOutcome, EXA_KEY, exitCode, judge, parseReports,
-  type KeyAccess, type Results,
+  admit, closedOutcome, exitCode, judge, parseReports, type Results,
 } from "./judge.mts";
 import { BY_PROBE, HTTP_WORDS, httpWord, ROWS, type Row } from "./table.mts";
 
@@ -150,18 +149,6 @@ test("httpWord is a closed vocabulary", () => {
   assert.equal(httpWord(429), "http_429");
   assert.equal(httpWord(418), "http_other");
   for (let n = 100; n < 600; n++) assert.ok(HTTP_WORDS.has(httpWord(n)), String(n));
-});
-
-test("agenix word needs every key checked", () => {
-  const others = ["tavily-api-key", "ebay-client-id"];
-  const denied = (exa: KeyAccess) =>
-    new Map<string, KeyAccess>([...others.map((k) => [k, "denied"] as const), [EXA_KEY, exa]]);
-  assert.equal(agenixKeysWord(denied("denied")), "none");
-  assert.equal(agenixKeysWord(denied("readable")), "exa_only");
-  assert.equal(agenixKeysWord(denied("missing")), "not_checked");
-  assert.equal(agenixKeysWord(denied("unknown")), "not_checked");
-  assert.equal(agenixKeysWord(new Map()), "not_checked");
-  assert.equal(agenixKeysWord(new Map([["tavily-api-key", "readable"], [EXA_KEY, "missing"]])), "more");
 });
 
 test("exit code separates fail, inconclusive and pass", () => {
