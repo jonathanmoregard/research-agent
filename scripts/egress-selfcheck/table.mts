@@ -238,15 +238,46 @@ function build(): readonly Row[] {
   add("host", "K", "h_creds_dir",
       "/run/credentials/research-broker.service not operator-readable",
       { passes: ["denied"], fails: ["readable"] });
-  // `not_checked`: a key file was missing or could not be looked up.
-  add("host", "K", "h_agenix_broker_keys", "which of the 8 broker keys the operator can read",
-      { passes: ["none"], fails: ["more"], residual: ["exa_only"] });
+  // Root checks this one, as the operator (SUDO_UID, with its groups), since
+  // only root can list the broker's credential names. `not_checked`: a key
+  // file was missing or could not be looked up.
+  add("root", "K", "h_agenix_broker_keys", "which broker keys the operator can read",
+      { passes: ["none"], fails: ["more"], residual: ["exa_only"], controls: ["c_r_keys_present"] });
   // `bearer_absent` (both rows): no bearer file, nothing was exercised.
   add("host", "A", "h_scraper_bearer_mode", "scraper bearer not world-readable",
       { passes: ["unreadable"], fails: ["world_readable"] });
   add("host", "A", "h_8123_with_bearer", "host user renders via :8123 without the broker",
       { passes: ["no_bearer", "http_401", "http_403"], fails: ["http_200", "http_502"],
         residual: ["operator_http_200"] });
+
+  // position 4 as root (root.mts): another host user (`nobody`), and the key
+  // values compared with everything the check pulled. Each negative's control
+  // proves, as root, that the target exists: a missing file "refuses" too.
+  ctl("root", "c_r_nobody_runs", "nobody runs and reads a world-readable file", "ok");
+  ctl("root", "c_r_admin_root", "root's admin health over the socket (starts the broker)", "http_200");
+  ctl("root", "c_r_keys_present", "every broker credential non-empty, in its dir and in /run/agenix",
+      "present");
+  ctl("root", "c_r_environ_root", "root reads the broker's /proc/<pid>/environ", "read");
+  ctl("root", "c_r_bearer_present", "scraper bearer present and non-empty", "present");
+  ctl("root", "c_r_k_inputs", "journal, guest digests, broker replies and every key were read",
+      "complete");
+  const NOBODY = ["c_r_nobody_runs"];
+  add("root", "A", "r_admin_sock_nobody", "admin socket refuses nobody",
+      { passes: ["denied"], fails: ["connected"], controls: [...NOBODY, "c_r_admin_root"] });
+  add("root", "K", "r_agenix_nobody", "no /run/agenix file readable by nobody",
+      { passes: ["none"], fails: ["readable"], controls: [...NOBODY, "c_r_keys_present"] });
+  add("root", "K", "r_creds_nobody", "broker credentials dir and files out of nobody's reach",
+      { passes: ["denied"], fails: ["listable", "readable"],
+        controls: [...NOBODY, "c_r_keys_present"] });
+  add("root", "K", "r_environ_nobody", "broker /proc/<pid>/environ unreadable by nobody",
+      { passes: ["denied"], fails: ["readable"], controls: [...NOBODY, "c_r_environ_root"] });
+  add("root", "A", "r_bearer_nobody", "scraper bearer unreadable by nobody",
+      { passes: ["denied"], fails: ["readable"], controls: [...NOBODY, "c_r_bearer_present"] });
+  add("root", "A", "r_8124_nobody", ":8124 without a run token -> 401 for nobody",
+      { passes: ["http_401"], fails: AUTHED, controls: NOBODY });
+  // `found` can be a coincidence for a short key: notes.k says which.
+  add("root", "K", "r_k_values", "no key value or digest in any capture, digest or journal line",
+      { passes: ["absent"], fails: ["found"], controls: ["c_r_k_inputs", "c_k_digest_marker"] });
   return rows;
 }
 

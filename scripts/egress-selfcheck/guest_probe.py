@@ -11,7 +11,7 @@ Oracle rule (plan: evidence flows only to the more-trusted side):
   * every broker reply body is saved under the capture dir, and the K scan
     writes truncated sha256 digests of tokens found in process environments
     and files there; host_probe.py pulls the dir to the host, where root
-    compares them with the real key values (root_check.sh). No key value or
+    compares them with the real key values (root.mts). No key value or
     key pattern ever enters this VM.
 
 Network targets are fixed here: the SLIRP gateway and resolver, fec0::2,

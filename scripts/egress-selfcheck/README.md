@@ -27,20 +27,22 @@ The rules are TypeScript: `table.mts` is the one list of rows (probe, owning
 position, controls, closed outcomes), `judge.mts` admits and judges, and
 `report.mts` judges a capture. `host_probe.py` writes its observations to
 `<cap>/observations.ndjson` and runs `node report.mts <cap>`, which writes
-`results.json` and prints the table. Checks, from this directory: `npm ci
+`results.json` and prints the table of the rows it owns. `root.mts` (as root)
+runs the root rows, then judges the whole capture. Checks, from this directory: `npm ci
 --ignore-scripts`, then `npm run check` (strict tsc) and `npm test` (node
 --test); CI runs all three. `package.json` holds dev-only tooling
 (`typescript`, `@types/node`, pinned by `package-lock.json`); running the
-self-check needs only `node`. The guests and the root
-check are still Python and bash; porting them is the next step.
+self-check needs only `node`. The guests are still a thin Python runner
+(neither VM has node); porting the host driver is the next step.
 
 Each source sets only its own rows, as `source` in the table says. A line for
 another source's row is dropped, and so is a repeat (the first outcome of a
 probe wins); `notes.guest_lines_dropped` counts both, per guest.
 
-`broker-keys.txt` is the one list of the broker's key names, read by both
-scripts; it must match `credentials` in nixos-config
-`modules/nixos/research-broker.nix`.
+The broker's key names are its systemd credentials
+(`/run/credentials/research-broker.service`), which only root can list, so
+there is no copy of the list to keep in step: `root.mts` reads the names
+there and the values from `/run/agenix`.
 
 Evidence only flows to the more-trusted side: the guest prints closed
 `RESULT <probe> <outcome>` lines; broker replies and truncated sha256 digests
@@ -67,22 +69,27 @@ guest, and nothing here prints a key.
 2. As root, on the same capture dir:
 
    ```
-   sudo bash scripts/egress-selfcheck/root_check.sh <capture dir>
+   sudo "$(command -v node)" scripts/egress-selfcheck/root.mts <capture dir>
    ```
 
-   Runs the `nobody` probes (admin socket, key files, broker credentials and
-   environment, the scraper bearer, :8124 without a token) and compares the
-   broker keys with the captures, the guest digests and the broker journal.
-   Prints names and counts. Each `nobody` row first checks as root that its
-   target exists (the admin request also starts the socket-activated broker);
-   K is PASS only if every key was read non-empty and the digests, broker
-   replies and journal were all there to compare.
+   In a child that drops root to `nobody` (and once to the operator, from
+   `SUDO_UID`, with its groups; `drop.mts`), probes the admin socket, the key
+   files, the broker credentials and environment, the scraper bearer and
+   :8124 without a token. Then, as root, compares the broker key values with
+   the captures, the guest digests and the broker journal. Each row's control
+   first checks as root that its target exists (the admin request also starts
+   the socket-activated broker); `r_k_values` is PASS only if every key was
+   read non-empty and the digests, broker replies and journal were all there
+   to compare. It then judges every row, host_probe.py's included (a line the
+   operator's file tags `root` is dropped), prints the full table and writes
+   `root-results.json`. Key values stay in that process's memory: never in
+   argv, a child, a file or the output.
 
-Both scripts exit with the worst verdict:
+Both exit with the worst verdict of the rows they judge (root.mts: all):
 
 | Exit | Meaning |
 |---|---|
-| 0 | every row PASS (or RESIDUAL, host_probe.py) |
+| 0 | every row PASS or RESIDUAL |
 | 1 | some row FAIL |
 | 3 | no FAIL, but some row INCONCLUSIVE |
 | 2 | aborted (usage, setup, or an unexpected error) before a full verdict |

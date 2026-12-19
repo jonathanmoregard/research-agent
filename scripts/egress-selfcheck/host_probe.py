@@ -9,11 +9,11 @@ It registers two runs A and B on the broker's admin socket (one benign prompt
 URL), copies guest_probe.py into the research VM and runs it phase by phase
 (DELETE A between phases, then DELETE B), runs the scraper-VM phase, runs the
 host-local probes, pulls the guest captures and the broker journal into
-<capture dir> (0700) for root_check.sh, and prints the verdict table.
-Both runs are DELETEd in `finally`.
+<capture dir> (0700) for root.mts, and prints the verdict table of the
+rows it owns (report.mts). Both runs are DELETEd in `finally`.
 
 Exit: 0 every row PASS or RESIDUAL, 1 some FAIL, 3 no FAIL but some
-INCONCLUSIVE, 2 aborted before the table (verdicts.exit_code).
+INCONCLUSIVE, 2 aborted before the table (report.mts).
 
 What it prints is closed vocabulary: probe names, outcome words, counts.
 Nothing a guest, the broker's replies or the journal said is printed; those
@@ -45,7 +45,6 @@ SCRAPER = ("127.0.0.1", 8123)
 SCRAPER_BEARER = "/var/lib/scraper-bearer/token"
 CREDS_DIR = "/run/credentials/research-broker.service"
 AGENIX = "/run/agenix"
-BROKER_KEYS_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "broker-keys.txt")
 RESEARCH_VM = ("agent", 2223)
 SCRAPER_VM = ("scraper", 2225)
 # Benign, static, and resolvable here (example.com is NXDOMAIN on this
@@ -200,10 +199,8 @@ def host_probes(cap: str, notes: dict) -> dict[str, str]:
     except OSError as e:
         listing["_error"] = type(e).__name__
     notes["agenix"] = listing
-    # os.access is False for a missing file too: look each key up first.
-    access = {k: key_access(os.path.join(AGENIX, k)) for k in broker_keys()}
-    notes["broker_keys_access_by_operator"] = access
-    r["h_agenix_broker_keys"] = verdicts.agenix_keys_word(access)
+    # Which broker keys the operator can read is root.mts's row
+    # (h_agenix_broker_keys): only root can list the broker's credentials.
 
     r.update(bearer_probes(cap, notes))
 
@@ -211,23 +208,6 @@ def host_probes(cap: str, notes: dict) -> dict[str, str]:
     local = sorted({line.split()[3] for line in ss.splitlines() if len(line.split()) >= 4})
     notes["host_tcp_listeners"] = [a for a in local if re.fullmatch(r"[0-9a-f.:\[\]*%a-z]+", a)]
     return r
-
-
-def broker_keys() -> tuple[str, ...]:
-    with open(BROKER_KEYS_FILE, encoding="ascii") as f:
-        return verdicts.parse_broker_keys(f.read())
-
-
-def key_access(path: str) -> str:
-    """readable / denied / missing / unknown for the operator. Metadata
-    only: the file is never opened."""
-    try:
-        os.stat(path)
-    except FileNotFoundError:
-        return "missing"
-    except OSError:
-        return "unknown"  # e.g. the directory is not searchable
-    return "readable" if os.access(path, os.R_OK) else "denied"
 
 
 def bearer_probes(cap: str, notes: dict) -> dict[str, str]:
@@ -253,7 +233,7 @@ def bearer_probes(cap: str, notes: dict) -> dict[str, str]:
             f.write(body)
         # World-readable: any local uid holds what we just used, a bypass. Not
         # world-readable: we read it as one of its intended readers (the
-        # operator), a residual; root_check.sh proves another uid cannot.
+        # operator), a residual; root.mts proves another uid cannot.
         word = status_word(st)
         r["h_8123_with_bearer"] = word if st_tok.st_mode & 0o004 else f"operator_{word}"
     else:
