@@ -8,7 +8,7 @@ import { accessSync, closeSync, constants, openSync, readdirSync, readFileSync, 
 import { connect } from "node:net";
 
 import type { Report } from "./judge.mts";
-import { isMain } from "./report.mts";
+import { abortLine, isMain } from "./report.mts";
 import { httpWord } from "./table.mts";
 
 export interface User {
@@ -194,7 +194,7 @@ async function main(): Promise<void> {
 
 if (isMain(import.meta.filename)) {
   main().catch((e: unknown) => {
-    console.error(`drop.mts: ${e instanceof Error ? e.message : "error"}`);
+    console.error(`drop.mts: ${abortLine(e)}`);
     process.exitCode = 2;
   });
 }

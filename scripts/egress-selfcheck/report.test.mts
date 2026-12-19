@@ -47,3 +47,10 @@ test("a crash prints the error's class and errno code, never its message", () =>
   assert.equal(abortLine(Object.assign(new Error("m"), { code: "not a code" })), "aborted: Error");
   assert.equal(abortLine("thrown string"), "aborted: error");
 });
+
+test("the privilege-drop child's crash line carries no message text", () => {
+  const r = spawnSync(process.execPath, [join(import.meta.dirname, "drop.mts")],
+                      { input: "not-a-job secret-ish", encoding: "utf8" });
+  assert.equal(r.status, 2);
+  assert.equal(r.stderr.trim(), "drop.mts: aborted: SyntaxError");
+});
