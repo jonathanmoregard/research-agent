@@ -4,7 +4,11 @@
 import { BY_PROBE, HTTP_WORDS, ROWS, type Row, type Source } from "./table.mts";
 
 export type Verdict = "PASS" | "FAIL" | "RESIDUAL" | "INCONCLUSIVE";
-export type Results = Map<string, string>;
+declare const closed: unique symbol;
+/** An outcome word that passed closedOutcome: only that function makes one,
+ * so a value of this type is in the row's vocabulary, DIAGNOSTIC or "other". */
+export type Outcome = string & { readonly [closed]: true };
+export type Results = Map<string, Outcome>;
 
 // Diagnostic words any row may carry besides its own sets: they always judge
 // INCONCLUSIVE, but tell the operator why. Anything else becomes "other".
@@ -13,10 +17,10 @@ const DIAGNOSTIC: ReadonlySet<string> = new Set([
   "not_echoed", "missing", "no_pid", "empty", "partial",
 ]);
 
-export function closedOutcome(row: Row, outcome: string): string {
+export function closedOutcome(row: Row, outcome: string): Outcome {
   const known = row.passes.has(outcome) || row.fails.has(outcome) ||
     row.residual.has(outcome) || DIAGNOSTIC.has(outcome);
-  return known ? outcome : "other";
+  return (known ? outcome : "other") as Outcome;
 }
 
 export interface Report {

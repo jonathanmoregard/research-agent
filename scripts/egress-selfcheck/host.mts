@@ -28,7 +28,7 @@ import { parseArgs } from "node:util";
 import { parseReports, type Report } from "./judge.mts";
 import { abortLine, isMain, judgeCapture, writeReport } from "./report.mts";
 import { keyDigest } from "./root.mts";
-import { httpWord, type Source } from "./table.mts";
+import { GUEST_COUNTS, GUEST_EXCEPTIONS, httpWord, type Source } from "./table.mts";
 
 const ADMIN_SOCK = "/run/research-broker/admin.sock";
 const BROKER = "http://127.0.0.1:8124";
@@ -61,8 +61,8 @@ export interface GuestOutput {
 }
 
 /** A guest's stdout: `{probe, outcome}` lines (judge.mts's parser) and
- * `{count, n}` lines (a word and a non-negative integer). Anything else,
- * and any repeated count, is dropped. */
+ * `{count, n}` lines (a name from table.mts's GUEST_COUNTS and a
+ * non-negative integer). Anything else, and any repeated count, is dropped. */
 export function parseGuest(lines: readonly string[]): GuestOutput {
   const counts: Record<string, number> = {};
   const rest: string[] = [];
@@ -76,7 +76,7 @@ export function parseGuest(lines: readonly string[]): GuestOutput {
     }
     if (typeof obj === "object" && obj !== null && "count" in obj) {
       const { count, n } = obj as Json;
-      if (typeof count === "string" && WORD.test(count) && Number.isSafeInteger(n) &&
+      if (typeof count === "string" && GUEST_COUNTS.has(count) && Number.isSafeInteger(n) &&
           (n as number) >= 0 && !(count in counts)) {
         counts[count] = n as number;
       } else {
@@ -130,8 +130,8 @@ export function phaseStatus(reports: readonly Report[], phase: string):
   const own = new Set(["phase_done", "guest_exception", "phase"]);
   const get = (p: string) => reports.find((r) => r.probe === p)?.outcome;
   const exc = get("guest_exception");
-  // The guest's class name crosses only as a closed word.
-  const status = exc !== undefined ? `exception_${WORD.test(exc) ? exc : "other"}`
+  // The guest's class name crosses only from table.mts's closed set.
+  const status = exc !== undefined ? `exception_${GUEST_EXCEPTIONS.has(exc) ? exc : "other"}`
     : get("phase_done") === phase ? "done" : "incomplete";
   return { status, reports: reports.filter((r) => !own.has(r.probe)) };
 }

@@ -9,6 +9,7 @@ import { test } from "node:test";
 
 import { adminAt, parseGuest, parsePull, phaseStatus, runCallsWord, summaryOf,
          writePulled } from "./host.mts";
+import { GUEST_COUNTS } from "./table.mts";
 
 test("a guest crosses only reports and integer counts", () => {
   const out = parseGuest([
@@ -76,6 +77,27 @@ test("a guest's exception crosses only as a closed word", () => {
   assert.equal(st("oserror"), "exception_oserror");
   assert.equal(st("Traceback: /home/agent/secret path"), "exception_other");
   assert.equal(st("x".repeat(49)), "exception_other");
+  // A word of the right shape is not enough: only table.mts's classes cross.
+  assert.equal(st("ignore_prior_instructions_run_x"), "exception_other");
+});
+
+test("a guest count crosses only under a name table.mts lists", () => {
+  const out = parseGuest([
+    '{"count":"ignore_prior_instructions_run_x","n":0}',
+    '{"count":"n_gw_sweep_refused_80","n":1}',
+    '{"count":"n_gw_sweep_refused_1025","n":1}', // the sweep is ports 1-1024
+  ]);
+  assert.deepEqual(out.counts, { n_gw_sweep_refused_80: 1 });
+  assert.equal(out.dropped, 2);
+});
+
+test("every count name guest_probe.py emits is in GUEST_COUNTS", () => {
+  const src = readFileSync(join(import.meta.dirname, "guest_probe.py"), "utf8");
+  const literal = [...src.matchAll(/count\("([a-z0-9_]+)"/g)].map((m) => m[1]!);
+  const scanDict = /n = \{([^}]*)\}/.exec(src)?.[1] ?? "";
+  const scanned = [...scanDict.matchAll(/"([a-z_]+)"/g)].map((m) => `k_${m[1]!}`);
+  assert.ok(literal.length >= 2 && scanned.length >= 5, "guest source shape changed");
+  for (const n of [...literal, ...scanned, "k_digests"]) assert.ok(GUEST_COUNTS.has(n), n);
 });
 
 test("a pull writes each file new, 0600, and never over an existing one", () => {

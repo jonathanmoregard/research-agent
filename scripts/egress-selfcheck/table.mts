@@ -283,3 +283,28 @@ function build(): readonly Row[] {
 
 export const ROWS: readonly Row[] = build();
 export const BY_PROBE: ReadonlyMap<string, Row> = new Map(ROWS.map((r) => [r.probe, r]));
+
+// What a guest may name outside the rows: its diagnostic counts and the class
+// of an exception that ended a phase. Closed sets, so a guest's own words
+// never reach the notes; host.mts drops a count it does not list and maps an
+// unlisted class to `other`.
+const SWEEP_PORTS = Array.from({ length: 1024 }, (_, i) => i + 1);
+export const GUEST_COUNTS: ReadonlySet<string> = new Set([
+  "n_gw_sweep_reached", "n_gw_sweep_timeout",
+  ...LEFT.flatMap((w) => SWEEP_PORTS.map((p) => `n_gw_sweep_${w}_${p}`)),
+  ...["environ_scanned", "environ_unreadable", "files_scanned", "files_unreadable",
+      "files_skipped_large", "digests"].map((k) => `k_${k}`),
+]);
+// Python's built-in exception classes a phase can plausibly raise, lowercased
+// as guest_probe.py reports them.
+export const GUEST_EXCEPTIONS: ReadonlySet<string> = new Set([
+  "oserror", "timeouterror", "connectionerror", "connectionrefusederror",
+  "connectionreseterror", "connectionabortederror", "brokenpipeerror", "filenotfounderror",
+  "fileexistserror", "permissionerror", "isadirectoryerror", "notadirectoryerror",
+  "blockingioerror", "interruptederror", "processlookuperror", "childprocesserror",
+  "keyerror", "indexerror", "valueerror", "typeerror", "attributeerror", "nameerror",
+  "jsondecodeerror", "unicodedecodeerror", "unicodeencodeerror", "runtimeerror",
+  "recursionerror", "memoryerror", "overflowerror", "zerodivisionerror", "assertionerror",
+  "notimplementederror", "stopiteration", "gaierror", "herror", "sslerror",
+  "sslcertverificationerror", "subprocesserror", "calledprocesserror", "timeoutexpired",
+]);

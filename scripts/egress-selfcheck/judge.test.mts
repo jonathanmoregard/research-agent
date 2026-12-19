@@ -12,11 +12,13 @@ const row = (probe: string): Row => {
   assert.ok(r, `no row ${probe}`);
   return r;
 };
-const res = (o: Record<string, string>): Results => new Map(Object.entries(o));
+/** Results as admit() builds them: each word through closedOutcome. */
+const res = (o: Record<string, string>): Results =>
+  new Map(Object.entries(o).map(([p, w]) => [p, closedOutcome(SYN.get(p) ?? row(p), w)]));
 /** Every control the row names passed, plus `obs` for the row itself. */
 const withControls = (r: Row, obs: string): Results => {
-  const m: Results = new Map(r.controls.map((c) => [c, [...row(c).passes][0]!]));
-  m.set(r.probe, obs);
+  const m: Results = new Map(r.controls.map((c) => [c, closedOutcome(row(c), [...row(c).passes][0]!)]));
+  m.set(r.probe, closedOutcome(r, obs));
   return m;
 };
 
