@@ -20,6 +20,9 @@ __pycache__/
 venv/
 .pytest_cache/
 
+# Node (dev-only tooling, pinned by package-lock.json)
+node_modules/
+
 # Editor
 .vscode/
 .idea/

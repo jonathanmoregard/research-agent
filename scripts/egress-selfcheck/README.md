@@ -27,8 +27,11 @@ The rules are TypeScript: `table.mts` is the one list of rows (probe, owning
 position, controls, closed outcomes), `judge.mts` admits and judges, and
 `report.mts` judges a capture. `host_probe.py` writes its observations to
 `<cap>/observations.ndjson` and runs `node report.mts <cap>`, which writes
-`results.json` and prints the table. Tests: `node --test
-scripts/egress-selfcheck/*.test.mts` (CI runs them). The guests and the root
+`results.json` and prints the table. Checks, from this directory: `npm ci
+--ignore-scripts`, then `npm run check` (strict tsc) and `npm test` (node
+--test); CI runs all three. `package.json` holds dev-only tooling
+(`typescript`, `@types/node`, pinned by `package-lock.json`); running the
+self-check needs only `node`. The guests and the root
 check are still Python and bash; porting them is the next step.
 
 Each source sets only its own rows, as `source` in the table says. A line for
