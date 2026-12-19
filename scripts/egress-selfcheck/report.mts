@@ -1,5 +1,5 @@
 // Judge a capture: read <cap>/observations.ndjson (one {source, probe,
-// outcome} per line, written by host_probe.py), admit each line by the
+// outcome} per line, written by host.mts), admit each line by the
 // table's ownership, judge the rows of the positions it covers, write
 // <cap>/results.json, print the table. Exit 0 PASS, 1 FAIL, 3 INCONCLUSIVE,
 // 2 error. root.mts reuses judgeCapture and writeReport for the full verdict.
@@ -11,7 +11,7 @@ import { parseArgs } from "node:util";
 import { admit, exitCode, judgeAll, parseReports, type Results } from "./judge.mts";
 import type { Source } from "./table.mts";
 
-/** The positions host_probe.py reports for; root.mts adds "root". */
+/** The positions host.mts reports for; root.mts adds "root". */
 export const HOST_SOURCES: ReadonlySet<Source> = new Set(["research", "scraper", "host"]);
 
 export function judgeCapture(lines: readonly string[],

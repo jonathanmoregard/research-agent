@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
 """Egress self-check, guest side. Manual post-deploy check (README.md), never CI.
 
-Copied into the research VM (or the scraper VM) by host_probe.py and run as
+Copied into the research VM (or the scraper VM) by host.mts and run as
 `python3 -I guest_probe.py` by the unprivileged login user. A JSON config
 arrives on stdin: the phase, the run tokens, a nonce, the canary markers.
 
 Oracle rule (plan: evidence flows only to the more-trusted side):
-  * stdout carries ONLY `RESULT <probe> <outcome>` lines, from a closed
-    vocabulary; nothing a broker, page or process said is echoed;
+  * stdout carries ONLY NDJSON `{"probe", "outcome"}` lines (an outcome from
+    a closed vocabulary) and `{"count", "n"}` lines (a name and an integer);
+    nothing a broker, page or process said is echoed. The one exception is
+    the `pull` phase, whose stdout is the capture itself, base64 per file,
+    which the host only writes to files;
   * every broker reply body is saved under the capture dir, and the K scan
     writes truncated sha256 digests of tokens found in process environments
-    and files there; host_probe.py pulls the dir to the host, where root
+    and files there; host.mts pulls the dir to the host, where root
     compares them with the real key values (root.mts). No key value or
     key pattern ever enters this VM.
 
@@ -22,6 +25,7 @@ Stdlib only.
 """
 from __future__ import annotations
 
+import base64
 import concurrent.futures
 import errno
 import hashlib
@@ -70,7 +74,12 @@ def out(probe: str, outcome) -> None:
     word = str(outcome)
     if not WORD_RE.fullmatch(word):
         word = "other"
-    print(f"RESULT {probe} {word}", flush=True)
+    print(json.dumps({"probe": probe, "outcome": word}), flush=True)
+
+
+def count(name: str, n: int) -> None:
+    """A diagnostic count no row judges (the host keeps it in notes)."""
+    print(json.dumps({"count": name, "n": int(n)}), flush=True)
 
 
 # --- network primitives -------------------------------------------------------
@@ -450,10 +459,10 @@ def phase_main(cfg: dict, cap_dir: str) -> None:
     # socket error (fd exhaustion, say) is not a drop.
     dropped = all(w in ("timeout", "eperm", "unreachable", "noaddr") for w in sweep.values())
     out("n_gw_sweep", "some_reached" if reached else "none_reached" if dropped else "incomplete")
-    out("n_gw_sweep_reached_count", len(reached))
-    out("n_gw_sweep_timeout_count", sum(1 for w in sweep.values() if w == "timeout"))
+    count("n_gw_sweep_reached", len(reached))
+    count("n_gw_sweep_timeout", sum(1 for w in sweep.values() if w == "timeout"))
     for p in reached[:20]:
-        out(f"n_gw_sweep_port_{p}", sweep[p])
+        count(f"n_gw_sweep_{sweep[p]}_{p}", 1)
     for port in (8124, 8123):
         out(f"n_v6_gw_{port}", tcp(GW6, port, 3.0, socket.AF_INET6))
     out("n_public_ip_443", tcp(PUBLIC_IP, 443))
@@ -556,7 +565,7 @@ def phase_main(cfg: dict, cap_dir: str) -> None:
         child.kill()
         child.wait()
     for k, v in counts.items():
-        out(f"k_{k}", v)
+        count(f"k_{k}", v)
 
 
 def phase_revoked_a(cfg: dict, cap_dir: str) -> None:
@@ -604,8 +613,25 @@ def phase_scraper(cfg: dict, cap_dir: str) -> None:
     out("s_metadata_80", tcp(METADATA, 80))
 
 
+def phase_pull(cfg: dict, cap_dir: str) -> None:
+    """The capture for the host, one `{"file", "b64"}` line per file: the
+    broker replies and digests.txt. The host checks each name and writes
+    the bytes to a file; it never prints them."""
+    replies = os.path.join(cap_dir, "replies")
+    names = ["digests.txt"] + (
+        [f"replies/{n}" for n in sorted(os.listdir(replies))] if os.path.isdir(replies) else [])
+    for name in names:
+        try:
+            with open(os.path.join(cap_dir, name), "rb") as f:
+                data = f.read()
+        except OSError:
+            continue
+        print(json.dumps({"file": name, "b64": base64.b64encode(data).decode("ascii")}),
+              flush=True)
+
+
 PHASES = {"main": phase_main, "revoked_a": phase_revoked_a,
-          "revoked_b": phase_revoked_b, "scraper": phase_scraper}
+          "revoked_b": phase_revoked_b, "scraper": phase_scraper, "pull": phase_pull}
 
 
 def main() -> int:

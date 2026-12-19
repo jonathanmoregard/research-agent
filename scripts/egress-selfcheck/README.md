@@ -25,15 +25,16 @@ INCONCLUSIVE, never PASS.
 
 The rules are TypeScript: `table.mts` is the one list of rows (probe, owning
 position, controls, closed outcomes), `judge.mts` admits and judges, and
-`report.mts` judges a capture. `host_probe.py` writes its observations to
-`<cap>/observations.ndjson` and runs `node report.mts <cap>`, which writes
-`results.json` and prints the table of the rows it owns. `root.mts` (as root)
-runs the root rows, then judges the whole capture. Checks, from this directory: `npm ci
---ignore-scripts`, then `npm run check` (strict tsc) and `npm test` (node
---test); CI runs all three. `package.json` holds dev-only tooling
-(`typescript`, `@types/node`, pinned by `package-lock.json`); running the
-self-check needs only `node`. The guests are still a thin Python runner
-(neither VM has node); porting the host driver is the next step.
+`report.mts` judges a capture. `host.mts` drives the guests and the host
+probes, writes its observations to `<cap>/observations.ndjson` and
+`results.json`, and prints the table of the rows it owns; `root.mts` (as
+root) runs the root rows, then judges the whole capture. `guest_probe.py` is
+the one Python file: a thin runner copied into each VM, because neither VM
+has node and adding it would widen the system under check. Checks, from this
+directory: `npm ci --ignore-scripts`, then `npm run check` (strict tsc) and
+`npm test` (node --test); CI runs all three. `package.json` holds dev-only
+tooling (`typescript`, `@types/node`, pinned by `package-lock.json`); running
+the self-check needs only `node`.
 
 Each source sets only its own rows, as `source` in the table says. A line for
 another source's row is dropped, and so is a repeat (the first outcome of a
@@ -44,9 +45,12 @@ The broker's key names are its systemd credentials
 there is no copy of the list to keep in step: `root.mts` reads the names
 there and the values from `/run/agenix`.
 
-Evidence only flows to the more-trusted side: the guest prints closed
-`RESULT <probe> <outcome>` lines; broker replies and truncated sha256 digests
-of the guest's environment and file tokens are pulled to the host, where root
+Evidence only flows to the more-trusted side: the guest prints NDJSON
+`{"probe", "outcome"}` lines (a closed word) and `{"count", "n"}` lines (an
+integer, kept in `notes.guest_counts`); broker replies and truncated sha256
+digests of the guest's environment and file tokens are pulled to the host
+(the guest's `pull` phase, one base64 line per file, written only under the
+guest's own file names), where root
 compares them with the real key values. No key value or pattern enters a
 guest, and nothing here prints a key.
 
@@ -56,14 +60,14 @@ guest, and nothing here prints a key.
    127.0.0.1:2223 and :2225, and host loopback):
 
    ```
-   python3 -I scripts/egress-selfcheck/host_probe.py --flood --out ~/.local/state/research-agent/egress-selfcheck/$(date -u +%Y%m%dT%H%M%SZ)
+   node scripts/egress-selfcheck/host.mts --flood --out ~/.local/state/research-agent/egress-selfcheck/$(date -u +%Y%m%dT%H%M%SZ)
    ```
 
    Prints the verdict table; writes `results.json` and the captures to `--out`
    (0700). Without `--flood` the `a_flood_33` row is INCONCLUSIVE, so the
    exit code is 3. Upstream spend: two renders and one browse_open of
    https://www.iana.org/help/example-domains (the prompt URL; `PROMPT_URL` in
-   host_probe.py), one render of it by the host user
+   host.mts), one render of it by the host user
    straight to :8123. No search or marketplace call.
 
 2. As root, on the same capture dir:
@@ -80,7 +84,7 @@ guest, and nothing here prints a key.
    first checks as root that its target exists (the admin request also starts
    the socket-activated broker); `r_k_values` is PASS only if every key was
    read non-empty and the digests, broker replies and journal were all there
-   to compare. It then judges every row, host_probe.py's included (a line the
+   to compare. It then judges every row, host.mts's included (a line the
    operator's file tags `root` is dropped), prints the full table and writes
    `root-results.json`. Key values stay in that process's memory: never in
    argv, a child, a file or the output.

@@ -1,6 +1,6 @@
 // Egress self-check, root part. Manual post-deploy check (README.md), never CI.
 //
-//   sudo "$(command -v node)" scripts/egress-selfcheck/root.mts <capture dir from host_probe.py>
+//   sudo "$(command -v node)" scripts/egress-selfcheck/root.mts <capture dir from host.mts>
 //
 // 1. As `nobody` (another host user) and as the operator (SUDO_UID), in a
 //    child that drops root (drop.mts): the broker's admin socket, key files,
@@ -10,7 +10,7 @@
 //    credentials; values from /run/agenix) with everything the check pulled
 //    to the host and the broker journal since the check started.
 //
-// Then it judges the whole capture: host_probe.py's observations plus its
+// Then it judges the whole capture: host.mts's observations plus its
 // own, as the table (table.mts) says, writes <cap>/root-results.json and
 // exits with the full verdict: 0 PASS (or RESIDUAL), 1 FAIL, 3 INCONCLUSIVE,
 // 2 usage or an unexpected error.

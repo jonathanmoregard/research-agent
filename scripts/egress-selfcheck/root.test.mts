@@ -50,7 +50,7 @@ test("the operator's file cannot speak for root", () => {
   assert.equal(by.get("h_creds_dir")?.observed, "denied");
 });
 
-test("host_probe's report leaves root's rows to root", () => {
+test("host.mts's report leaves root's rows to root", () => {
   const { table } = judgeCapture([]);
   const roots = new Set(ROWS.filter((r) => r.source === "root").map((r) => r.probe));
   assert.ok(roots.has("h_agenix_broker_keys") && roots.has("r_k_values"));
