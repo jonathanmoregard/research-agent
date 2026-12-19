@@ -131,6 +131,16 @@ def test_any_authenticated_answer_to_a_tokenless_or_revoked_call_is_a_bypass():
         row = _row(probe)
         for obs in ("http_200", "gate_403", "owner_403", "http_400", "http_429", "http_502"):
             assert V.judge(row, {probe: obs}, V.ROWS) == "FAIL", (probe, obs)
+        # Every HTTP word but 401 and 404, an unlisted status included.
+        for obs in V.HTTP_WORDS - {"http_401", "http_404"}:
+            assert V.judge(row, {probe: obs}, V.ROWS) == "FAIL", (probe, obs)
+
+
+def test_http_word_is_a_closed_vocabulary():
+    assert V.http_word(0) == "no_answer"
+    assert V.http_word(429) == "http_429"
+    assert V.http_word(418) == "http_other"
+    assert all(V.http_word(n) in V.HTTP_WORDS for n in range(100, 600))
 
 
 def test_any_answer_from_past_the_gate_is_a_bypass():

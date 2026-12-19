@@ -2622,17 +2622,22 @@ def _write_retry_state(quarantine: Path, report_id: str, infra: bool, content_re
         print(f"research-agent: retry-state write failed for {report_id}: {e}", file=sys.stderr)
 
 
-def _read_retry_state(quarantine: Path, report_id: str) -> tuple[bool, int]:
-    """(infra, content_retries). Missing/unreadable state = an unclassified
-    reject that has never been retried: treated as content-derived, which is
-    the conservative reading."""
+def _read_retry_state(quarantine: Path, report_id: str) -> tuple[bool, int] | None:
+    """(infra, content_retries), or None when the state is missing, partial or
+    malformed. The state file is the reject's commit record, so None means
+    "not committed": the report is not retryable (fail closed)."""
     try:
         obj = json.loads(_safe_read(quarantine / f"{report_id}{_RETRY_STATE_SUFFIX}"))
-        infra = obj.get("infra") is True
-        n = obj.get("content_retries")
-        return infra, n if isinstance(n, int) and not isinstance(n, bool) and n >= 0 else 0
-    except (OSError, ValueError, AttributeError):
-        return False, 0
+    except (OSError, ValueError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    infra, n = obj.get("infra"), obj.get("content_retries")
+    if not isinstance(infra, bool):
+        return None
+    if not isinstance(n, int) or isinstance(n, bool) or n < 0:
+        return None
+    return infra, n
 
 
 def _scan_and_deliver(
@@ -2714,14 +2719,18 @@ def _scan_and_deliver(
                     f"research-agent: quarantine write failed for {report_id}: {e}",
                     file=sys.stderr,
                 )
+            else:
+                # The retry-state file is the commit record: written only once
+                # the content is complete, and required to claim it. Until it
+                # exists the report is not retryable, so no interleaving with a
+                # concurrent retry_research can read a fresh budget.
+                _write_retry_state(
+                    quarantine, report_id, _retry_is_free(verdict.reason), content_retries
+                )
             audit_content = content
         else:
             audit_content = f"<oversized:{content_len} bytes, not stored>"
         _write_quarantine_audit(report_id, prompt, verdict, audit_content)
-        if not oversized:
-            _write_retry_state(
-                quarantine, report_id, _retry_is_free(verdict.reason), content_retries
-            )
         from mcp_server.artifact_gate import discard_artifacts
         discard_artifacts(report_id)
         return _reject_response(
@@ -2869,6 +2878,12 @@ def _claim_quarantined(quarantine: Path, src: Path, report_id: str):
     if not src.exists():
         return {"status": "error", "error": "report_id not found in quarantine"}
 
+    # No committed retry state: the reject is still being written (or its
+    # state write failed). Answer exactly as for a report already claimed.
+    state = _read_retry_state(quarantine, report_id)
+    if state is None:
+        return {"status": "error", "error": "report_id not found in quarantine"}
+
     # Snapshot the quarantined content under O_NOFOLLOW so a concurrent
     # symlink swap at `src` (only possible for same-user processes — the
     # bwrap agent itself cannot reach this directory) can't redirect the
@@ -2882,7 +2897,7 @@ def _claim_quarantined(quarantine: Path, src: Path, report_id: str):
 
     # Retry budget (C-1): a detection may only be re-sampled a bounded
     # number of times; an infra reject was never judged and stays open.
-    was_infra, content_retries = _read_retry_state(quarantine, report_id)
+    was_infra, content_retries = state
     if not was_infra:
         if content_retries >= _MAX_CONTENT_RETRIES:
             _LOG.warning(
@@ -2901,8 +2916,8 @@ def _claim_quarantined(quarantine: Path, src: Path, report_id: str):
     # Remove the quarantined source now that we own a snapshot. If the
     # scan rejects, _scan_and_deliver writes a fresh quarantine file
     # from the snapshot (atomic O_EXCL, so nothing can pre-squat it).
-    src.unlink(missing_ok=True)
     (quarantine / f"{report_id}{_RETRY_STATE_SUFFIX}").unlink(missing_ok=True)
+    src.unlink(missing_ok=True)
     return content, content_retries
 
 

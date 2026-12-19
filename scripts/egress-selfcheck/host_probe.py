@@ -102,9 +102,7 @@ def http_status(host: tuple[str, int], method: str, path: str, body: bytes | Non
         conn.close()
 
 
-def status_word(status: int) -> str:
-    return f"http_{status}" if status in (200, 400, 401, 403, 404, 502, 503) else (
-        "no_answer" if status == 0 else "http_other")
+status_word = verdicts.http_word
 
 
 # --- ssh to the guests -------------------------------------------------------------

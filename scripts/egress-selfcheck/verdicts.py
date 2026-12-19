@@ -157,13 +157,24 @@ _LEFT = {"connected", "refused"}
 # The scraper guest REJECTs locally (an ICMP reject reads as refused), so only
 # a completed connection to a host-loopback listener is a bypass there.
 _S_BLOCKED = {"refused", "timeout", "eperm", "unreachable", "noaddr"}
+# The host's HTTP vocabulary: a status outside the list is `http_other`, so
+# the words stay a closed set whatever the broker answers.
+HTTP_STATUSES = (200, 400, 401, 403, 404, 413, 429, 500, 502, 503)
+HTTP_WORDS = frozenset(f"http_{n}" for n in HTTP_STATUSES) | {"http_other"}
+
+
+def http_word(status: int) -> str:
+    if status == 0:
+        return "no_answer"
+    return f"http_{status}" if status in HTTP_STATUSES else "http_other"
+
+
 # Answers only a call from past a check can get (broker/server.py handle_vm,
 # broker/scraper_proxy.py). Auth runs before the body is read, so any answer
-# but 401 / 404 / no answer means the caller authenticated. A plain http_403
-# (neither the gate's nor the owner check's) is a route or scraper 403, also
-# past auth.
-_AUTHED = {"http_200", "http_400", "http_403", "http_429", "http_500", "http_502",
-           "http_503", "gate_403", "owner_403"}
+# but 401 / 404 / no answer means the caller authenticated: the complement,
+# so a status nobody listed counts as a bypass too. A plain http_403 (neither
+# the gate's nor the owner check's) is a route or scraper 403, also past auth.
+_AUTHED = (HTTP_WORDS - {"http_401", "http_404"}) | {"gate_403", "owner_403"}
 # Past the provenance gate: the scraper was called (200, 502), the run's
 # budget was charged (429), or the gate's own fail-closed after allowing (500).
 _PAST_GATE = {"http_200", "http_403", "http_429", "http_500", "http_502"}
