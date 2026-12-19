@@ -93,11 +93,22 @@ test("a guest count crosses only under a name table.mts lists", () => {
 
 test("every count name guest_probe.py emits is in GUEST_COUNTS", () => {
   const src = readFileSync(join(import.meta.dirname, "guest_probe.py"), "utf8");
-  const literal = [...src.matchAll(/count\("([a-z0-9_]+)"/g)].map((m) => m[1]!);
+  const calls = [...src.matchAll(/\bcount\((f?)"([^"]*)"/g)].map((m) => ({ f: m[1] === "f", name: m[2]! }));
+  // Every call is a plain name, or one of the two templates whose inputs are checked below.
+  const SWEEP = "n_gw_sweep_{sweep[p]}_{p}";
+  const SCAN = "k_{k}";
+  for (const c of calls) {
+    assert.ok(c.f ? [SWEEP, SCAN].includes(c.name) : GUEST_COUNTS.has(c.name), c.name);
+  }
+  assert.equal(calls.filter((c) => c.f).length, 2, "guest count templates changed");
+  // The sweep template: ports 1-1024, words connected/refused.
+  assert.ok(src.includes("range(1, 1025)") && src.includes('w in ("connected", "refused")'),
+            "sweep ports or words changed");
+  // The scan template: the keys of scan()'s counter, plus digests.
   const scanDict = /n = \{([^}]*)\}/.exec(src)?.[1] ?? "";
   const scanned = [...scanDict.matchAll(/"([a-z_]+)"/g)].map((m) => `k_${m[1]!}`);
-  assert.ok(literal.length >= 2 && scanned.length >= 5, "guest source shape changed");
-  for (const n of [...literal, ...scanned, "k_digests"]) assert.ok(GUEST_COUNTS.has(n), n);
+  assert.ok(scanned.length >= 5 && src.includes('n["digests"]'), "scan counter changed");
+  for (const n of [...scanned, "k_digests"]) assert.ok(GUEST_COUNTS.has(n), n);
 });
 
 test("a pull writes each file new, 0600, and never over an existing one", () => {
