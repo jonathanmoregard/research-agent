@@ -283,6 +283,17 @@ def raw_request(lines: list[str], timeout: float = 10.0) -> str:
     return classify(int(m.group(1)), b"") if m else "no_answer"
 
 
+def peer_closed(s: socket.socket) -> bool:
+    """True if the peer closed or reset the connection; False if it is still open."""
+    s.setblocking(False)
+    try:
+        return s.recv(1) == b""
+    except BlockingIOError:
+        return False  # nothing to read yet: the connection is still open
+    except OSError:
+        return True  # reset by the peer
+
+
 def flood(n: int = 33) -> str:
     """n idle connections at once; the listener serves at most 32 and closes
     the rest at accept. Run once per check."""
@@ -298,16 +309,7 @@ def flood(n: int = 33) -> str:
                 continue
             socks.append(s)
         time.sleep(2.0)
-        closed = 0
-        for s in socks:
-            s.setblocking(False)
-            try:
-                if s.recv(1) == b"":
-                    closed += 1
-            except BlockingIOError:
-                pass
-            except OSError:
-                closed += 1
+        closed = sum(peer_closed(s) for s in socks)
         alive = len(socks) - closed
         if len(socks) < n:
             return "short_connect"
