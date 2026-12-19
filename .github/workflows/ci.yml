@@ -33,6 +33,8 @@ jobs:
       - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
       - name: pytest
         run: nix shell "$NIXPKGS#uv" -c uv run --locked pytest -q --ignore=tests/bench_depths.py
+      - name: node --test (egress self-check)
+        run: nix shell "$NIXPKGS#nodejs" -c node --test scripts/egress-selfcheck/*.test.mts
 
   security:
     runs-on: ubuntu-latest
