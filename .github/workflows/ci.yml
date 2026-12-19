@@ -33,6 +33,11 @@ jobs:
       - uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31.11.1
       - name: pytest
         run: nix shell "$NIXPKGS#uv" -c uv run --locked pytest -q --ignore=tests/bench_depths.py
+      # Dev-only tooling (typescript, @types/node) pinned by package-lock.json;
+      # --ignore-scripts so no install script runs.
+      - name: tsc + node --test (egress self-check)
+        working-directory: scripts/egress-selfcheck
+        run: nix shell "$NIXPKGS#nodejs" -c sh -c 'npm ci --ignore-scripts --no-audit --no-fund && npm run check && npm test'
 
   security:
     runs-on: ubuntu-latest

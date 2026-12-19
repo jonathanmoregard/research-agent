@@ -1,0 +1,17 @@
+{
+  "name": "egress-selfcheck",
+  "private": true,
+  "type": "module",
+  "description": "Type-check and test tooling for the egress self-check. No runtime dependencies.",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "check": "tsc -p .",
+    "test": "node --test *.test.mts"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript": "7.1.2"
+  }
+}

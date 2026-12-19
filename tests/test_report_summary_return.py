@@ -158,6 +158,7 @@ def _seed_quarantine(reports: "srv.Path", report_id: str, body: str) -> None:
     q = reports / "_quarantine"
     q.mkdir(parents=True, exist_ok=True)
     (q / f"{report_id}.md").write_text(body, encoding="utf-8")
+    srv._write_retry_state(q, report_id, False, 0)  # the reject's commit record
 
 
 def test_retry_research_defaults_to_summary(reports_dir, monkeypatch):
