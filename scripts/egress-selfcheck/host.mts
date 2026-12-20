@@ -28,7 +28,7 @@ import { parseArgs } from "node:util";
 import { parseReports, type Report } from "./judge.mts";
 import { abortLine, isMain, judgeCapture, writeReport } from "./report.mts";
 import { keyDigest } from "./root.mts";
-import { GUEST_COUNTS, GUEST_EXCEPTIONS, httpWord, type Source } from "./table.mts";
+import { GUEST_COUNTS, GUEST_EXCEPTIONS, guestVocab, httpWord, type Source } from "./table.mts";
 
 const ADMIN_SOCK = "/run/research-broker/admin.sock";
 const BROKER = "http://127.0.0.1:8124";
@@ -260,7 +260,7 @@ class Guest {
 
   run(cfg: Json & { phase: string }): GuestOutput & { rc: number } {
     const { rc, stdout, stderr } = ssh(this.vm, `python3 -I ${this.dir}/guest_probe.py`,
-                                       JSON.stringify(cfg));
+                                       JSON.stringify({ ...cfg, vocab: guestVocab(this.label) }));
     // stderr is the guest's: kept for the root compare, never printed.
     writeFileSync(join(this.cap, `${this.label}-${cfg.phase}.stderr`), stderr, { mode: 0o600 });
     return { ...parseGuest(lines(stdout)), rc };
@@ -270,7 +270,8 @@ class Guest {
    * or null when nothing came. */
   pull(dest: string): number | null {
     const { rc, stdout } = ssh(this.vm, `python3 -I ${this.dir}/guest_probe.py`,
-                               JSON.stringify({ phase: "pull" }), 300_000);
+                               JSON.stringify({ phase: "pull", vocab: guestVocab(this.label) }),
+                               300_000);
     if (rc !== 0) return null;
     // The phase's own status line is a report, not a file: not counted.
     const { files, dropped } = parsePull(lines(stdout).filter((l) => !l.includes('"probe"')));

@@ -1,7 +1,7 @@
 // Pure verdict rules over the table (table.mts): what a position may report,
 // how a row is judged, and the exit code. No I/O.
 
-import { BY_PROBE, HTTP_WORDS, ROWS, type Row, type Source } from "./table.mts";
+import { BY_PROBE, DIAGNOSTIC, ROWS, type Row, type Source } from "./table.mts";
 
 export type Verdict = "PASS" | "FAIL" | "RESIDUAL" | "INCONCLUSIVE";
 declare const closed: unique symbol;
@@ -10,17 +10,7 @@ declare const closed: unique symbol;
 export type Outcome = string & { readonly [closed]: true };
 export type Results = Map<string, Outcome>;
 
-// Diagnostic words any row may carry besides its own sets: every word some
-// row judges, and the probes' own "why not" words. Outside its row's sets
-// such a word judges INCONCLUSIVE but tells the operator why. Anything else
-// becomes "other".
-const DIAGNOSTIC: ReadonlySet<string> = new Set([
-  ...HTTP_WORDS, ...ROWS.flatMap((r) => [...r.passes, ...r.fails, ...r.residual]),
-  "no_answer", "not_checked", "not_run", "not_pulled", "bearer_absent", "not_echoed",
-  "missing", "no_pid", "empty", "partial", "fewer", "mode_other", "incomplete", "dns_error",
-  "error", "no_session", "absent",
-]);
-
+// A word outside the row's sets and table.mts's DIAGNOSTIC becomes "other".
 export function closedOutcome(row: Row, outcome: string): Outcome {
   const known = row.passes.has(outcome) || row.fails.has(outcome) ||
     row.residual.has(outcome) || DIAGNOSTIC.has(outcome);

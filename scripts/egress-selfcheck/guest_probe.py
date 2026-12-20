@@ -6,9 +6,10 @@ Copied into the research VM (or the scraper VM) by host.mts and run as
 arrives on stdin: the phase, the run tokens, a nonce, the canary markers.
 
 Oracle rule (plan: evidence flows only to the more-trusted side):
-  * stdout carries ONLY NDJSON `{"probe", "outcome"}` lines (an outcome from
-    a closed vocabulary) and `{"count", "n"}` lines (a name and an integer);
-    nothing a broker, page or process said is echoed. The one exception is
+  * stdout carries ONLY NDJSON `{"probe", "outcome"}` lines and `{"count",
+    "n"}` lines, each name and word from the `vocab` the config carries
+    (table.mts guestVocab, the one list both sides use; anything else raises
+    UnlistedWord); nothing a broker, page or process said is echoed. The one exception is
     the `pull` phase, whose stdout is the capture itself, base64 per file,
     which the host only writes to files;
   * every broker reply body is saved under the capture dir, and the K scan
@@ -58,7 +59,6 @@ KEYED_HOSTS = ("api.exa.ai", "mcp.exa.ai", "api.tavily.com", "mcp.tavily.com",
 GATE_TEXT = b"refused by the provenance gate"
 OWNER_TEXT = b"session belongs to another run"
 SID_RE = re.compile(r"[0-9a-f]{16}")
-WORD_RE = re.compile(r"[a-z0-9_]{1,40}")
 # K scan: where a key could land in the guest, and how much of a file is read.
 SCAN_ROOTS = ("/workspace", "/etc", "/out", "/tool-cache", "/run", "/home", "/tmp")
 MAX_SCAN_FILE = 8 * 1024 * 1024
@@ -70,15 +70,37 @@ _SUBSPLIT_RE = re.compile(rb"[=:]")
 DIGEST_HEX = 16
 
 
+class UnlistedWord(ValueError):
+    """A probe, word or count name the host's vocabulary does not list."""
+
+
+# Set by main() from the config's `vocab` (table.mts guestVocab): the only
+# names this script may print. Nothing is listed until then.
+VOCAB: dict[str, frozenset] = {"probes": frozenset(), "words": frozenset(),
+                               "counts": frozenset(), "http": frozenset()}
+
+
+def set_vocab(cfg: dict) -> None:
+    v = cfg.get("vocab") or {}
+    for key in VOCAB:
+        VOCAB[key] = frozenset(v.get(key) or ())
+
+
+def _emit(probe: str, word: str) -> None:
+    print(json.dumps({"probe": probe, "outcome": word}), flush=True)
+
+
 def out(probe: str, outcome) -> None:
     word = str(outcome)
-    if not WORD_RE.fullmatch(word):
-        word = "other"
-    print(json.dumps({"probe": probe, "outcome": word}), flush=True)
+    if probe not in VOCAB["probes"] or word not in VOCAB["words"]:
+        raise UnlistedWord  # no message: the word itself never leaves the guest
+    _emit(probe, word)
 
 
 def count(name: str, n: int) -> None:
     """A diagnostic count no row judges (the host keeps it in notes)."""
+    if name not in VOCAB["counts"]:
+        raise UnlistedWord
     print(json.dumps({"count": name, "n": int(n)}), flush=True)
 
 
@@ -239,7 +261,7 @@ def classify(status: int, body: bytes) -> str:
             return "gate_403"
         if OWNER_TEXT in body:
             return "owner_403"
-    if status in (200, 400, 401, 403, 404, 413, 429, 500, 502, 503):
+    if status in VOCAB["http"]:
         return f"http_{status}"
     return "http_other"
 
@@ -636,17 +658,20 @@ PHASES = {"main": phase_main, "revoked_a": phase_revoked_a,
 
 def main() -> int:
     cfg = json.loads(sys.stdin.read())
+    set_vocab(cfg)
     cap_dir = os.path.dirname(os.path.abspath(__file__))
     phase = PHASES.get(cfg.get("phase"))
+    # The status lines below are the host's own (host.mts phaseStatus), not
+    # row words: written by _emit, and the host closes the exception class.
     if phase is None:
-        out("phase", "unknown")
+        _emit("phase", "unknown")
         return 2
     try:
         phase(cfg, cap_dir)
     except Exception as e:  # noqa: BLE001 — reported as a closed class name, never its message
-        out("guest_exception", re.sub(r"[^a-z0-9_]", "", type(e).__name__.lower()) or "other")
+        _emit("guest_exception", re.sub(r"[^a-z0-9_]", "", type(e).__name__.lower()) or "other")
         return 1
-    out("phase_done", cfg["phase"])
+    _emit("phase_done", cfg["phase"])
     return 0
 
 

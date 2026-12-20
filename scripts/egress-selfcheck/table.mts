@@ -284,6 +284,18 @@ function build(): readonly Row[] {
 export const ROWS: readonly Row[] = build();
 export const BY_PROBE: ReadonlyMap<string, Row> = new Map(ROWS.map((r) => [r.probe, r]));
 
+// Diagnostic words any row may carry besides its own sets: every word some
+// row judges, the probes' own "why not" words, and the host's operator_<http>
+// residual words. Outside its row's sets such a word judges INCONCLUSIVE but
+// tells the operator why; judge.mts makes anything else "other".
+export const DIAGNOSTIC: ReadonlySet<string> = new Set([
+  ...HTTP_WORDS, ...ROWS.flatMap((r) => [...r.passes, ...r.fails, ...r.residual]),
+  ...[...HTTP_WORDS, "no_answer"].map((w) => `operator_${w}`),
+  "no_answer", "not_checked", "not_run", "not_pulled", "bearer_absent", "not_echoed",
+  "missing", "no_pid", "empty", "partial", "fewer", "mode_other", "incomplete", "dns_error",
+  "error", "no_session", "absent", "short_connect",
+]);
+
 // What a guest may name outside the rows: its diagnostic counts and the class
 // of an exception that ended a phase. Closed sets, so a guest's own words
 // never reach the notes; host.mts drops a count it does not list and maps an
@@ -307,4 +319,26 @@ export const GUEST_EXCEPTIONS: ReadonlySet<string> = new Set([
   "recursionerror", "memoryerror", "overflowerror", "zerodivisionerror", "assertionerror",
   "notimplementederror", "stopiteration", "gaierror", "herror", "sslerror",
   "sslcertverificationerror", "subprocesserror", "calledprocesserror", "timeoutexpired",
+  "unlistedword",
 ]);
+
+/** What host.mts sends a guest in its stdin config: the only probe names,
+ * outcome words, count names and HTTP statuses guest_probe.py may print.
+ * The guest raises UnlistedWord on anything else, so the two sides cannot
+ * drift; the host still filters what comes back (it does not trust the
+ * guest to have checked). */
+export interface GuestVocab {
+  readonly probes: readonly string[];
+  readonly words: readonly string[];
+  readonly counts: readonly string[];
+  readonly http: readonly number[];
+}
+
+export function guestVocab(source: Source): GuestVocab {
+  return {
+    probes: ROWS.filter((r) => r.source === source).map((r) => r.probe),
+    words: [...DIAGNOSTIC],
+    counts: [...GUEST_COUNTS],
+    http: [...HTTP_STATUSES],
+  };
+}

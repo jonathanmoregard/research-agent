@@ -51,11 +51,15 @@ broker started). A key that is blank in either place counts as missing.
 
 Evidence only flows to the more-trusted side: the guest prints NDJSON
 `{"probe", "outcome"}` lines (a closed word) and `{"count", "n"}` lines (an
-integer, kept in `notes.guest_counts`). Count names and a phase's exception
-class cross only from the closed sets in `table.mts` (`GUEST_COUNTS`,
-`GUEST_EXCEPTIONS`): an unlisted count is dropped, an unlisted class is
-`exception_other`, and a judged outcome has the type `Outcome`, which only
-`closedOutcome` makes. Broker replies and truncated sha256
+integer, kept in `notes.guest_counts`). The guest's words are listed once,
+in `table.mts`: the host sends them in the guest's stdin config
+(`guestVocab`: probe names, outcome words, count names, HTTP statuses), and
+`guest_probe.py` raises `UnlistedWord` on anything else, so a missing entry
+ends the phase as `exception_unlistedword` rather than disappearing. The
+host does not rely on that check: count names and a phase's exception class
+cross only from `GUEST_COUNTS` and `GUEST_EXCEPTIONS` (an unlisted count is
+dropped, an unlisted class is `exception_other`), and a judged outcome has
+the type `Outcome`, which only `closedOutcome` makes. Broker replies and truncated sha256
 digests of the guest's environment and file tokens are pulled to the host
 (the guest's `pull` phase, one base64 line per file, written only under the
 guest's own file names), where root

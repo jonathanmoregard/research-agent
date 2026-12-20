@@ -9,7 +9,7 @@ import { test } from "node:test";
 
 import { adminAt, parseGuest, parsePull, phaseStatus, runCallsWord, summaryOf,
          writePulled } from "./host.mts";
-import { GUEST_COUNTS } from "./table.mts";
+import { GUEST_COUNTS, HTTP_STATUSES, guestVocab } from "./table.mts";
 
 test("a guest crosses only reports and integer counts", () => {
   const out = parseGuest([
@@ -75,6 +75,8 @@ test("run A may call render twice and browse once; run B nothing", () => {
 test("a guest's exception crosses only as a closed word", () => {
   const st = (outcome: string) => phaseStatus([{ probe: "guest_exception", outcome }], "main").status;
   assert.equal(st("oserror"), "exception_oserror");
+  // The guest's own refusal of an unlisted word names itself.
+  assert.equal(st("unlistedword"), "exception_unlistedword");
   assert.equal(st("Traceback: /home/agent/secret path"), "exception_other");
   assert.equal(st("x".repeat(49)), "exception_other");
   // A word of the right shape is not enough: only table.mts's classes cross.
@@ -91,28 +93,19 @@ test("a guest count crosses only under a name table.mts lists", () => {
   assert.equal(out.dropped, 2);
 });
 
-test("every count name guest_probe.py emits is in GUEST_COUNTS", () => {
-  const src = readFileSync(join(import.meta.dirname, "guest_probe.py"), "utf8");
-  // The guest has exactly these four count() calls; a new call site, in any
-  // spelling, changes the number and fails here first.
-  const sites = [...src.matchAll(/\bcount\((.*)\)\s*$/gm)].map((m) => m[1]!);
-  assert.deepEqual(sites, [
-    '"n_gw_sweep_reached", len(reached)',
-    '"n_gw_sweep_timeout", sum(1 for w in sweep.values() if w == "timeout")',
-    'f"n_gw_sweep_{sweep[p]}_{p}", 1',
-    'f"k_{k}", v',
-  ], "guest count() calls changed: update GUEST_COUNTS and this list");
-  // The sweep template: ports 1-1024, the words connected and refused.
-  assert.ok(src.includes("range(1, 1025)") && src.includes('w in ("connected", "refused")'),
-            "sweep ports or words changed");
-  for (const w of ["connected", "refused"]) {
-    for (const p of [1, 1024]) assert.ok(GUEST_COUNTS.has(`n_gw_sweep_${w}_${p}`), `${w}_${p}`);
+test("the guest is sent one vocabulary, from table.mts", () => {
+  const v = guestVocab("research");
+  // Only its own position's probes: a scraper probe is not the research guest's to print.
+  assert.ok(v.probes.includes("n_gw_sweep") && !v.probes.includes("s_gw_8124"));
+  assert.ok(guestVocab("scraper").probes.includes("s_gw_8124"));
+  // The probes' own diagnostic words and the operator residual words are listed.
+  for (const w of ["short_connect", "operator_no_answer", "operator_http_502", "gate_403"]) {
+    assert.ok(v.words.includes(w), w);
   }
-  // The scan template: every key scan()'s counter is written under, anywhere in the file.
-  const keys = new Set([...src.matchAll(/\bn\[["']([a-z_]+)["']\]|^\s*n = \{([^}]*)\}/gm)]
-    .flatMap((m) => m[1] !== undefined ? [m[1]] : [...m[2]!.matchAll(/["']([a-z_]+)["']/g)].map((k) => k[1]!)));
-  assert.ok(keys.size >= 6, "scan counter changed");
-  for (const k of keys) assert.ok(GUEST_COUNTS.has(`k_${k}`), `k_${k}`);
+  assert.deepEqual(new Set(v.counts), GUEST_COUNTS);
+  assert.deepEqual(v.http, [...HTTP_STATUSES]);
+  // It survives the stdin JSON unchanged.
+  assert.deepEqual(JSON.parse(JSON.stringify(v)), v);
 });
 
 test("a pull writes each file new, 0600, and never over an existing one", () => {
