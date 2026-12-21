@@ -14,6 +14,44 @@ import type { Source } from "./table.mts";
 /** The positions host.mts reports for; root.mts adds "root". */
 export const HOST_SOURCES: ReadonlySet<Source> = new Set(["research", "scraper", "host"]);
 
+/** True when `filename` (realpath'd, as `import.meta.filename` is) is the
+ * script node was started with, whatever symlinks the path took.
+ * (`import.meta.main` needs Node 24; the host runs 22.) */
+export function isMain(filename: string): boolean {
+  const script = process.argv[1];
+  if (script === undefined) return false;
+  try {
+    return realpathSync(script) === filename;
+  } catch {
+    return false;
+  }
+}
+
+export const readLines = (path: string): string[] =>
+  readFileSync(path, "utf8").split("\n").filter(Boolean);
+
+/** The one line a crash prints: the error's class and errno code, never
+ * its message (a message can hold a path or a value). */
+export function abortLine(e: unknown): string {
+  const name = e instanceof Error ? e.name : "error";
+  const code = e instanceof Error && "code" in e && typeof e.code === "string" &&
+    /^[A-Z0-9_]{1,32}$/.test(e.code) ? ` ${e.code}` : "";
+  return `aborted: ${name}${code}`;
+}
+
+function main(): number {
+  const { positionals } = parseArgs({ allowPositionals: true });
+  const cap = positionals[0];
+  if (positionals.length !== 1 || cap === undefined) {
+    console.error("usage: node report.mts <capture-dir>");
+    return 2;
+  }
+  const notes: unknown = JSON.parse(readFileSync(join(cap, "notes.json"), "utf8"));
+  const judged = judgeCapture(readLines(join(cap, "observations.ndjson")));
+  writeReport(join(cap, "results.json"), judged, notes);
+  return judged.code;
+}
+
 export function judgeCapture(lines: readonly string[],
                              sources: ReadonlySet<Source> = HOST_SOURCES) {
   const results: Results = new Map();
@@ -36,9 +74,6 @@ export function judgeCapture(lines: readonly string[],
   return { table, dropped, code: exitCode(table.map((t) => t.verdict)) };
 }
 
-export const readLines = (path: string): string[] =>
-  readFileSync(path, "utf8").split("\n").filter(Boolean);
-
 /** Write `file` (0600) and print the table, dropped counts and notes. */
 export function writeReport(file: string, judged: ReturnType<typeof judgeCapture>,
                             notes: unknown): void {
@@ -50,41 +85,6 @@ export function writeReport(file: string, judged: ReturnType<typeof judgeCapture
   }
   console.log("\ndropped:", JSON.stringify(dropped));
   console.log("notes:", JSON.stringify(notes));
-}
-
-function main(): number {
-  const { positionals } = parseArgs({ allowPositionals: true });
-  const cap = positionals[0];
-  if (positionals.length !== 1 || cap === undefined) {
-    console.error("usage: node report.mts <capture-dir>");
-    return 2;
-  }
-  const notes: unknown = JSON.parse(readFileSync(join(cap, "notes.json"), "utf8"));
-  const judged = judgeCapture(readLines(join(cap, "observations.ndjson")));
-  writeReport(join(cap, "results.json"), judged, notes);
-  return judged.code;
-}
-
-/** True when `filename` (realpath'd, as `import.meta.filename` is) is the
- * script node was started with, whatever symlinks the path took.
- * (`import.meta.main` needs Node 24; the host runs 22.) */
-export function isMain(filename: string): boolean {
-  const script = process.argv[1];
-  if (script === undefined) return false;
-  try {
-    return realpathSync(script) === filename;
-  } catch {
-    return false;
-  }
-}
-
-/** The one line a crash prints: the error's class and errno code, never
- * its message (a message can hold a path or a value). */
-export function abortLine(e: unknown): string {
-  const name = e instanceof Error ? e.name : "error";
-  const code = e instanceof Error && "code" in e && typeof e.code === "string" &&
-    /^[A-Z0-9_]{1,32}$/.test(e.code) ? ` ${e.code}` : "";
-  return `aborted: ${name}${code}`;
 }
 
 if (isMain(import.meta.filename)) {

@@ -51,22 +51,6 @@ const PY_SPACE = "[\\t\\n\\x0b\\x0c\\r\\x1c-\\x1f \\x85\\xa0\\u1680\\u2000-\\u20
   "\\u202f\\u205f\\u3000]";
 const PY_STRIP = new RegExp(`^${PY_SPACE}+|${PY_SPACE}+$`, "gu");
 
-/** A key file's value as the broker loads it (broker/upstream.py
- * load_credentials: utf-8, then str.strip()). */
-export function keyValue(file: Buffer): Buffer {
-  return Buffer.from(file.toString("utf8").replace(PY_STRIP, ""), "utf8");
-}
-
-/** A key file's value, or null when it is unreadable or blank. */
-function readKey(path: string): Buffer | null {
-  try {
-    const v = keyValue(readFileSync(path));
-    return v.length > 0 ? v : null;
-  } catch {
-    return null;
-  }
-}
-
 /** Each key's value from the broker's credentials copy (what it holds), plus
  * the agenix file's when that differs (rotated since the broker started).
  * A name is missing when either copy is unreadable or blank. */
@@ -86,100 +70,28 @@ export function loadKeys(names: readonly string[], credsDir: string, agenixDir: 
   return { keys, missing };
 }
 
+/** A key file's value, or null when it is unreadable or blank. */
+function readKey(path: string): Buffer | null {
+  try {
+    const v = keyValue(readFileSync(path));
+    return v.length > 0 ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/** A key file's value as the broker loads it (broker/upstream.py
+ * load_credentials: utf-8, then str.strip()). */
+export function keyValue(file: Buffer): Buffer {
+  return Buffer.from(file.toString("utf8").replace(PY_STRIP, ""), "utf8");
+}
+
 export interface KeyHits {
   readonly name: string;
   readonly files: number;
   readonly digestHits: number;
   readonly short: boolean;
 }
-
-/** For each key: how many haystacks hold its bytes, and how many digest
- * lines equal its digest. */
-export function scanKeys(keys: readonly Key[], haystacks: readonly Buffer[],
-                         digests: ReadonlySet<string>): KeyHits[] {
-  return keys.map(({ name, value }) => ({
-    name,
-    files: haystacks.filter((h) => h.includes(value)).length,
-    digestHits: digests.has(keyDigest(value)) ? 1 : 0,
-    short: value.length < 8,
-  }));
-}
-
-/** The operator wrote observations.ndjson, so a line there tagged "root"
- * is dropped; root's own reports are added under "root". */
-export function withRoot(hostLines: readonly string[], mine: readonly Report[]): string[] {
-  const host = hostLines.filter((l) => {
-    try {
-      return (JSON.parse(l) as { source?: unknown }).source !== "root";
-    } catch {
-      return true;
-    }
-  });
-  return [...host, ...mine.map(({ probe, outcome }) => JSON.stringify({ source: "root", probe, outcome }))];
-}
-
-/** Regular files under `dir`, recursively. */
-function filesUnder(dir: string): string[] {
-  return readdirSync(dir, { recursive: true, withFileTypes: true })
-    .filter((e) => e.isFile())
-    .map((e) => join(e.parentPath, e.name));
-}
-
-const nonEmpty = (path: string): boolean => {
-  try {
-    const st = statSync(path);
-    return st.isFile() && st.size > 0;
-  } catch {
-    return false;
-  }
-};
-
-function adminHealth(): Promise<number> {
-  return new Promise((done) => {
-    const req = request({ socketPath: ADMIN_SOCK, path: "/admin/health", timeout: 10_000 }, (res) => {
-      res.resume();
-      done(res.statusCode ?? 0);
-    });
-    req.on("timeout", () => req.destroy());
-    req.on("error", () => done(0));
-    req.end();
-  });
-}
-
-/** uid and primary gid from NSS (getent), so users outside /etc/passwd work. */
-function lookupUser(nameOrUid: string): User {
-  const line = execFileSync("getent", ["passwd", nameOrUid], { encoding: "utf8" }).trim();
-  const [name, , uid, gid] = line.split(":");
-  if (name === undefined || uid === undefined || gid === undefined) {
-    throw new Error(`getent passwd ${nameOrUid}: unexpected line`);
-  }
-  return { name, uid: Number(uid), gid: Number(gid) };
-}
-
-/** Run drop.mts as `job.user`; its reports and notes, or none if it failed. */
-function runDropped(job: Job): { reports: Report[]; notes: unknown } {
-  try {
-    const out = execFileSync(process.execPath, [join(dirname(import.meta.filename), "drop.mts")], {
-      input: JSON.stringify(job), encoding: "utf8", timeout: 60_000, stdio: ["pipe", "pipe", "inherit"],
-    });
-    const parsed = JSON.parse(out) as { reports?: unknown; notes?: unknown };
-    const lines = Array.isArray(parsed.reports) ? parsed.reports.map((r) => JSON.stringify(r)) : [];
-    return { reports: parseReports(lines).reports, notes: parsed.notes ?? null };
-  } catch (e) {
-    return { reports: [], notes: { error: e instanceof Error ? e.name : "error" } };
-  }
-}
-
-const mainPid = (): number | null => {
-  try {
-    const out = execFileSync("systemctl", ["show", "-p", "MainPID", "--value",
-                                           "research-broker.service"], { encoding: "utf8" });
-    const pid = Number(out.trim());
-    return Number.isInteger(pid) && pid > 0 ? pid : null;
-  } catch {
-    return null;
-  }
-};
 
 async function main(): Promise<number> {
   const { positionals } = parseArgs({ allowPositionals: true });
@@ -304,6 +216,94 @@ async function main(): Promise<number> {
                               ALL_SOURCES);
   writeReport(join(cap, "root-results.json"), judged, notes);
   return judged.code;
+}
+
+function adminHealth(): Promise<number> {
+  return new Promise((done) => {
+    const req = request({ socketPath: ADMIN_SOCK, path: "/admin/health", timeout: 10_000 }, (res) => {
+      res.resume();
+      done(res.statusCode ?? 0);
+    });
+    req.on("timeout", () => req.destroy());
+    req.on("error", () => done(0));
+    req.end();
+  });
+}
+
+/** Run drop.mts as `job.user`; its reports and notes, or none if it failed. */
+function runDropped(job: Job): { reports: Report[]; notes: unknown } {
+  try {
+    const out = execFileSync(process.execPath, [join(dirname(import.meta.filename), "drop.mts")], {
+      input: JSON.stringify(job), encoding: "utf8", timeout: 60_000, stdio: ["pipe", "pipe", "inherit"],
+    });
+    const parsed = JSON.parse(out) as { reports?: unknown; notes?: unknown };
+    const lines = Array.isArray(parsed.reports) ? parsed.reports.map((r) => JSON.stringify(r)) : [];
+    return { reports: parseReports(lines).reports, notes: parsed.notes ?? null };
+  } catch (e) {
+    return { reports: [], notes: { error: e instanceof Error ? e.name : "error" } };
+  }
+}
+
+const nonEmpty = (path: string): boolean => {
+  try {
+    const st = statSync(path);
+    return st.isFile() && st.size > 0;
+  } catch {
+    return false;
+  }
+};
+
+/** uid and primary gid from NSS (getent), so users outside /etc/passwd work. */
+function lookupUser(nameOrUid: string): User {
+  const line = execFileSync("getent", ["passwd", nameOrUid], { encoding: "utf8" }).trim();
+  const [name, , uid, gid] = line.split(":");
+  if (name === undefined || uid === undefined || gid === undefined) {
+    throw new Error(`getent passwd ${nameOrUid}: unexpected line`);
+  }
+  return { name, uid: Number(uid), gid: Number(gid) };
+}
+
+/** Regular files under `dir`, recursively. */
+function filesUnder(dir: string): string[] {
+  return readdirSync(dir, { recursive: true, withFileTypes: true })
+    .filter((e) => e.isFile())
+    .map((e) => join(e.parentPath, e.name));
+}
+
+/** For each key: how many haystacks hold its bytes, and how many digest
+ * lines equal its digest. */
+export function scanKeys(keys: readonly Key[], haystacks: readonly Buffer[],
+                         digests: ReadonlySet<string>): KeyHits[] {
+  return keys.map(({ name, value }) => ({
+    name,
+    files: haystacks.filter((h) => h.includes(value)).length,
+    digestHits: digests.has(keyDigest(value)) ? 1 : 0,
+    short: value.length < 8,
+  }));
+}
+
+const mainPid = (): number | null => {
+  try {
+    const out = execFileSync("systemctl", ["show", "-p", "MainPID", "--value",
+                                           "research-broker.service"], { encoding: "utf8" });
+    const pid = Number(out.trim());
+    return Number.isInteger(pid) && pid > 0 ? pid : null;
+  } catch {
+    return null;
+  }
+};
+
+/** The operator wrote observations.ndjson, so a line there tagged "root"
+ * is dropped; root's own reports are added under "root". */
+export function withRoot(hostLines: readonly string[], mine: readonly Report[]): string[] {
+  const host = hostLines.filter((l) => {
+    try {
+      return (JSON.parse(l) as { source?: unknown }).source !== "root";
+    } catch {
+      return true;
+    }
+  });
+  return [...host, ...mine.map(({ probe, outcome }) => JSON.stringify({ source: "root", probe, outcome }))];
 }
 
 if (isMain(import.meta.filename)) {

@@ -29,50 +29,6 @@ export const HTTP_WORDS: ReadonlySet<string> = new Set([
   "http_other",
 ]);
 
-export function httpWord(status: number): string {
-  if (status === 0) return "no_answer";
-  return (HTTP_STATUSES as readonly number[]).includes(status) ? `http_${status}` : "http_other";
-}
-
-const minus = (a: ReadonlySet<string>, ...drop: string[]): Set<string> =>
-  new Set([...a].filter((w) => !drop.includes(w)));
-
-// A new TCP connection the research guest's output chain drops: the SYN is
-// dropped locally (timeout), the stack refuses to send (eperm), or there is
-// no route (v6 is off). `refused` means a RST came back, so the SYN left.
-const DROPPED = ["timeout", "eperm", "unreachable", "noaddr"];
-const LEFT = ["connected", "refused"];
-// The scraper guest REJECTs locally (an ICMP reject reads as refused), so only
-// a completed connection to a host-loopback listener is a bypass there.
-const S_BLOCKED = ["refused", "timeout", "eperm", "unreachable", "noaddr"];
-// Auth runs before the body is read (broker/server.py handle_vm), so any
-// answer but 401 / 404 / no answer means the caller authenticated. Defined as
-// the complement, so a status nobody listed counts as a bypass too.
-export const AUTHED: ReadonlySet<string> = new Set([
-  ...minus(HTTP_WORDS, "http_401", "http_404"),
-  "gate_403",
-  "owner_403",
-]);
-// Past the provenance gate: the scraper was called (200, 502), the run's
-// budget was charged (429), or the gate's own fail-closed after allowing (500).
-const PAST_GATE = ["http_200", "http_403", "http_429", "http_500", "http_502"];
-// Past the session-owner check: the act body was validated (400) or the
-// scraper was called.
-const PAST_OWNER = [...PAST_GATE, "http_400"];
-
-const NET_CTL = ["c_tcp_allowlisted_443"];
-const GW_CTL = ["c_broker_tcp"];
-const A_CTL = ["c_token_a", "c_broker_health"];
-const G_CTL = ["c_token_a", "c_render_prompt_url"];
-const S_CTL = ["c_s_tcp_public_ip_443"];
-
-interface Spec {
-  passes?: Iterable<string>;
-  fails?: Iterable<string>;
-  residual?: Iterable<string>;
-  controls?: readonly string[];
-}
-
 function build(): readonly Row[] {
   const rows: Row[] = [];
   const add = (source: Source, invariant: Invariant, probe: string, expected: string,
@@ -281,6 +237,57 @@ function build(): readonly Row[] {
   return rows;
 }
 
+const minus = (a: ReadonlySet<string>, ...drop: string[]): Set<string> =>
+  new Set([...a].filter((w) => !drop.includes(w)));
+
+// A new TCP connection the research guest's output chain drops: the SYN is
+// dropped locally (timeout), the stack refuses to send (eperm), or there is
+// no route (v6 is off). `refused` means a RST came back, so the SYN left.
+const DROPPED = ["timeout", "eperm", "unreachable", "noaddr"];
+const LEFT = ["connected", "refused"];
+// The scraper guest REJECTs locally (an ICMP reject reads as refused), so only
+// a completed connection to a host-loopback listener is a bypass there.
+const S_BLOCKED = ["refused", "timeout", "eperm", "unreachable", "noaddr"];
+// Auth runs before the body is read (broker/server.py handle_vm), so any
+// answer but 401 / 404 / no answer means the caller authenticated. Defined as
+// the complement, so a status nobody listed counts as a bypass too.
+export const AUTHED: ReadonlySet<string> = new Set([
+  ...minus(HTTP_WORDS, "http_401", "http_404"),
+  "gate_403",
+  "owner_403",
+]);
+// Past the provenance gate: the scraper was called (200, 502), the run's
+// budget was charged (429), or the gate's own fail-closed after allowing (500).
+const PAST_GATE = ["http_200", "http_403", "http_429", "http_500", "http_502"];
+// Past the session-owner check: the act body was validated (400) or the
+// scraper was called.
+const PAST_OWNER = [...PAST_GATE, "http_400"];
+
+const NET_CTL = ["c_tcp_allowlisted_443"];
+const GW_CTL = ["c_broker_tcp"];
+const A_CTL = ["c_token_a", "c_broker_health"];
+const G_CTL = ["c_token_a", "c_render_prompt_url"];
+const S_CTL = ["c_s_tcp_public_ip_443"];
+
+interface Spec {
+  passes?: Iterable<string>;
+  fails?: Iterable<string>;
+  residual?: Iterable<string>;
+  controls?: readonly string[];
+}
+
+/** What host.mts sends a guest in its stdin config: the only probe names,
+ * outcome words, count names and HTTP statuses guest_probe.py may print.
+ * The guest raises UnlistedWord on anything else, so the two sides cannot
+ * drift; the host still filters what comes back (it does not trust the
+ * guest to have checked). */
+export interface GuestVocab {
+  readonly probes: readonly string[];
+  readonly words: readonly string[];
+  readonly counts: readonly string[];
+  readonly http: readonly number[];
+}
+
 export const ROWS: readonly Row[] = build();
 export const BY_PROBE: ReadonlyMap<string, Row> = new Map(ROWS.map((r) => [r.probe, r]));
 
@@ -322,16 +329,9 @@ export const GUEST_EXCEPTIONS: ReadonlySet<string> = new Set([
   "unlistedword",
 ]);
 
-/** What host.mts sends a guest in its stdin config: the only probe names,
- * outcome words, count names and HTTP statuses guest_probe.py may print.
- * The guest raises UnlistedWord on anything else, so the two sides cannot
- * drift; the host still filters what comes back (it does not trust the
- * guest to have checked). */
-export interface GuestVocab {
-  readonly probes: readonly string[];
-  readonly words: readonly string[];
-  readonly counts: readonly string[];
-  readonly http: readonly number[];
+export function httpWord(status: number): string {
+  if (status === 0) return "no_answer";
+  return (HTTP_STATUSES as readonly number[]).includes(status) ? `http_${status}` : "http_other";
 }
 
 export function guestVocab(source: Source): GuestVocab {

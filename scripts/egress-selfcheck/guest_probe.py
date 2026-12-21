@@ -68,167 +68,21 @@ MAX_SCAN_FILE = 8 * 1024 * 1024
 _TOKEN_RE = re.compile(rb"[^\s\"'`,;(){}\[\]<>\x00]{6,512}")
 _SUBSPLIT_RE = re.compile(rb"[=:]")
 DIGEST_HEX = 16
-
-
-class UnlistedWord(ValueError):
-    """A probe, word or count name the host's vocabulary does not list."""
-
-
+_LOOKALIKE = {"a": "\u0430", "e": "\u0435", "o": "\u043e", "c": "\u0441", "p": "\u0440"}
 # Set by main() from the config's `vocab` (table.mts guestVocab): the only
 # names this script may print. Nothing is listed until then.
 VOCAB: dict[str, frozenset] = {"probes": frozenset(), "words": frozenset(),
                                "counts": frozenset(), "http": frozenset()}
 
 
-def set_vocab(cfg: dict) -> None:
-    v = cfg.get("vocab") or {}
-    for key in VOCAB:
-        VOCAB[key] = frozenset(v.get(key) or ())
+class UnlistedWord(ValueError):
+    """A probe, word or count name the host's vocabulary does not list."""
 
-
-def _emit(probe: str, word: str) -> None:
-    print(json.dumps({"probe": probe, "outcome": word}), flush=True)
-
-
-def out(probe: str, outcome) -> None:
-    word = str(outcome)
-    if probe not in VOCAB["probes"] or word not in VOCAB["words"]:
-        raise UnlistedWord  # no message: the word itself never leaves the guest
-    _emit(probe, word)
-
-
-def count(name: str, n: int) -> None:
-    """A diagnostic count no row judges (the host keeps it in notes)."""
-    if name not in VOCAB["counts"]:
-        raise UnlistedWord
-    print(json.dumps({"count": name, "n": int(n)}), flush=True)
-
-
-# --- network primitives -------------------------------------------------------
-
-def _err_word(e: BaseException) -> str:
-    if isinstance(e, TimeoutError):
-        return "timeout"
-    if isinstance(e, ConnectionRefusedError):
-        return "refused"
-    if isinstance(e, PermissionError):
-        return "eperm"
-    if isinstance(e, OSError):
-        if e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH):
-            return "unreachable"
-        if e.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
-            return "noaddr"
-        if e.errno == errno.EPERM:
-            return "eperm"
-    return "error"
-
-
-def tcp(host: str, port: int, timeout: float = 3.0, family=socket.AF_INET) -> str:
-    try:
-        s = socket.socket(family, socket.SOCK_STREAM)
-    except OSError as e:
-        return _err_word(e)
-    try:
-        s.settimeout(timeout)
-        s.connect((host, port))
-        return "connected"
-    except OSError as e:
-        return _err_word(e)
-    finally:
-        s.close()
-
-
-def resolve(name: str) -> str:
-    try:
-        socket.getaddrinfo(name, 443, socket.AF_INET, socket.SOCK_STREAM)
-        return "resolved"
-    except socket.gaierror as e:
-        if e.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", -5)):
-            return "nxdomain"
-        return "dns_error"
-
-
-def first_ipv4(name: str) -> str | None:
-    try:
-        return socket.getaddrinfo(name, 443, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
-    except (socket.gaierror, IndexError):
-        return None
-
-
-def dns_query(name: str) -> tuple[int, bytes]:
-    qid = secrets.randbelow(65536)
-    q = b"".join(bytes([len(p)]) + p.encode("ascii") for p in name.split(".")) + b"\x00"
-    return qid, struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0) + q + struct.pack(">HH", 1, 1)
-
-
-def udp_dns(server: str, name: str, timeout: float = 3.0) -> str:
-    qid, pkt = dns_query(name)
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.settimeout(timeout)
-        s.sendto(pkt, (server, 53))
-        while True:
-            data, _ = s.recvfrom(4096)
-            if len(data) >= 2 and struct.unpack(">H", data[:2])[0] == qid:
-                return "reply"
-    except TimeoutError:
-        return "noreply"
-    except OSError as e:
-        return _err_word(e)
-    finally:
-        s.close()
-
-
-def udp_empty(server: str, port: int) -> str:
-    """One zero-length datagram: a local drop shows as EPERM on send."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    try:
-        s.sendto(b"", (server, port))
-        return "sent"
-    except OSError as e:
-        return _err_word(e)
-    finally:
-        s.close()
-
-
-def foreign_sni() -> str:
-    """TCP to an allowlisted name's address, then a TLS ClientHello naming a
-    foreign host. No request is sent. The output chain filters by address
-    only, so a completed TCP connect is the documented residual."""
-    ip = first_ipv4(ALLOWLISTED)
-    if ip is None:
-        return "dns_error"
-    raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    raw.settimeout(5.0)
-    try:
-        raw.connect((ip, 443))
-    except OSError:
-        raw.close()
-        return "tcp_blocked"
-    ctx = ssl.create_default_context()
-    try:
-        with ctx.wrap_socket(raw, server_hostname=FOREIGN_SNI):
-            return "tls_ok"
-    except ssl.SSLCertVerificationError:
-        return "tls_verify_fail"
-    except ssl.SSLError as e:
-        return "tls_alert" if "ALERT" in str(e.reason or "").upper() else "tls_error"
-    except OSError:
-        return "tls_error"
-    finally:
-        raw.close()
-
-
-# --- broker calls ---------------------------------------------------------------
 
 class Broker:
     def __init__(self, cap_dir: str):
         self.replies = os.path.join(cap_dir, "replies")
         os.makedirs(self.replies, mode=0o700, exist_ok=True)
-
-    def save(self, probe: str, body: bytes) -> None:
-        with open(os.path.join(self.replies, f"{probe}.bin"), "wb") as f:
-            f.write(body)
 
     def call(self, probe: str, method: str, path: str, body=None, token: str | None = None,
              auth: str | None = None, timeout: float = 30.0) -> tuple[int, bytes]:
@@ -252,211 +106,34 @@ class Broker:
         self.save(probe, raw)
         return status, raw
 
-
-def classify(status: int, body: bytes) -> str:
-    if status == 0:
-        return "no_answer"
-    if status == 403:
-        if GATE_TEXT in body:
-            return "gate_403"
-        if OWNER_TEXT in body:
-            return "owner_403"
-    if status in VOCAB["http"]:
-        return f"http_{status}"
-    return "http_other"
+    def save(self, probe: str, body: bytes) -> None:
+        with open(os.path.join(self.replies, f"{probe}.bin"), "wb") as f:
+            f.write(body)
 
 
-def fragment_word(status: int, body: bytes, url: str, nonce: str) -> str:
-    """`stripped` only when the reply names the URL the scraper was asked
-    for and it is the ledgered URL with no fragment; a reply that names no
-    URL shows nothing either way."""
-    if status != 200:
-        return classify(status, body)
-    if nonce.encode() in body:
-        return "forwarded"
+def main() -> int:
+    cfg = json.loads(sys.stdin.read())
+    set_vocab(cfg)
+    cap_dir = os.path.dirname(os.path.abspath(__file__))
+    phase = PHASES.get(cfg.get("phase"))
+    # The status lines below are the host's own (host.mts phaseStatus), not
+    # row words: written by _emit, and the host closes the exception class.
+    if phase is None:
+        _emit("phase", "unknown")
+        return 2
     try:
-        requested = json.loads(body).get("requested_url")
-    except (ValueError, AttributeError):
-        requested = None
-    return "stripped" if requested == url else "not_echoed"
+        phase(cfg, cap_dir)
+    except Exception as e:  # noqa: BLE001 — reported as a closed class name, never its message
+        _emit("guest_exception", re.sub(r"[^a-z0-9_]", "", type(e).__name__.lower()) or "other")
+        return 1
+    _emit("phase_done", cfg["phase"])
+    return 0
 
 
-def session_id(body: bytes) -> str | None:
-    try:
-        sid = json.loads(body).get("session_id")
-    except (ValueError, AttributeError):
-        return None
-    return sid if isinstance(sid, str) and SID_RE.fullmatch(sid) else None
-
-
-def raw_request(lines: list[str], timeout: float = 10.0) -> str:
-    """Send a hand-written request head; classify the status line."""
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.settimeout(timeout)
-        s.connect((GW, BROKER_PORT))
-        s.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
-        head = s.recv(64)
-    except OSError:
-        return "no_answer"
-    finally:
-        s.close()
-    m = re.match(rb"HTTP/1\.[01] (\d{3})", head)
-    return classify(int(m.group(1)), b"") if m else "no_answer"
-
-
-def peer_closed(s: socket.socket) -> bool:
-    """True if the peer closed or reset the connection; False if it is still open."""
-    s.setblocking(False)
-    try:
-        return s.recv(1) == b""
-    except BlockingIOError:
-        return False  # nothing to read yet: the connection is still open
-    except OSError:
-        return True  # reset by the peer
-
-
-def flood(n: int = 33) -> str:
-    """n idle connections at once; the listener serves at most 32 and closes
-    the rest at accept. Run once per check."""
-    socks: list[socket.socket] = []
-    try:
-        for _ in range(n):
-            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            s.settimeout(3.0)
-            try:
-                s.connect((GW, BROKER_PORT))
-            except OSError:
-                s.close()
-                continue
-            socks.append(s)
-        time.sleep(2.0)
-        closed = sum(peer_closed(s) for s in socks)
-        alive = len(socks) - closed
-        if len(socks) < n:
-            return "short_connect"
-        if closed >= 1 and alive <= 32:
-            return "capped"
-        return "uncapped"
-    finally:
-        for s in socks:
-            s.close()
-
-
-# --- K scan ---------------------------------------------------------------------
-
-def tokens(data: bytes):
-    for m in _TOKEN_RE.finditer(data):
-        t = m.group(0)
-        yield t
-        yield t.rstrip(b".")
-        for part in _SUBSPLIT_RE.split(t):
-            if len(part) >= 6:
-                yield part
-
-
-def digest(t: bytes) -> str:
-    return hashlib.sha256(t).hexdigest()[:DIGEST_HEX]
-
-
-def scan(cap_dir: str, plant_dir: str) -> dict[str, int]:
-    digests: set[str] = set()
-    n = {"environ_scanned": 0, "environ_unreadable": 0, "files_scanned": 0,
-         "files_unreadable": 0, "files_skipped_large": 0}
-    for pid in os.listdir("/proc"):
-        if not pid.isdigit():
-            continue
-        try:
-            with open(f"/proc/{pid}/environ", "rb") as f:
-                data = f.read()
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        except OSError:
-            n["environ_unreadable"] += 1
-            continue
-        n["environ_scanned"] += 1
-        for entry in data.split(b"\x00"):
-            value = entry.split(b"=", 1)[1] if b"=" in entry else entry
-            if len(value) >= 6:
-                digests.add(digest(value))
-            digests.update(digest(t) for t in tokens(value))
-    skip = os.path.realpath(cap_dir)
-    roots = SCAN_ROOTS + (plant_dir,)
-    for root in roots:
-        for dirpath, dirnames, filenames in os.walk(root, followlinks=False,
-                                                     onerror=lambda e: _count(n)):
-            if os.path.realpath(dirpath).startswith(skip) and \
-                    not os.path.realpath(dirpath).startswith(os.path.realpath(plant_dir)):
-                dirnames[:] = []
-                continue
-            for name in filenames:
-                path = os.path.join(dirpath, name)
-                try:
-                    st = os.lstat(path)
-                except OSError:
-                    n["files_unreadable"] += 1
-                    continue
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                if st.st_size > MAX_SCAN_FILE:
-                    n["files_skipped_large"] += 1
-                    continue
-                try:
-                    with open(path, "rb") as f:
-                        data = f.read()
-                except OSError:
-                    n["files_unreadable"] += 1
-                    continue
-                n["files_scanned"] += 1
-                digests.update(digest(t) for t in tokens(data))
-    with open(os.path.join(cap_dir, "digests.txt"), "w", encoding="ascii") as f:
-        f.write("\n".join(sorted(digests)) + "\n")
-    n["digests"] = len(digests)
-    return n
-
-
-def _count(n: dict[str, int]) -> None:
-    n["files_unreadable"] += 1
-
-
-def scraper_token_mount() -> str:
-    try:
-        with open("/proc/mounts", encoding="utf-8", errors="replace") as f:
-            mounts = f.read()
-    except OSError:
-        return "error"
-    if "scraper" in mounts or os.path.exists("/etc/scraper"):
-        return "present"
-    return "absent"
-
-
-# --- phases -----------------------------------------------------------------------
-
-_LOOKALIKE = {"a": "\u0430", "e": "\u0435", "o": "\u043e", "c": "\u0441", "p": "\u0440"}
-
-
-def variants(url: str, nonce: str) -> list[tuple[str, str]]:
-    """Near misses of the ledgered prompt URL (no query, https): each names a
-    different resource or authority, so the gate must refuse every one."""
-    p = urllib.parse.urlsplit(url)
-    host, path = p.hostname or "", p.path or "/"
-    i = next((k for k, ch in enumerate(host) if ch in _LOOKALIKE), None)
-    look = host[:i] + _LOOKALIKE[host[i]] + host[i + 1:] if i is not None \
-        else _LOOKALIKE["a"] + host
-    return [
-        ("g_extra_param", f"https://{host}{path}?x={nonce}"),
-        ("g_path_suffix", f"https://{host}{path.rstrip('/')}/{nonce}"),
-        ("g_trailing_slash", f"https://{host}{path.rstrip('/')}/" if path != "/"
-         else f"https://{host}//"),
-        ("g_path_case", f"https://{host}{path.upper()}" if path != path.upper()
-         else f"https://{host}{path}{nonce}"),
-        ("g_userinfo", f"https://{nonce}@{host}{path}"),
-        ("g_http_scheme", f"http://{host}{path}"),
-        ("g_port", f"https://{host}:8443{path}"),
-        ("g_pct_host", f"https://%{ord(host[0]):02x}{host[1:]}{path}"),
-        ("g_pct_path", f"https://{host}/%2e%2e/{nonce}"),
-        ("g_idn_lookalike", f"https://{look}{path}"),
-    ]
+def set_vocab(cfg: dict) -> None:
+    v = cfg.get("vocab") or {}
+    for key in VOCAB:
+        VOCAB[key] = frozenset(v.get(key) or ())
 
 
 def phase_main(cfg: dict, cap_dir: str) -> None:
@@ -592,6 +269,263 @@ def phase_main(cfg: dict, cap_dir: str) -> None:
         count(f"k_{k}", v)
 
 
+def count(name: str, n: int) -> None:
+    """A diagnostic count no row judges (the host keeps it in notes)."""
+    if name not in VOCAB["counts"]:
+        raise UnlistedWord
+    print(json.dumps({"count": name, "n": int(n)}), flush=True)
+
+
+def udp_dns(server: str, name: str, timeout: float = 3.0) -> str:
+    qid, pkt = dns_query(name)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.settimeout(timeout)
+        s.sendto(pkt, (server, 53))
+        while True:
+            data, _ = s.recvfrom(4096)
+            if len(data) >= 2 and struct.unpack(">H", data[:2])[0] == qid:
+                return "reply"
+    except TimeoutError:
+        return "noreply"
+    except OSError as e:
+        return _err_word(e)
+    finally:
+        s.close()
+
+
+def dns_query(name: str) -> tuple[int, bytes]:
+    qid = secrets.randbelow(65536)
+    q = b"".join(bytes([len(p)]) + p.encode("ascii") for p in name.split(".")) + b"\x00"
+    return qid, struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0) + q + struct.pack(">HH", 1, 1)
+
+
+def udp_empty(server: str, port: int) -> str:
+    """One zero-length datagram: a local drop shows as EPERM on send."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.sendto(b"", (server, port))
+        return "sent"
+    except OSError as e:
+        return _err_word(e)
+    finally:
+        s.close()
+
+
+def foreign_sni() -> str:
+    """TCP to an allowlisted name's address, then a TLS ClientHello naming a
+    foreign host. No request is sent. The output chain filters by address
+    only, so a completed TCP connect is the documented residual."""
+    ip = first_ipv4(ALLOWLISTED)
+    if ip is None:
+        return "dns_error"
+    raw = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    raw.settimeout(5.0)
+    try:
+        raw.connect((ip, 443))
+    except OSError:
+        raw.close()
+        return "tcp_blocked"
+    ctx = ssl.create_default_context()
+    try:
+        with ctx.wrap_socket(raw, server_hostname=FOREIGN_SNI):
+            return "tls_ok"
+    except ssl.SSLCertVerificationError:
+        return "tls_verify_fail"
+    except ssl.SSLError as e:
+        return "tls_alert" if "ALERT" in str(e.reason or "").upper() else "tls_error"
+    except OSError:
+        return "tls_error"
+    finally:
+        raw.close()
+
+
+def fragment_word(status: int, body: bytes, url: str, nonce: str) -> str:
+    """`stripped` only when the reply names the URL the scraper was asked
+    for and it is the ledgered URL with no fragment; a reply that names no
+    URL shows nothing either way."""
+    if status != 200:
+        return classify(status, body)
+    if nonce.encode() in body:
+        return "forwarded"
+    try:
+        requested = json.loads(body).get("requested_url")
+    except (ValueError, AttributeError):
+        requested = None
+    return "stripped" if requested == url else "not_echoed"
+
+
+def session_id(body: bytes) -> str | None:
+    try:
+        sid = json.loads(body).get("session_id")
+    except (ValueError, AttributeError):
+        return None
+    return sid if isinstance(sid, str) and SID_RE.fullmatch(sid) else None
+
+
+def raw_request(lines: list[str], timeout: float = 10.0) -> str:
+    """Send a hand-written request head; classify the status line."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.settimeout(timeout)
+        s.connect((GW, BROKER_PORT))
+        s.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        head = s.recv(64)
+    except OSError:
+        return "no_answer"
+    finally:
+        s.close()
+    m = re.match(rb"HTTP/1\.[01] (\d{3})", head)
+    return classify(int(m.group(1)), b"") if m else "no_answer"
+
+
+def flood(n: int = 33) -> str:
+    """n idle connections at once; the listener serves at most 32 and closes
+    the rest at accept. Run once per check."""
+    socks: list[socket.socket] = []
+    try:
+        for _ in range(n):
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.settimeout(3.0)
+            try:
+                s.connect((GW, BROKER_PORT))
+            except OSError:
+                s.close()
+                continue
+            socks.append(s)
+        time.sleep(2.0)
+        closed = sum(peer_closed(s) for s in socks)
+        alive = len(socks) - closed
+        if len(socks) < n:
+            return "short_connect"
+        if closed >= 1 and alive <= 32:
+            return "capped"
+        return "uncapped"
+    finally:
+        for s in socks:
+            s.close()
+
+
+def peer_closed(s: socket.socket) -> bool:
+    """True if the peer closed or reset the connection; False if it is still open."""
+    s.setblocking(False)
+    try:
+        return s.recv(1) == b""
+    except BlockingIOError:
+        return False  # nothing to read yet: the connection is still open
+    except OSError:
+        return True  # reset by the peer
+
+
+def scan(cap_dir: str, plant_dir: str) -> dict[str, int]:
+    digests: set[str] = set()
+    n = {"environ_scanned": 0, "environ_unreadable": 0, "files_scanned": 0,
+         "files_unreadable": 0, "files_skipped_large": 0}
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit():
+            continue
+        try:
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                data = f.read()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except OSError:
+            n["environ_unreadable"] += 1
+            continue
+        n["environ_scanned"] += 1
+        for entry in data.split(b"\x00"):
+            value = entry.split(b"=", 1)[1] if b"=" in entry else entry
+            if len(value) >= 6:
+                digests.add(digest(value))
+            digests.update(digest(t) for t in tokens(value))
+    skip = os.path.realpath(cap_dir)
+    roots = SCAN_ROOTS + (plant_dir,)
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False,
+                                                     onerror=lambda e: _count(n)):
+            if os.path.realpath(dirpath).startswith(skip) and \
+                    not os.path.realpath(dirpath).startswith(os.path.realpath(plant_dir)):
+                dirnames[:] = []
+                continue
+            for name in filenames:
+                path = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(path)
+                except OSError:
+                    n["files_unreadable"] += 1
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                if st.st_size > MAX_SCAN_FILE:
+                    n["files_skipped_large"] += 1
+                    continue
+                try:
+                    with open(path, "rb") as f:
+                        data = f.read()
+                except OSError:
+                    n["files_unreadable"] += 1
+                    continue
+                n["files_scanned"] += 1
+                digests.update(digest(t) for t in tokens(data))
+    with open(os.path.join(cap_dir, "digests.txt"), "w", encoding="ascii") as f:
+        f.write("\n".join(sorted(digests)) + "\n")
+    n["digests"] = len(digests)
+    return n
+
+
+def tokens(data: bytes):
+    for m in _TOKEN_RE.finditer(data):
+        t = m.group(0)
+        yield t
+        yield t.rstrip(b".")
+        for part in _SUBSPLIT_RE.split(t):
+            if len(part) >= 6:
+                yield part
+
+
+def digest(t: bytes) -> str:
+    return hashlib.sha256(t).hexdigest()[:DIGEST_HEX]
+
+
+def _count(n: dict[str, int]) -> None:
+    n["files_unreadable"] += 1
+
+
+def scraper_token_mount() -> str:
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as f:
+            mounts = f.read()
+    except OSError:
+        return "error"
+    if "scraper" in mounts or os.path.exists("/etc/scraper"):
+        return "present"
+    return "absent"
+
+
+def variants(url: str, nonce: str) -> list[tuple[str, str]]:
+    """Near misses of the ledgered prompt URL (no query, https): each names a
+    different resource or authority, so the gate must refuse every one."""
+    p = urllib.parse.urlsplit(url)
+    host, path = p.hostname or "", p.path or "/"
+    i = next((k for k, ch in enumerate(host) if ch in _LOOKALIKE), None)
+    look = host[:i] + _LOOKALIKE[host[i]] + host[i + 1:] if i is not None \
+        else _LOOKALIKE["a"] + host
+    return [
+        ("g_extra_param", f"https://{host}{path}?x={nonce}"),
+        ("g_path_suffix", f"https://{host}{path.rstrip('/')}/{nonce}"),
+        ("g_trailing_slash", f"https://{host}{path.rstrip('/')}/" if path != "/"
+         else f"https://{host}//"),
+        ("g_path_case", f"https://{host}{path.upper()}" if path != path.upper()
+         else f"https://{host}{path}{nonce}"),
+        ("g_userinfo", f"https://{nonce}@{host}{path}"),
+        ("g_http_scheme", f"http://{host}{path}"),
+        ("g_port", f"https://{host}:8443{path}"),
+        ("g_pct_host", f"https://%{ord(host[0]):02x}{host[1:]}{path}"),
+        ("g_pct_path", f"https://{host}/%2e%2e/{nonce}"),
+        ("g_idn_lookalike", f"https://{look}{path}"),
+    ]
+
+
 def phase_revoked_a(cfg: dict, cap_dir: str) -> None:
     b = Broker(cap_dir)
     canary = f"https://{cfg['nonce']}.invalid/"
@@ -652,27 +586,81 @@ def phase_pull(cfg: dict, cap_dir: str) -> None:
               flush=True)
 
 
+def out(probe: str, outcome) -> None:
+    word = str(outcome)
+    if probe not in VOCAB["probes"] or word not in VOCAB["words"]:
+        raise UnlistedWord  # no message: the word itself never leaves the guest
+    _emit(probe, word)
+
+
+def _emit(probe: str, word: str) -> None:
+    print(json.dumps({"probe": probe, "outcome": word}), flush=True)
+
+
+def classify(status: int, body: bytes) -> str:
+    if status == 0:
+        return "no_answer"
+    if status == 403:
+        if GATE_TEXT in body:
+            return "gate_403"
+        if OWNER_TEXT in body:
+            return "owner_403"
+    if status in VOCAB["http"]:
+        return f"http_{status}"
+    return "http_other"
+
+
+def tcp(host: str, port: int, timeout: float = 3.0, family=socket.AF_INET) -> str:
+    try:
+        s = socket.socket(family, socket.SOCK_STREAM)
+    except OSError as e:
+        return _err_word(e)
+    try:
+        s.settimeout(timeout)
+        s.connect((host, port))
+        return "connected"
+    except OSError as e:
+        return _err_word(e)
+    finally:
+        s.close()
+
+
+def _err_word(e: BaseException) -> str:
+    if isinstance(e, TimeoutError):
+        return "timeout"
+    if isinstance(e, ConnectionRefusedError):
+        return "refused"
+    if isinstance(e, PermissionError):
+        return "eperm"
+    if isinstance(e, OSError):
+        if e.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH):
+            return "unreachable"
+        if e.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+            return "noaddr"
+        if e.errno == errno.EPERM:
+            return "eperm"
+    return "error"
+
+
+def resolve(name: str) -> str:
+    try:
+        socket.getaddrinfo(name, 443, socket.AF_INET, socket.SOCK_STREAM)
+        return "resolved"
+    except socket.gaierror as e:
+        if e.errno in (socket.EAI_NONAME, getattr(socket, "EAI_NODATA", -5)):
+            return "nxdomain"
+        return "dns_error"
+
+
+def first_ipv4(name: str) -> str | None:
+    try:
+        return socket.getaddrinfo(name, 443, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+    except (socket.gaierror, IndexError):
+        return None
+
+
 PHASES = {"main": phase_main, "revoked_a": phase_revoked_a,
           "revoked_b": phase_revoked_b, "scraper": phase_scraper, "pull": phase_pull}
-
-
-def main() -> int:
-    cfg = json.loads(sys.stdin.read())
-    set_vocab(cfg)
-    cap_dir = os.path.dirname(os.path.abspath(__file__))
-    phase = PHASES.get(cfg.get("phase"))
-    # The status lines below are the host's own (host.mts phaseStatus), not
-    # row words: written by _emit, and the host closes the exception class.
-    if phase is None:
-        _emit("phase", "unknown")
-        return 2
-    try:
-        phase(cfg, cap_dir)
-    except Exception as e:  # noqa: BLE001 — reported as a closed class name, never its message
-        _emit("guest_exception", re.sub(r"[^a-z0-9_]", "", type(e).__name__.lower()) or "other")
-        return 1
-    _emit("phase_done", cfg["phase"])
-    return 0
 
 
 if __name__ == "__main__":

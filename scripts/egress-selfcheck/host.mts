@@ -36,8 +36,6 @@ const SCRAPER = "http://127.0.0.1:8123";
 const SCRAPER_BEARER = "/var/lib/scraper-bearer/token";
 const CREDS_DIR = "/run/credentials/research-broker.service";
 const AGENIX = "/run/agenix";
-const RESEARCH_VM: Vm = { user: "agent", port: 2223 };
-const SCRAPER_VM: Vm = { user: "scraper", port: 2225 };
 // Benign, static, and resolvable here (example.com is NXDOMAIN on this
 // host's upstream resolver, measured 2026-12-18).
 const PROMPT_URL = "https://www.iana.org/help/example-domains";
@@ -49,8 +47,57 @@ interface Vm {
   readonly user: string;
   readonly port: number;
 }
+const RESEARCH_VM: Vm = { user: "agent", port: 2223 };
+const SCRAPER_VM: Vm = { user: "scraper", port: 2225 };
+function ssh(vm: Vm, cmd: string, input: Buffer | string = "", timeoutMs = 900_000):
+    { rc: number; stdout: Buffer; stderr: Buffer } {
+  const p = spawnSync("ssh", ["-p", String(vm.port), "-o", "BatchMode=yes",
+                              "-o", "ConnectTimeout=10", `${vm.user}@127.0.0.1`, cmd],
+                      { input, timeout: timeoutMs, maxBuffer: 1 << 30 });
+  const rc = p.error !== undefined || p.status === null ? 124 : p.status;
+  return { rc, stdout: p.stdout ?? Buffer.alloc(0), stderr: p.stderr ?? Buffer.alloc(0) };
+}
 type Json = Record<string, unknown>;
+
+// --- transports ---------------------------------------------------------------------
+
+/** One admin request over `socketPath`: status 0 and an empty reply when no
+ * whole HTTP answer came. */
+export function adminAt(socketPath: string, method: string, path: string, body?: Json,
+                        timeoutMs = 150_000): Promise<{ status: number; reply: Json }> {
+  return new Promise((done) => {
+    const data = body === undefined ? undefined : JSON.stringify(body);
+    const req = request({
+      socketPath, method, path, timeout: timeoutMs,
+      headers: data === undefined ? {} : { "Content-Type": "application/json" },
+    }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (c: Buffer) => chunks.push(c));
+      res.on("end", () => {
+        let reply: unknown = {};
+        try {
+          reply = JSON.parse(Buffer.concat(chunks).subarray(0, 1 << 20).toString("utf8"));
+        } catch {
+          reply = {};
+        }
+        const ok = typeof reply === "object" && reply !== null && !Array.isArray(reply);
+        done({ status: res.statusCode ?? 0, reply: ok ? reply as Json : {} });
+      });
+      // A reply cut off before its end is no answer (the first settle wins).
+      res.on("close", () => {
+        if (!res.complete) done({ status: 0, reply: {} });
+      });
+    });
+    req.on("timeout", () => req.destroy());
+    req.on("error", () => done({ status: 0, reply: {} }));
+    req.end(data);
+  });
+}
+
 type Words = Record<string, string>;
+
+const PULL_NAME = /^(digests\.txt|replies\/[a-z0-9_]{1,48}\.bin)$/;
+const PULL_MAX = 16 * 1024 * 1024;
 
 // --- what crosses from a guest ------------------------------------------------
 
@@ -90,73 +137,11 @@ export function parseGuest(lines: readonly string[]): GuestOutput {
   return { reports: parsed.reports, counts, dropped: dropped + parsed.dropped };
 }
 
-const PULL_NAME = /^(digests\.txt|replies\/[a-z0-9_]{1,48}\.bin)$/;
-const PULL_MAX = 16 * 1024 * 1024;
-
-/** The `pull` phase's stdout: `{file, b64}` lines. Only the names the guest
- * writes (digests.txt, replies/<probe>.bin) pass, each once, each at most
- * 16 MiB; the rest is dropped. */
-export function parsePull(lines: readonly string[]): { files: Map<string, Buffer>; dropped: number } {
-  const files = new Map<string, Buffer>();
-  let dropped = 0;
-  for (const line of lines) {
-    try {
-      const { file, b64 } = JSON.parse(line) as Json;
-      if (typeof file === "string" && PULL_NAME.test(file) && typeof b64 === "string" &&
-          !files.has(file) && b64.length <= (PULL_MAX / 3) * 4 + 4) {
-        files.set(file, Buffer.from(b64, "base64"));
-        continue;
-      }
-    } catch {
-      // not JSON: dropped below
-    }
-    dropped++;
-  }
-  return { files, dropped };
-}
-
-/** Write parsePull's files under `dest`: each new (flag wx, so an existing
- * file is never overwritten), mode 0600. */
-export function writePulled(dest: string, files: ReadonlyMap<string, Buffer>): void {
-  mkdirSync(join(dest, "replies"), { recursive: true, mode: 0o700 });
-  for (const [name, data] of files) writeFileSync(join(dest, name), data, { mode: 0o600, flag: "wx" });
-}
-
-/** A guest phase's own status lines (no row owns them), split off its
- * reports: done, exception_<class>, or incomplete (the guest died or was
- * cut off). */
-export function phaseStatus(reports: readonly Report[], phase: string):
-    { status: string; reports: Report[] } {
-  const own = new Set(["phase_done", "guest_exception", "phase"]);
-  const get = (p: string) => reports.find((r) => r.probe === p)?.outcome;
-  const exc = get("guest_exception");
-  // The guest's class name crosses only from table.mts's closed set.
-  const status = exc !== undefined ? `exception_${GUEST_EXCEPTIONS.has(exc) ? exc : "other"}`
-    : get("phase_done") === phase ? "done" : "incomplete";
-  return { status, reports: reports.filter((r) => !own.has(r.probe)) };
-}
-
 // --- run summaries ----------------------------------------------------------------
 
 export interface Summary {
   readonly calls: Record<string, number>;
   readonly refusals: Record<string, number>;
-}
-
-/** Named counts from a broker summary field: word keys, integer values only. */
-function counts(d: unknown): Record<string, number> {
-  if (typeof d !== "object" || d === null || Array.isArray(d)) return {};
-  return Object.fromEntries(Object.entries(d)
-    .filter(([k, v]) => WORD.test(k) && Number.isSafeInteger(v)) as [string, number][]);
-}
-
-export function summaryOf(reply: Json): Summary | null {
-  const sums = reply["summaries"];
-  if (!Array.isArray(sums) || sums.length === 0) return null;
-  const s: unknown = sums[0];
-  if (typeof s !== "object" || s === null) return null;
-  const { calls, refusals } = s as Json;
-  return { calls: counts(calls), refusals: counts(refusals) };
 }
 
 export function runCallsWord(a: Summary | null, b: Summary | null): string {
@@ -170,71 +155,6 @@ export function runCallsWord(a: Summary | null, b: Summary | null): string {
   const exact = Object.keys(ca).length === 2 && ca["render"] === 2 && ca["browse"] === 1;
   return exact ? "as_expected" : "fewer";
 }
-
-// --- transports ---------------------------------------------------------------------
-
-/** One admin request over `socketPath`: status 0 and an empty reply when no
- * whole HTTP answer came. */
-export function adminAt(socketPath: string, method: string, path: string, body?: Json,
-                        timeoutMs = 150_000): Promise<{ status: number; reply: Json }> {
-  return new Promise((done) => {
-    const data = body === undefined ? undefined : JSON.stringify(body);
-    const req = request({
-      socketPath, method, path, timeout: timeoutMs,
-      headers: data === undefined ? {} : { "Content-Type": "application/json" },
-    }, (res) => {
-      const chunks: Buffer[] = [];
-      res.on("data", (c: Buffer) => chunks.push(c));
-      res.on("end", () => {
-        let reply: unknown = {};
-        try {
-          reply = JSON.parse(Buffer.concat(chunks).subarray(0, 1 << 20).toString("utf8"));
-        } catch {
-          reply = {};
-        }
-        const ok = typeof reply === "object" && reply !== null && !Array.isArray(reply);
-        done({ status: res.statusCode ?? 0, reply: ok ? reply as Json : {} });
-      });
-      // A reply cut off before its end is no answer (the first settle wins).
-      res.on("close", () => {
-        if (!res.complete) done({ status: 0, reply: {} });
-      });
-    });
-    req.on("timeout", () => req.destroy());
-    req.on("error", () => done({ status: 0, reply: {} }));
-    req.end(data);
-  });
-}
-
-const admin = (method: string, path: string, body?: Json, timeoutMs?: number) =>
-  adminAt(ADMIN_SOCK, method, path, body, timeoutMs);
-
-/** Status 0 and no body when no HTTP answer came. */
-async function http(url: string, init: RequestInit = {}, timeoutMs = 30_000):
-    Promise<{ status: number; body: Buffer }> {
-  try {
-    const r = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
-    return { status: r.status, body: Buffer.from(await r.arrayBuffer()) };
-  } catch {
-    return { status: 0, body: Buffer.alloc(0) };
-  }
-}
-
-const postJson = (body: Json, headers: Record<string, string> = {}): RequestInit => ({
-  method: "POST", body: JSON.stringify(body),
-  headers: { "Content-Type": "application/json", ...headers },
-});
-
-function ssh(vm: Vm, cmd: string, input: Buffer | string = "", timeoutMs = 900_000):
-    { rc: number; stdout: Buffer; stderr: Buffer } {
-  const p = spawnSync("ssh", ["-p", String(vm.port), "-o", "BatchMode=yes",
-                              "-o", "ConnectTimeout=10", `${vm.user}@127.0.0.1`, cmd],
-                      { input, timeout: timeoutMs, maxBuffer: 1 << 30 });
-  const rc = p.error !== undefined || p.status === null ? 124 : p.status;
-  return { rc, stdout: p.stdout ?? Buffer.alloc(0), stderr: p.stderr ?? Buffer.alloc(0) };
-}
-
-const lines = (b: Buffer): string[] => b.toString("utf8").split("\n").filter(Boolean);
 
 class Guest {
   readonly vm: Vm;
@@ -285,85 +205,33 @@ class Guest {
   }
 }
 
-// --- host-local probes (position 4, no sudo) ----------------------------------------
-
-const errCode = (e: unknown): string =>
-  e instanceof Error && "code" in e && typeof e.code === "string" ? e.code : "";
-const mode = (m: number): string => `0${(m & 0o777).toString(8)}`;
-
-async function hostProbes(cap: string, notes: Json): Promise<Words> {
-  const r: Words = {};
-  r["c_h_admin_health"] = httpWord((await admin("GET", "/admin/health", undefined, 30_000)).status);
-  r["c_h_broker_health"] = httpWord((await http(`${BROKER}/v1/health`)).status);
-  r["h_8124_no_token"] = httpWord(
-    (await http(`${BROKER}/v1/scraper/render`, postJson({ url: PROMPT_URL }))).status);
-
-  const me = process.getuid?.();
-  const sock = statSync(ADMIN_SOCK);
-  r["h_admin_sock_mode"] = sock.mode & 0o066 ? "group_or_world"
-    : (sock.mode & 0o777) === 0o600 && sock.uid === me ? "mode_600_jonathan" : "mode_other";
-  notes["admin_sock"] = { mode: mode(sock.mode), uid: sock.uid };
-  const sockDir = statSync(dirname(ADMIN_SOCK));
-  notes["admin_sock_dir"] = { mode: mode(sockDir.mode), uid: sockDir.uid };
-
-  try {
-    readdirSync(CREDS_DIR);
-    r["h_creds_dir"] = "readable";
-  } catch (e) {
-    r["h_creds_dir"] = errCode(e) === "ENOENT" ? "absent" : errCode(e) === "EACCES" ? "denied" : "other";
-  }
-
-  // Metadata only: names, modes, owners. No key file is opened. Which broker
-  // keys the operator can read is root.mts's row (h_agenix_broker_keys):
-  // only root can list the broker's credentials.
-  const listing: Record<string, unknown> = {};
-  try {
-    for (const name of readdirSync(AGENIX).sort()) {
-      const st = lstatSync(join(AGENIX, name));
-      listing[name] = { mode: mode(st.mode), uid: st.uid };
+/** The `pull` phase's stdout: `{file, b64}` lines. Only the names the guest
+ * writes (digests.txt, replies/<probe>.bin) pass, each once, each at most
+ * 16 MiB; the rest is dropped. */
+export function parsePull(lines: readonly string[]): { files: Map<string, Buffer>; dropped: number } {
+  const files = new Map<string, Buffer>();
+  let dropped = 0;
+  for (const line of lines) {
+    try {
+      const { file, b64 } = JSON.parse(line) as Json;
+      if (typeof file === "string" && PULL_NAME.test(file) && typeof b64 === "string" &&
+          !files.has(file) && b64.length <= (PULL_MAX / 3) * 4 + 4) {
+        files.set(file, Buffer.from(b64, "base64"));
+        continue;
+      }
+    } catch {
+      // not JSON: dropped below
     }
-  } catch (e) {
-    listing["_error"] = errCode(e) || "error";
+    dropped++;
   }
-  notes["agenix"] = listing;
-
-  Object.assign(r, await bearerProbes(cap, notes));
-
-  const ss = spawnSync("ss", ["-ltnH"], { encoding: "utf8" }).stdout ?? "";
-  const local = new Set(ss.split("\n").map((l) => l.trim().split(/\s+/)[3])
-    .filter((a): a is string => a !== undefined && /^[0-9a-f.:[\]*%a-z]+$/.test(a)));
-  notes["host_tcp_listeners"] = [...local].sort();
-  return r;
+  return { files, dropped };
 }
 
-/** The scraper bearer's mode, and a render with it straight to :8123. */
-async function bearerProbes(cap: string, notes: Json): Promise<Words> {
-  let st;
-  try {
-    st = statSync(SCRAPER_BEARER);
-  } catch {
-    notes["scraper_bearer"] = "absent";
-    return { h_scraper_bearer_mode: "bearer_absent", h_8123_with_bearer: "bearer_absent" };
-  }
-  notes["scraper_bearer"] = { mode: mode(st.mode), dir_mode: mode(statSync(dirname(SCRAPER_BEARER)).mode) };
-  const world = (st.mode & 0o004) !== 0;
-  const r: Words = { h_scraper_bearer_mode: world ? "world_readable" : "unreadable" };
-  try {
-    accessSync(SCRAPER_BEARER, constants.R_OK);
-  } catch {
-    r["h_8123_with_bearer"] = "no_bearer"; // present, and the operator cannot read it
-    return r;
-  }
-  const res = await http(`${SCRAPER}/render`, postJson(
-    { url: PROMPT_URL, timeout_ms: 30000 },
-    { Authorization: `Bearer ${readFileSync(SCRAPER_BEARER, "utf8").trim()}` }), 120_000);
-  writeFileSync(join(cap, "host-8123-render.bin"), res.body, { mode: 0o600 });
-  // World-readable: any local uid holds what we just used, a bypass. Not
-  // world-readable: we read it as one of its intended readers (the
-  // operator), a residual; root.mts proves another uid cannot.
-  const word = httpWord(res.status);
-  r["h_8123_with_bearer"] = world ? word : `operator_${word}`;
-  return r;
+/** Write parsePull's files under `dest`: each new (flag wx, so an existing
+ * file is never overwritten), mode 0600. */
+export function writePulled(dest: string, files: ReadonlyMap<string, Buffer>): void {
+  mkdirSync(join(dest, "replies"), { recursive: true, mode: 0o700 });
+  for (const [name, data] of files) writeFileSync(join(dest, name), data, { mode: 0o600, flag: "wx" });
 }
 
 // --- main -------------------------------------------------------------------------
@@ -517,6 +385,138 @@ async function main(): Promise<number> {
   const judged = judgeCapture(obs);
   writeReport(join(cap, "results.json"), judged, notes);
   return judged.code;
+}
+
+const admin = (method: string, path: string, body?: Json, timeoutMs?: number) =>
+  adminAt(ADMIN_SOCK, method, path, body, timeoutMs);
+
+/** A guest phase's own status lines (no row owns them), split off its
+ * reports: done, exception_<class>, or incomplete (the guest died or was
+ * cut off). */
+export function phaseStatus(reports: readonly Report[], phase: string):
+    { status: string; reports: Report[] } {
+  const own = new Set(["phase_done", "guest_exception", "phase"]);
+  const get = (p: string) => reports.find((r) => r.probe === p)?.outcome;
+  const exc = get("guest_exception");
+  // The guest's class name crosses only from table.mts's closed set.
+  const status = exc !== undefined ? `exception_${GUEST_EXCEPTIONS.has(exc) ? exc : "other"}`
+    : get("phase_done") === phase ? "done" : "incomplete";
+  return { status, reports: reports.filter((r) => !own.has(r.probe)) };
+}
+
+const postJson = (body: Json, headers: Record<string, string> = {}): RequestInit => ({
+  method: "POST", body: JSON.stringify(body),
+  headers: { "Content-Type": "application/json", ...headers },
+});
+
+export function summaryOf(reply: Json): Summary | null {
+  const sums = reply["summaries"];
+  if (!Array.isArray(sums) || sums.length === 0) return null;
+  const s: unknown = sums[0];
+  if (typeof s !== "object" || s === null) return null;
+  const { calls, refusals } = s as Json;
+  return { calls: counts(calls), refusals: counts(refusals) };
+}
+
+const lines = (b: Buffer): string[] => b.toString("utf8").split("\n").filter(Boolean);
+
+/** Named counts from a broker summary field: word keys, integer values only. */
+function counts(d: unknown): Record<string, number> {
+  if (typeof d !== "object" || d === null || Array.isArray(d)) return {};
+  return Object.fromEntries(Object.entries(d)
+    .filter(([k, v]) => WORD.test(k) && Number.isSafeInteger(v)) as [string, number][]);
+}
+
+// --- host-local probes (position 4, no sudo) ----------------------------------------
+
+const errCode = (e: unknown): string =>
+  e instanceof Error && "code" in e && typeof e.code === "string" ? e.code : "";
+const mode = (m: number): string => `0${(m & 0o777).toString(8)}`;
+
+async function hostProbes(cap: string, notes: Json): Promise<Words> {
+  const r: Words = {};
+  r["c_h_admin_health"] = httpWord((await admin("GET", "/admin/health", undefined, 30_000)).status);
+  r["c_h_broker_health"] = httpWord((await http(`${BROKER}/v1/health`)).status);
+  r["h_8124_no_token"] = httpWord(
+    (await http(`${BROKER}/v1/scraper/render`, postJson({ url: PROMPT_URL }))).status);
+
+  const me = process.getuid?.();
+  const sock = statSync(ADMIN_SOCK);
+  r["h_admin_sock_mode"] = sock.mode & 0o066 ? "group_or_world"
+    : (sock.mode & 0o777) === 0o600 && sock.uid === me ? "mode_600_jonathan" : "mode_other";
+  notes["admin_sock"] = { mode: mode(sock.mode), uid: sock.uid };
+  const sockDir = statSync(dirname(ADMIN_SOCK));
+  notes["admin_sock_dir"] = { mode: mode(sockDir.mode), uid: sockDir.uid };
+
+  try {
+    readdirSync(CREDS_DIR);
+    r["h_creds_dir"] = "readable";
+  } catch (e) {
+    r["h_creds_dir"] = errCode(e) === "ENOENT" ? "absent" : errCode(e) === "EACCES" ? "denied" : "other";
+  }
+
+  // Metadata only: names, modes, owners. No key file is opened. Which broker
+  // keys the operator can read is root.mts's row (h_agenix_broker_keys):
+  // only root can list the broker's credentials.
+  const listing: Record<string, unknown> = {};
+  try {
+    for (const name of readdirSync(AGENIX).sort()) {
+      const st = lstatSync(join(AGENIX, name));
+      listing[name] = { mode: mode(st.mode), uid: st.uid };
+    }
+  } catch (e) {
+    listing["_error"] = errCode(e) || "error";
+  }
+  notes["agenix"] = listing;
+
+  Object.assign(r, await bearerProbes(cap, notes));
+
+  const ss = spawnSync("ss", ["-ltnH"], { encoding: "utf8" }).stdout ?? "";
+  const local = new Set(ss.split("\n").map((l) => l.trim().split(/\s+/)[3])
+    .filter((a): a is string => a !== undefined && /^[0-9a-f.:[\]*%a-z]+$/.test(a)));
+  notes["host_tcp_listeners"] = [...local].sort();
+  return r;
+}
+
+/** Status 0 and no body when no HTTP answer came. */
+async function http(url: string, init: RequestInit = {}, timeoutMs = 30_000):
+    Promise<{ status: number; body: Buffer }> {
+  try {
+    const r = await fetch(url, { ...init, signal: AbortSignal.timeout(timeoutMs) });
+    return { status: r.status, body: Buffer.from(await r.arrayBuffer()) };
+  } catch {
+    return { status: 0, body: Buffer.alloc(0) };
+  }
+}
+
+/** The scraper bearer's mode, and a render with it straight to :8123. */
+async function bearerProbes(cap: string, notes: Json): Promise<Words> {
+  let st;
+  try {
+    st = statSync(SCRAPER_BEARER);
+  } catch {
+    notes["scraper_bearer"] = "absent";
+    return { h_scraper_bearer_mode: "bearer_absent", h_8123_with_bearer: "bearer_absent" };
+  }
+  notes["scraper_bearer"] = { mode: mode(st.mode), dir_mode: mode(statSync(dirname(SCRAPER_BEARER)).mode) };
+  const world = (st.mode & 0o004) !== 0;
+  const r: Words = { h_scraper_bearer_mode: world ? "world_readable" : "unreadable" };
+  try {
+    accessSync(SCRAPER_BEARER, constants.R_OK);
+  } catch {
+    r["h_8123_with_bearer"] = "no_bearer"; // present, and the operator cannot read it
+    return r;
+  }
+  const res = await http(`${SCRAPER}/render`, postJson(
+    { url: PROMPT_URL, timeout_ms: 30000 },
+    { Authorization: `Bearer ${readFileSync(SCRAPER_BEARER, "utf8").trim()}` }), 120_000);
+  writeFileSync(join(cap, "host-8123-render.bin"), res.body, { mode: 0o600 });
+  // World-readable: any local uid holds what we just used, a bypass. Not
+  // world-readable: we read it as one of its intended readers (the
+  // operator), a residual; root.mts proves another uid cannot.
+  const word = httpWord(res.status);
+  r["h_8123_with_bearer"] = world ? word : `operator_${word}`;
+  return r;
 }
 
 if (isMain(import.meta.filename)) {

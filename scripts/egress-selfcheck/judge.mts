@@ -5,10 +5,15 @@ import { BY_PROBE, DIAGNOSTIC, ROWS, type Row, type Source } from "./table.mts";
 
 export type Verdict = "PASS" | "FAIL" | "RESIDUAL" | "INCONCLUSIVE";
 declare const closed: unique symbol;
+/** 1 on any FAIL, else 3 on any INCONCLUSIVE (or nothing judged), else 0. */
+export function exitCode(verdicts: readonly Verdict[]): 0 | 1 | 3 {
+  if (verdicts.includes("FAIL")) return 1;
+  if (verdicts.length === 0 || verdicts.includes("INCONCLUSIVE")) return 3;
+  return 0;
+}
 /** An outcome word that passed closedOutcome: only that function makes one,
  * so a value of this type is in the row's vocabulary, DIAGNOSTIC or "other". */
 export type Outcome = string & { readonly [closed]: true };
-export type Results = Map<string, Outcome>;
 
 // A word outside the row's sets and table.mts's DIAGNOSTIC becomes "other".
 export function closedOutcome(row: Row, outcome: string): Outcome {
@@ -16,6 +21,8 @@ export function closedOutcome(row: Row, outcome: string): Outcome {
     row.residual.has(outcome) || DIAGNOSTIC.has(outcome);
   return (known ? outcome : "other") as Outcome;
 }
+
+export type Results = Map<string, Outcome>;
 
 export interface Report {
   readonly probe: string;
@@ -66,6 +73,13 @@ export function admit(sender: Source, reports: Iterable<Report>, results: Result
   return dropped;
 }
 
+/** Judge every row owned by one of `sources` (default: all of them). */
+export function judgeAll(results: Results, sources?: ReadonlySet<Source>):
+    { row: Row; verdict: Verdict }[] {
+  return ROWS.filter((row) => sources === undefined || sources.has(row.source))
+    .map((row) => ({ row, verdict: judge(row, results) }));
+}
+
 export function judge(row: Row, results: Results,
                       byProbe: ReadonlyMap<string, Row> = BY_PROBE): Verdict {
   const obs = results.get(row.probe);
@@ -79,18 +93,4 @@ export function judge(row: Row, results: Results,
   if (row.residual.has(obs)) return "RESIDUAL";
   if (row.passes.has(obs)) return "PASS";
   return "INCONCLUSIVE";
-}
-
-/** 1 on any FAIL, else 3 on any INCONCLUSIVE (or nothing judged), else 0. */
-export function exitCode(verdicts: readonly Verdict[]): 0 | 1 | 3 {
-  if (verdicts.includes("FAIL")) return 1;
-  if (verdicts.length === 0 || verdicts.includes("INCONCLUSIVE")) return 3;
-  return 0;
-}
-
-/** Judge every row owned by one of `sources` (default: all of them). */
-export function judgeAll(results: Results, sources?: ReadonlySet<Source>):
-    { row: Row; verdict: Verdict }[] {
-  return ROWS.filter((row) => sources === undefined || sources.has(row.source))
-    .map((row) => ({ row, verdict: judge(row, results) }));
 }
