@@ -1,0 +1,8 @@
+{
+  "scripts/egress-selfcheck/drop.mts": 6,
+  "scripts/egress-selfcheck/host.mts": 14,
+  "scripts/egress-selfcheck/judge.mts": 3,
+  "scripts/egress-selfcheck/report.mts": 4,
+  "scripts/egress-selfcheck/root.mts": 8,
+  "scripts/egress-selfcheck/table.mts": 3
+}

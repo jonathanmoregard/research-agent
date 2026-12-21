@@ -38,6 +38,11 @@ jobs:
       - name: tsc + node --test (egress self-check)
         working-directory: scripts/egress-selfcheck
         run: nix shell "$NIXPKGS#nodejs" -c sh -c 'npm ci --ignore-scripts --no-audit --no-fund && npm run check && npm test'
+      # The TypeScript reading-order lint and its ratchet over every tracked
+      # .ts/.mts file (tests/enforced). Root package.json pins its one tool,
+      # typescript5 (typescript@5.9: TypeScript 7 has no stable compiler API).
+      - name: reading-order lint (TypeScript)
+        run: nix shell "$NIXPKGS#nodejs" -c sh -c 'npm ci --ignore-scripts --no-audit --no-fund && npm test && npm run lint:reading-order'
 
   security:
     runs-on: ubuntu-latest

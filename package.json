@@ -1,0 +1,17 @@
+{
+  "name": "research-agent-dev-tools",
+  "private": true,
+  "description": "Dev-only tooling: the TypeScript reading-order lint (tests/enforced). No runtime dependencies.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "test": "node --test tests/enforced/reading-order-ts.test.mts",
+    "lint:reading-order": "node tests/enforced/reading-order-ts.mts"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.8",
+    "typescript5": "npm:typescript@5.9.3"
+  }
+}
