@@ -2,9 +2,8 @@
 `_VM_SLOTS` normal/deep calls at once, the fast path is never gated, and
 an exhausted slot set returns a clean busy error instead of hanging.
 
-Most tests pin `_VM_SLOTS` to 1 — the strictest setting, where the
-semaphore must behave exactly like the exclusive lock it replaced.
-Multi-slot behaviour is covered separately below."""
+The `lockfile` fixture pins `_VM_SLOTS` to 1, where the slots are an
+exclusive lock; `slots` sets any count."""
 from __future__ import annotations
 
 import multiprocessing
@@ -34,8 +33,6 @@ def slots(tmp_path, monkeypatch):
 
 
 def test_vm_lock_is_mutually_exclusive(lockfile):
-    # Two _vm_lock holders in-process: the second must fail fast with _VMBusy
-    # while the first still holds it.
     with server._vm_lock(5):
         with pytest.raises(server._VMBusy):
             with server._vm_lock(0):  # zero wait -> immediate busy
@@ -45,7 +42,6 @@ def test_vm_lock_is_mutually_exclusive(lockfile):
 def test_vm_lock_released_allows_reacquire(lockfile):
     with server._vm_lock(5):
         pass
-    # Released — a fresh acquire must succeed immediately.
     with server._vm_lock(1):
         pass
 
@@ -62,8 +58,6 @@ def _hold_lock(path_str, hold_s, ready, released, slots=1):
 
 
 def test_vm_lock_blocks_across_processes(lockfile):
-    # A separate PROCESS holds the lock; an in-process acquire with a short
-    # wait must time out (proves the lock is cross-process, not thread-local).
     ctx = multiprocessing.get_context("fork")
     ready, released = ctx.Event(), ctx.Event()
     proc = ctx.Process(target=_hold_lock, args=(str(lockfile), 3, ready, released))
@@ -80,8 +74,6 @@ def test_vm_lock_blocks_across_processes(lockfile):
 
 
 def test_research_busy_returns_clean_error(lockfile, monkeypatch):
-    # Hold the lock, then call research(normal): it must return the busy
-    # error without ever invoking the agent.
     monkeypatch.setattr(server, "_VM_LOCK_WAIT_SECS", 0)
     monkeypatch.setattr(server, "_scanner_health_gate", lambda: (True, ""))
 
@@ -105,16 +97,9 @@ def test_fast_path_not_gated_by_lock(lockfile, monkeypatch):
         return {"status": "done", "report_path": "x", "summary": content}
 
     monkeypatch.setattr(server, "_scan_and_deliver", _deliver)
-    with server._vm_lock(5):  # VM lock held
+    with server._vm_lock(5):
         out = server.research("q", depth="fast")
     assert out["status"] == "done"
-
-
-# --- multi-slot admission control -------------------------------------
-#
-# Sizing rationale lives next to _VM_SLOTS in server.py; measured
-# 2026-07-31: two concurrent deep calls peaked at 1.57 GB of a 6 GB
-# guest, so a default of 3 has ample headroom.
 
 
 def test_n_slots_admit_n_concurrent_callers(slots):
@@ -152,8 +137,6 @@ def test_slot_released_when_body_raises(slots):
 
 
 def test_slots_are_cross_process(slots, tmp_path):
-    """One slot, held by another PROCESS: proves admission is kernel-level
-    (flock), not thread-local state."""
     slots(1)
     ctx = multiprocessing.get_context("fork")
     ready, released = ctx.Event(), ctx.Event()
@@ -173,10 +156,8 @@ def test_slots_are_cross_process(slots, tmp_path):
 
 def test_partial_open_failure_does_not_leak_fds(slots, monkeypatch):
     """If the 2nd os.open in the slot loop raises, the 1st fd must be
-    closed rather than leaked. Reproduced 2026-07-31 on a real process:
-    a simulated EMFILE on the 2nd open leaked one fd until the process
-    died. On a long-lived MCP that starves the fd table under repeated
-    failure."""
+    closed rather than leaked: on a long-lived MCP server, repeated failures
+    would starve the fd table."""
     slots(3)
     before = len(os.listdir(f"/proc/{os.getpid()}/fd"))
 

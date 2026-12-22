@@ -1,27 +1,23 @@
 #!/usr/bin/env python3
 """research-broker: host-side credential-injecting egress broker.
 
-The research VM holds no third-party key. Every keyed API call (Exa,
-Tavily, eBay, Tradera, EUIPO) and every scraper call goes through here:
-the broker injects the key or the scraper bearer itself, gates every
-model-authored URL against the run's ledger, and feeds the ledger from what
-it returns. Design: docs/egress-broker.md.
+The research VM holds no third-party key. Every keyed API call and every
+scraper call goes through here: the broker injects the key or the scraper
+bearer itself, gates every model-authored URL against the run's ledger, and
+feeds the ledger from what it returns. Design: docs/egress-broker.md.
 
 Listeners (systemd socket activation, told apart by $LISTEN_FDNAMES):
-  vm     TCP 127.0.0.1:8124 — the research VM (10.0.2.2:8124 via SLIRP).
+  vm     TCP, reached by the research VM as 10.0.2.2:8124 through SLIRP.
          Every /v1 route needs `Authorization: Bearer <run token>`.
-  admin  /run/research-broker/admin.sock (0600 jonathan) — the host MCP
-         server registers and deregisters runs here.
+  admin  Unix socket (0600): the host MCP server registers and deregisters
+         runs here.
 
 Run as `python3 -I -B /run/rb/broker/server.py`: isolated mode, so the
-directory holding broker/ and scraper/ is put on sys.path here, and only
-that directory (in production it holds exactly those two read-only binds).
+directory holding broker/ and scraper/ is put on sys.path here, and only it.
 
-Lifecycle: runs live in memory only. SIGTERM (a stop, a restart, a switch
-that changed the unit) stops accepting and exits 0; systemd keeps the
-sockets, and the next connection starts a fresh process that knows no run.
-A run in flight then fails closed: its token is refused with RUN_GONE, and
-the agent finishes with what it has (docs/egress-broker.md §2.5).
+Runs live in memory only. SIGTERM stops accepting and exits 0; systemd keeps
+the sockets and the next connection starts a fresh process, where a run still
+in flight fails closed with RUN_GONE.
 """
 from __future__ import annotations
 
@@ -74,7 +70,6 @@ class Broker:
         self._sems = {name: threading.BoundedSemaphore(config.UPSTREAM_CONCURRENCY)
                       for name in list(config.ROUTE_BUDGETS)}
 
-    # --- secrets never leave ------------------------------------------------
     def _secrets(self) -> list[str]:
         tokens = [t for c in (marketplaces.EBAY_TOKEN, trademark.EUIPO_TOKEN)
                   for t in c.secrets()]
@@ -111,7 +106,6 @@ class Broker:
 
         return json.dumps(clean(body), ensure_ascii=False).encode("utf-8", "replace")
 
-    # --- VM listener ----------------------------------------------------------
     def vm_refusal(self, method: str, path: str, auth: str
                    ) -> tuple[int, dict, None, str] | None:
         """The answer a VM request gets from its request line and headers
@@ -194,7 +188,6 @@ class Broker:
         finally:
             sem.release()
 
-    # --- admin listener ---------------------------------------------------------
     def handle_admin(self, method: str, path: str, body: dict | None) -> tuple[int, dict]:
         if method == "GET" and path == "/admin/health":
             return 200, {"status": "ok", "active_runs": self.registry.active()}
@@ -227,9 +220,9 @@ class Broker:
         return 200, {"status": "ok", "token": token}
 
     def deregister(self, run_id: str) -> list[dict]:
-        # One close deadline for every registration of the run id: a retried
-        # attempt registers the id again, and each retirement closing with a
-        # timeout of its own made one DELETE several closes long.
+        # One close deadline for every registration of the run id: a retried attempt
+        # registers the id again, and a deadline per retirement would make one DELETE
+        # several closes long.
         deadline = time.monotonic() + config.SCRAPER_TIMEOUT_S["close"]
         runs = self.registry.by_run_id(run_id)
         # Revoked before the slow closes: the token stops working at once.
@@ -251,8 +244,6 @@ class Broker:
             log(f"run={run.run_id} expired (TTL)")
             self._retire(run)
 
-
-# --- HTTP plumbing ---------------------------------------------------------------
 
 class _Handler(BaseHTTPRequestHandler):
     server_version = "research-broker"
@@ -428,10 +419,8 @@ def _dev_sockets() -> dict[str, socket.socket]:
     path = os.environ.get("RESEARCH_BROKER_ADMIN_SOCKET", config.ADMIN_SOCKET)
     try:
         os.unlink(path)
-    # Clearing a stale socket path before bind. ENOENT is the normal case (nothing
-    # there). A path that exists and cannot be removed surfaces immediately as the
-    # bind() failure below, which is not swallowed, so this cannot hide a broken
-    # listener.
+    # ENOENT is the normal case. A path that cannot be removed surfaces as the
+    # bind() failure below, so nothing is hidden.
     except OSError:  # arftl-allow: swallowed-exception
         pass
     admin = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

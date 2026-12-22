@@ -24,12 +24,8 @@ def _env(monkeypatch):
 
 
 def _capture_models(monkeypatch):
-    """subprocess.run stub that records the RESEARCH_MODEL passed on each dial.
-
-    The server encodes RESEARCH_MODEL into the joined remote_cmd (last
-    ssh argv). Parsing that lets a single subprocess mock observe the
-    model on each dial in order.
-    """
+    """subprocess.run stub that records the RESEARCH_MODEL of each dial, parsed
+    from the joined remote command (the last ssh argv)."""
     models: list[str | None] = []
 
     def _run(cmd, *a, **k):
@@ -59,7 +55,6 @@ def test_usage_limit_falls_back_to_opus(monkeypatch):
 
 
 def test_usage_limit_with_explicit_model_does_not_fall_back(monkeypatch):
-    """Caller intent wins: an explicit model=... never gets silently replaced."""
     _env(monkeypatch)
     monkeypatch.setattr(server, "_LIMIT_FALLBACK_MODEL", "claude-opus-4-7")
     calls: list[int] = []
@@ -74,11 +69,10 @@ def test_usage_limit_with_explicit_model_does_not_fall_back(monkeypatch):
     )
     assert rc == 1
     assert "usage limit" in out.lower()
-    assert len(calls) == 1  # exactly one dial, no fallback
+    assert len(calls) == 1
 
 
 def test_non_limit_failure_does_not_fall_back(monkeypatch):
-    """Only 'usage limit' triggers fallback; other rc!=0 outcomes surface as-is."""
     _env(monkeypatch)
     monkeypatch.setattr(server, "_LIMIT_FALLBACK_MODEL", "claude-opus-4-7")
     calls: list[int] = []
@@ -94,7 +88,6 @@ def test_non_limit_failure_does_not_fall_back(monkeypatch):
 
 
 def test_fallback_disabled_via_empty_env(monkeypatch):
-    """Empty model and provider settings disable all quota fallback."""
     _env(monkeypatch)
     monkeypatch.setattr(server, "_LIMIT_FALLBACK_MODEL", "")
     monkeypatch.setattr(server, "_LIMIT_FALLBACK_PROVIDER", "")
@@ -107,7 +100,7 @@ def test_fallback_disabled_via_empty_env(monkeypatch):
     monkeypatch.setattr(subprocess, "run", _run)
     rc, _out = server._run_agent(prompt="x", report_id="0" * 32, depth="normal")
     assert rc == 1
-    assert len(calls) == 1  # no fallback since env-disabled
+    assert len(calls) == 1
 
 
 def test_hit_usage_limit_matches_case_insensitively():

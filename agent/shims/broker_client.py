@@ -1,9 +1,8 @@
-"""Shim side of the egress broker (docs/egress-broker.md §2.4, §2.6, §4.4).
+"""Shim side of the egress broker (docs/egress-broker.md).
 
 Every keyed and scraper tool posts to its broker route with the run's token
-(RESEARCH_BROKER_TOKEN). The broker holds every key and derives the run
-from the token — a shim never sends a key or a run id, and has no other
-path out.
+(RESEARCH_BROKER_TOKEN). The broker holds every key and derives the run from
+the token, so a shim never sends a key or a run id and has no other path out.
 
 Stdlib only: it runs in the agent jail under the guest's python3.
 """
@@ -15,8 +14,8 @@ import urllib.error
 import urllib.request
 
 DEFAULT_URL = "http://10.0.2.2:8124"
-# §2.3 shim waits, mirrored from broker/config.py (the jail cannot import it;
-# tests/test_shim_broker_mode.py pins the two together).
+# Mirrors broker/config.py, which the jail cannot import;
+# tests/test_shim_broker_mode.py keeps the two equal.
 KEYED_TIMEOUT_S = 45.0
 SCRAPER_TIMEOUT_S = {
     "render": 115.0,
@@ -28,10 +27,9 @@ SCRAPER_TIMEOUT_S = {
     "close": 150.0,
 }
 MAX_REPLY_BYTES = 8 * 1024 * 1024
-# Ceiling on one search answer handed to the agent, as render_shim's
-# AGENT_OUTPUT_BYTES: past the clients' tool-result limit an answer is
-# spooled to a file instead of shown. 1 KiB of it is left for the untrusted
-# wrapper the shim adds after the cut.
+# As render_shim's AGENT_OUTPUT_BYTES: past the clients' tool-result limit an
+# answer is spooled to a file instead of shown. 1 KiB of it is left for the
+# untrusted wrapper added after the cut.
 AGENT_OUTPUT_BYTES = 40 * 1024
 _WRAP_RESERVE_BYTES = 1024
 UNAVAILABLE = "broker unavailable (infra)"
@@ -40,10 +38,10 @@ NO_TOKEN = ("no broker run token in this jail: the research-agent MCP server tha
 
 
 class BrokerError(RuntimeError):
-    """The broker's message, shown to the model as the tool result (§3.8).
+    """The broker's message, shown to the model as the tool result.
 
-    `upstream_body` is remote text (an API error body). It is kept apart from
-    the message so a shim shows it only inside the untrusted wrap.
+    `upstream_body` is remote text (an API error body), kept apart from the
+    message so a shim shows it only inside the untrusted wrap.
     """
 
     def __init__(self, message: str, status: int = 0, upstream_body: str = ""):
@@ -59,7 +57,7 @@ _OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 def post(path: str, body: dict, timeout_s: float,
          max_bytes: int = MAX_REPLY_BYTES) -> dict:
     """POST one broker route. Returns the reply dict (status ok) or raises
-    BrokerError with the broker's own wording (§2.6)."""
+    BrokerError with the broker's own wording."""
     token = os.environ.get("RESEARCH_BROKER_TOKEN", "")
     if not token:
         raise BrokerError(NO_TOKEN)

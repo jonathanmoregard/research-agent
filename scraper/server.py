@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Scraper HTTP API — runs inside the scraper microvm.
+"""Scraper HTTP API, run inside the scraper microvm.
 
 POST /render
     body:  {"url": "https://...", "timeout_ms": 30000}
@@ -9,27 +9,22 @@ POST /render
           or {"status": "error", "error": "<short reason>"}
 
 POST /gated/intercept, /gated/session/open, /gated/session/<sid>/act
-    The broker's browser routes (docs/egress-broker.md §4.1): a required
-    `nav_policy` object, which the nav gate enforces on every top-level
-    navigation, and a required `run_id` on sessions. Bodies up to the policy
-    cap. There is no ungated twin of these routes. The /gated/ prefix makes
-    a scraper that lacks them (older code) answer 404, so the broker fails
-    the call closed instead of having it run ungated.
+    The broker's browser routes: a required `nav_policy` object, enforced on
+    every top-level navigation, and a required `run_id` on sessions. A
+    scraper without these routes answers 404, so the broker fails the call
+    closed instead of running it ungated.
 
 POST /session/<sid>/screenshot, /session/<sid>/save_artifact,
      /session/<sid>/close
-    Each names the run that opened the session (`run_id`, required); the
-    worker refuses any other run with 403.
+    Each names the run that opened the session (`run_id`); any other run
+    gets 403.
 
 GET /health → {"status": "ok"}
 
-Per-request isolation: each call launches a fresh chromium process via
-Playwright and tears it down. No shared browser, no shared context. A
-JS exploit in one render cannot reach the next.
-
-Defense-in-depth — the VM itself is the hard boundary; chromium's own
-sandbox is the second layer. The HTTP API surface here just gates
-authorization and basic input shape.
+Each /render and /gated/intercept call launches its own chromium and tears it
+down, and each session keeps its own until close or the idle TTL, so a JS
+exploit in one cannot reach another. The VM is the hard boundary, chromium's
+sandbox the second layer.
 """
 from __future__ import annotations
 
@@ -70,26 +65,19 @@ TOKEN_FILE = os.environ.get("SCRAPER_TOKEN_FILE", "/etc/scraper/token")
 
 MAX_URL_LEN = 4096
 MAX_REQUEST_BYTES = urlpolicy.REQUEST_MAX_BYTES
-# The gated routes carry the run's URL snapshot (`nav_policy`), so they get a
-# larger body cap; the broker sizes the policy to fit what the rest of the
-# request leaves (broker/scraper_proxy.py).
+# The gated routes carry the run's URL snapshot (`nav_policy`), hence the
+# larger cap; broker/scraper_proxy.py sizes the policy to fit.
 MAX_POLICY_REQUEST_BYTES = urlpolicy.POLICY_REQUEST_MAX_BYTES
 MAX_TIMEOUT_MS = 60_000
 DEFAULT_TIMEOUT_MS = 30_000
-# Cap on returned HTML so a malicious target site can't balloon caller
-# context. Truncation marker appended when hit; the agent gets a clear
-# signal rather than silent loss.
+# Caps returned HTML so a hostile site cannot balloon the caller's context.
 MAX_HTML_BYTES = 512 * 1024
-# Visible text of the rendered page (links inlined as [text](href)). Taken
-# from the live DOM, so it is not cut short by MAX_HTML_BYTES — shop pages
-# carry hundreds of KB of inline JSON ahead of the product grid.
+# Visible text, links inlined as [text](href). Read from the live DOM, so not
+# cut by MAX_HTML_BYTES: shop pages carry hundreds of KB of inline JSON first.
 MAX_TEXT_BYTES = 256 * 1024
 # After `load`, how long render() waits for the network to go quiet.
 SETTLE_TIMEOUT_MS = 5_000
 
-# Walks the rendered DOM and returns visible text. Block elements become
-# line breaks; anchors become `[text](absolute href)` so a product card
-# keeps its title, price and link together on one line.
 _VISIBLE_TEXT_JS = r"""
 () => {
   const SKIP = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "SVG",
@@ -156,17 +144,8 @@ _ARTIFACTS_PATH = re.compile(r"^/artifacts/([a-f0-9]{32})$")
 
 
 def _load_token() -> str:
-    """Read the bearer token from disk.
-
-    Re-read on every request rather than cached at import: the host's
-    scraper-bearer-init.service rotates the token on demand
-    (`systemctl restart scraper-bearer-init`), and the agent-side
-    render_shim already re-reads per call (process is spawned per MCP
-    invocation). Caching here would desync the two sides on rotation,
-    silently 403'ing every call until the scraper-http process restarts.
-    Cost: ~microsecond tmpfs read per request — negligible vs the
-    chromium spawn that follows.
-    """
+    """Read the bearer token on every request: the host rotates it on demand,
+    and a cached copy would 403 every call until this process restarts."""
     with open(TOKEN_FILE, "r", encoding="utf-8") as f:
         tok = f.read().strip()
     if not tok:
@@ -174,17 +153,10 @@ def _load_token() -> str:
     return tok
 
 
-# Validate at startup that the token file exists + is non-empty —
-# fail-fast at service boot rather than 500ing the first real request.
+# Fail at boot, not on the first request, if the token file is missing or empty.
 _load_token()
 
 
-# SSRF gate: every destination must be a public unicast address. The
-# scraper VM sits behind QEMU SLIRP, where 10.0.2.2 IS the host's loopback,
-# so a private-range miss here means reading host-local services. See
-# netguard.py for the layers (URL gate, per-request route guard, redirect
-# chain check) and nixos-config scraper-microvm.nix for the guest firewall
-# that backs them.
 _is_blocked_host = is_blocked_host
 
 
@@ -198,13 +170,8 @@ def _refuse_blocked_hop(resp, final_url: str) -> None:
         raise BlockedDestination(hop)
 
 
-# --- intercept / form-driving config -----------------------------------------
-#
-# Defaults for the /intercept endpoint. Bound the size of any one captured
-# response so a hostile target page can't balloon the agent's context with a
-# multi-megabyte JSON payload; bound the number of actions per call so a
-# poorly-written script can't pin a chromium process indefinitely; bound the
-# capture-pattern list so we don't blow runtime walking a runaway regex set.
+# Bounds for /gated/intercept: response size (agent context), action count
+# (chromium time) and capture-pattern count (regex cost).
 MAX_INTERCEPT_BODY_BYTES = 256 * 1024
 MAX_INTERCEPT_CAPTURED = 16
 MAX_INTERCEPT_ACTIONS = 32
@@ -254,9 +221,8 @@ def _validate_intercept_inputs(
         t = action.get("type")
         if t not in _VALID_ACTION_TYPES:
             return f"action {i} has unknown type {t!r}"
-        # Per-action times go straight to Playwright, so they get the same
-        # ceiling as the top-level timeout. Without it one call could pin a
-        # chromium + handler thread for days after the shim gave up.
+        # Per-action times go straight to Playwright, so they share the top-level
+        # ceiling; otherwise one call could pin chromium long after the shim gave up.
         if "timeout_ms" in action and not _is_bounded_ms(action["timeout_ms"], lo=1):
             return f"action {i} bad timeout_ms (1..{MAX_TIMEOUT_MS})"
         if t == "wait_for_timeout_ms" and "ms" in action and not _is_bounded_ms(
@@ -307,20 +273,10 @@ def _do_action(page, action: dict, default_timeout_ms: int,
                seen_urls: list[str] | None = None,
                deadline: float | None = None,
                watch: netguard.LoadWatch | None = None) -> None:
-    """Apply one action. Raises Playwright errors on failure — the caller
-    catches them and returns a structured error to the API client.
-
-    `seen_urls` is the running list of response URLs the page has received
-    (filled by the caller's response listener). `wait_for_response` checks
-    it rather than registering a fresh waiter: Python Playwright has no
-    `page.wait_for_response`, and a page's search XHR often completes during
-    `goto`, before any action runs — a waiter registered afterwards would
-    miss it and time out.
-
-    `deadline` (time.monotonic() seconds) is the whole action sequence's
-    budget: every wait is clamped to what is left of it, and an action that
-    starts after it is refused, so N actions cannot add up to N x timeout.
-    """
+    """`wait_for_response` searches `seen_urls`, filled by the caller's response
+    listener: Python Playwright has no `page.wait_for_response`, and a search XHR
+    often completes during `goto`. `deadline` (time.monotonic() seconds) bounds
+    the whole action sequence, so N actions cannot add up to N x timeout."""
     t = action["type"]
     timeout = int(action.get("timeout_ms") or default_timeout_ms)
     if deadline is not None:
@@ -371,16 +327,7 @@ def intercept(
     timeout_ms: int,
     nav_policy: dict | None = None,
 ) -> dict:
-    """Drive a SPA form and capture matching XHR responses.
-
-    Loads `url`, registers a `response` listener that records every XHR whose
-    URL matches any of the `capture_patterns` regexes, runs each action in
-    `actions` in order, then returns the captured (request, response) pairs.
-
-    Bodies are returned as text (errors='replace' on non-UTF-8 bytes) and
-    capped at MAX_INTERCEPT_BODY_BYTES per response. The number of captured
-    pairs is capped at MAX_INTERCEPT_CAPTURED.
-    """
+    """Drive a SPA form and capture the responses matching `capture_patterns`."""
     captured: list[dict] = []
     seen_urls: list[str] = []
     blocked_navs: list[str] = []
@@ -487,40 +434,30 @@ def render(url: str, timeout_ms: int) -> dict:
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
             headless=True,
-            # Defaults from playwright that we keep:
-            #   - chrome's own sandbox stays on (we are not in docker)
-            #   - GPU off (no display)
-            # Bound the navigation budget so a stuck page can't pin a
-            # chromium process forever.
             args=["--disable-dev-shm-usage"],
         )
         try:
             ctx = browser.new_context(
-                # Realistic UA so server-side bot detection (Qasa etc.)
-                # serves the same HTML a human browser would. We are
-                # not pretending to be human in any abusive sense —
-                # just asking for the page the human user wanted.
+                # Realistic UA, so server-side bot detection serves the HTML a
+                # browser gets.
                 user_agent=(
                     "Mozilla/5.0 (X11; Linux x86_64) "
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/120.0.0.0 Safari/537.36"
                 ),
                 viewport=dict(urlpolicy.DEFAULT_VIEWPORT),
-                # Don't accept any cookies / persist any state — the
-                # context is torn down at the end anyway, but explicit.
                 accept_downloads=False,
                 service_workers="block",
             )
             # No navigation gate here: the only model input is the URL the
-            # broker already gated, and client-side redirects (consent
-            # walls, locale) must keep working (docs/egress-broker.md §0.1).
+            # broker already gated, and client-side redirects (consent walls,
+            # locale) must work (docs/egress-broker.md).
             install_request_guard(ctx)
             page = ctx.new_page()
             try:
-                # Navigate to `load`, then give client-side rendering a
-                # bounded chance to settle. Waiting for `networkidle` as
-                # the goto condition never finishes on pages that poll
-                # or stream (Amazon), so every such render timed out.
+                # Navigate to `load`, then give client-side rendering a bounded
+                # chance to settle: `networkidle` as the goto condition never
+                # finishes on pages that poll or stream.
                 resp = page.goto(urlpolicy.without_fragment(url), wait_until="load",
                                  timeout=timeout_ms)
                 # Redirect hops bypass the route guard; never return a
@@ -598,9 +535,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _read_body(self, max_bytes: int = MAX_REQUEST_BYTES
                    ) -> tuple[int, dict | None, str | None]:
-        """Returns (length, parsed_dict, error_string). Either parsed is set,
-        or error is set. Empties everything else.
-        """
+        """Return (length, parsed, error); exactly one of parsed and error is set."""
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
@@ -617,7 +552,6 @@ class Handler(BaseHTTPRequestHandler):
         return length, req, None
 
     def _check_url_host(self, url: str) -> str | None:
-        """Returns error string or None if the URL host is acceptable."""
         if not (url.startswith("http://") or url.startswith("https://")):
             return "scheme not allowed"
         try:
@@ -630,9 +564,8 @@ class Handler(BaseHTTPRequestHandler):
         return None
 
     def _gated_body(self) -> dict | None:
-        """An open/act/intercept body; None once a 400 has been answered.
-        The policy cap, and `nav_policy` must be an object: a gated route
-        never runs a request without one."""
+        """Read an open/act/intercept body under the policy cap; None once a 400
+        has been sent. A gated route never runs without a `nav_policy` object."""
         _length, req, err = self._read_body(MAX_POLICY_REQUEST_BYTES)
         if err is None and not isinstance(req.get("nav_policy"), dict):
             err = "nav_policy is required"
@@ -662,12 +595,9 @@ class Handler(BaseHTTPRequestHandler):
         self._json(404, {"status": "error", "error": "not found"})
 
     def _submit(self, cmd: dict, timeout_s: float = 120.0) -> None:
-        """Submit to the browser worker; normalize errors like /render does.
-
-        timeout_s must exceed the worker-side execution bound for the op
-        (see sessions.ACT_BUDGET_MS hierarchy comment) so the HTTP layer
-        never abandons a command the worker is still executing.
-        """
+        """timeout_s must exceed the worker's own bound for the op
+        (sessions.ACT_BUDGET_MS), so the HTTP layer never abandons a command the
+        worker is still running."""
         try:
             out = get_worker().submit(cmd, timeout_s=timeout_s)
         except RuntimeError as e:
@@ -706,8 +636,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(400, {"status": "error", "error": "bad viewport"})
             return
         timeout_ms = _clamp_timeout(req.get("timeout_ms"))
-        # Browser launch + goto + observe: wait the goto timeout plus 60 s
-        # launch/observe slack so we outlast the worker, never abandon it.
+        # Goto timeout plus 60 s for launch and observe, so the worker finishes first.
         self._submit({"op": "open", "url": url, "viewport": viewport,
                       "timeout_ms": timeout_ms, "run_id": run_id,
                       "nav_policy": req["nav_policy"]},
@@ -725,8 +654,6 @@ class Handler(BaseHTTPRequestHandler):
             if err is not None or req is None:
                 self._json(400, {"status": "error", "error": err or "bad json"})
                 return
-        # Every session op names the run that opened the session; the
-        # worker refuses any other run with 403.
         run_id = req.get("run_id")
         if not validate_run_id(run_id):
             self._json(400, {"status": "error", "error": "bad run_id"})
@@ -737,9 +664,8 @@ class Handler(BaseHTTPRequestHandler):
             if verr is not None:
                 self._json(400, {"status": "error", "error": verr})
                 return
-            # URL gate on every goto — the ONLY navigation entry points are
-            # /session/open and goto actions, both checked here at the HTTP
-            # layer (spec parity with /render).
+            # A goto names its URL up front, so it gets the same host check as
+            # /session/open.
             for a in actions:
                 if a["type"] == "goto":
                     if len(a["url"]) > MAX_URL_LEN:
@@ -749,8 +675,8 @@ class Handler(BaseHTTPRequestHandler):
                     if host_err is not None:
                         self._json(400, {"status": "error", "error": host_err})
                         return
-            # Worker bounds one act call to ACT_BUDGET_MS; wait that plus
-            # 30 s queue/observe slack so we outlast it (see sessions.py).
+            # The worker bounds one act call to ACT_BUDGET_MS; 30 s more covers queue
+            # and observe.
             cmd = {"op": "act", "session_id": sid, "actions": actions,
                    "timeout_ms": _clamp_timeout(req.get("timeout_ms")),
                    "run_id": run_id}
@@ -789,9 +715,6 @@ class Handler(BaseHTTPRequestHandler):
         if not (url.startswith("http://") or url.startswith("https://")):
             self._json(400, {"status": "error", "error": "scheme not allowed"})
             return
-        # Host must resolve outside the loopback / link-local / IMDS
-        # ranges — see _BLOCKED_NETS. Best-effort against DNS rebinding;
-        # for airtight enforcement run chromium behind an HTTP proxy.
         host_err = self._check_url_host(url)
         if host_err is not None:
             self._json(400, {"status": "error", "error": host_err})
@@ -900,11 +823,8 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write(f"[scraper] {format % args}\n")
 
 
-# Per-connection socket inactivity timeout. Bounds slowloris-style
-# attackers that open the socket then trickle bytes — without this,
-# BaseHTTPRequestHandler has no read deadline and a handful of slow
-# clients can tie up every server thread indefinitely. 15 s is plenty
-# of slack for the headers + ~64 KiB JSON body the API accepts.
+# Socket inactivity timeout: without it a client trickling bytes holds a
+# server thread indefinitely.
 Handler.timeout = 15
 
 

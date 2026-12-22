@@ -1,27 +1,11 @@
 """Destination gate for every URL the scraper's chromium is pointed at.
 
-The scraper VM reaches the network through QEMU SLIRP, where 10.0.2.2 is
-the HOST's loopback. Without this gate `render_page("http://10.0.2.2:<port>")`
-returned the body of any service listening on the host's 127.0.0.1. So any
-destination that is not a public unicast address is refused: loopback,
-link-local / IMDS, RFC1918 (incl. the SLIRP 10.0.2.0/24 net), CGNAT,
-benchmarking, multicast, reserved, and their IPv6 / IPv4-mapped forms.
-
-Layers, outermost first:
-  1. The HTTP API checks the requested URL (and every goto action) before
-     chromium starts (`is_blocked_url`).
-  2. `install_request_guard` routes every request the browser context
-     issues (subresources, XHR/fetch, frames, form posts) through the same
-     check and aborts blocked ones.
-  3. Playwright does NOT route redirect hops (verified: a 302 to another
-     host is followed without the route handler seeing it), so after every
-     navigation `blocked_hop` walks the redirect chain and the final URL;
-     a hit means the content is withheld from the caller.
-  4. The hard guarantee lives below Python: the scraper guest's nftables
-     output chain drops new connections to the host gateway and private
-     ranges (nixos-config modules/nixos/scraper-microvm.nix). DNS
-     rebinding between our lookup and chromium's, websockets, and redirect
-     hops are only fully covered there.
+In the scraper VM, QEMU SLIRP maps 10.0.2.2 to the host's loopback, so every
+destination that is not a public unicast address is refused, IPv6 and
+IPv4-mapped forms included. Playwright does not route redirect hops, so
+`blocked_hop` checks the redirect chain after each navigation. DNS rebinding,
+websockets and redirect hops are only fully covered by the guest's nftables
+output chain (nixos-config modules/nixos/scraper-microvm.nix).
 """
 from __future__ import annotations
 
@@ -34,7 +18,7 @@ BLOCKED_NETS = [
     ipaddress.ip_network(n)
     for n in (
         "0.0.0.0/8",         # "this network"
-        "10.0.0.0/8",        # RFC1918 — includes SLIRP 10.0.2.0/24 (10.0.2.2 = host loopback)
+        "10.0.0.0/8",  # RFC1918; SLIRP's 10.0.2.2 is the host's loopback
         "100.64.0.0/10",     # CGNAT / Tailscale
         "127.0.0.0/8",       # loopback
         "169.254.0.0/16",    # link-local (cloud IMDS)
@@ -89,12 +73,10 @@ def _literal_ip(host: str):
 
 
 def is_blocked_host(host: str) -> bool:
-    """True if host is, or resolves to ANY address that is, not public.
+    """True if host is, or resolves to any address that is, not public.
 
-    Every A/AAAA answer is checked, so a name with one public and one
-    private answer is refused. Chromium does its own lookup afterwards, so
-    a rebinding resolver can still race this check; the guest firewall is
-    what closes that gap.
+    Chromium does its own lookup afterwards, so a rebinding resolver can race
+    this check; the guest firewall closes that gap.
     """
     host = host.strip("[]").rstrip(".").lower()
     if not host:
@@ -129,21 +111,15 @@ def is_blocked_url(url: str) -> bool:
 
 
 def _browser_internal(url: str) -> bool:
-    # Requests that never touch the network: inline data, blobs the page
-    # built itself, about:blank.
     return url.startswith(("data:", "blob:", "about:"))
 
 
 def _main_frame_navigation(request) -> bool:
     """True for a top-level navigation, which the nav gate checks.
 
-    Fails closed. `request.frame` raises not only for a service worker's
-    request but also for a navigation issued before its frame's page exists:
-    a popup's first navigation (window.open, noopener, <a target=_blank>,
-    <form target=_blank>, POST included). Reading that as "not a navigation"
-    let every popup past the gate (verified in real chromium), so a frameless
-    navigation that no service worker made counts as top-level: a popup IS a
-    new top-level window."""
+    Fails closed: `request.frame` also raises for a popup's first navigation,
+    before its page exists, so a frameless navigation that no service worker
+    made counts as top-level."""
     if not request.is_navigation_request():
         return False
     frame = _frame_of(request)
@@ -153,8 +129,6 @@ def _main_frame_navigation(request) -> bool:
 
 
 def _frame_of(request):
-    """`request.frame`, or None where Playwright has none to give: a
-    service worker's request, or a popup's first navigation."""
     try:
         return request.frame
     except Exception:
@@ -164,19 +138,11 @@ def _frame_of(request):
 class LoadWatch:
     """Was the last navigation of `page`'s main frame refused?
 
-    A navigation refused while the document is still parsing leaves
-    chromium never sending that document's DOMContentLoaded or load (raw
-    CDP, chromium-1248: no lifecycle event, no domContentEventFired).
-    `stalled` is fed by the guard alone: a refused navigation of `page`'s
-    own main frame sets it, a permitted one the guard sees start clears it.
-    A new document only arrives through a navigation the guard sees, so an
-    earlier refusal never vouches for a later document, and a permitted
-    navigation in flight is waited for like any other.
-
-    Page events are deliberately not used: Playwright fires framenavigated
-    for same-document navigations too (pushState, replaceState, #hash), and
-    the stalled document stays stalled through them (R15: an open ran to its
-    timeout). Nor is the document read: readyState is not a lifecycle event.
+    A navigation refused while the document is still parsing means chromium
+    never sends that document's DOMContentLoaded or load. Only the guard sets
+    and clears `stalled`: a new document only arrives through a navigation it
+    sees. Page events would not do: framenavigated also fires for same-document
+    navigations (pushState, #hash), through which the document stays stalled.
     """
 
     def __init__(self, page):
@@ -184,7 +150,6 @@ class LoadWatch:
         self.stalled = False
 
     def saw(self, request, refused: bool) -> None:
-        """The guard decided on a top-level navigation."""
         frame = _frame_of(request)
         # Frameless (a popup's first navigation) or another page's: not
         # this document.
@@ -196,21 +161,11 @@ def install_request_guard(context, nav_allowed=None, on_blocked_nav=None,
                           watch: LoadWatch | None = None) -> None:
     """Abort every request from `context` whose destination is blocked.
 
-    With `nav_allowed` (a URL -> bool predicate, the run's provenance gate),
-    every top-level navigation is checked too — goto, link clicks, JS
-    `location` changes, form submits — and only GET navigations pass: a
-    form POST would carry whatever the agent typed to the page's server.
-    `on_blocked_nav(url)` is told about each refused navigation. A
-    refused navigation is aborted as ERR_ABORTED, so the page stays put.
-
-    Subresources and iframes stay ungated. That is NOT because they are
-    harmless: once the agent has typed into a page, that page's script can
-    send the typed text anywhere in a fetch/beacon. Gating subresources
-    would not stop that (the script can encode it in any request it is
-    allowed to make), so the controls are upstream instead: the broker
-    bounds typed text per call and per run, and snaps every number the
-    model chooses (docs/egress-broker.md §0.1, §3.5, §3.6). This gate's job
-    is catching a navigation the broker did not vet.
+    With `nav_allowed` (URL -> bool), top-level navigations are checked too and
+    only GETs pass: a form POST would carry typed text to the page's server.
+    Subresources and iframes stay ungated: page script can encode typed text in
+    any request it may make, so the broker bounds typed text instead
+    (docs/egress-broker.md).
     """
     verdicts: dict[str, bool] = {}
 
@@ -227,24 +182,13 @@ def install_request_guard(context, nav_allowed=None, on_blocked_nav=None,
                 if on_blocked_nav is not None:
                     try:
                         on_blocked_nav(url)
-                    # Deliberately fail-closed. This swallow sits BEFORE the
-                    # route.abort below, so a caller-supplied callback that
-                    # raises cannot stop the block; letting it propagate out of a
-                    # Playwright route handler could leave the navigation
-                    # unhandled, i.e. fail OPEN. The cost of swallowing is a lost
-                    # diagnostic, never a permitted request. netguard imports no
-                    # logging by design (it runs inside the chromium VM); the
-                    # refusal itself is still recorded upstream.
+                    # Swallowed so that a raising callback cannot propagate out of
+                    # the route handler and leave the navigation unhandled (fail open).
                     except Exception:  # arftl-allow: swallowed-exception
                         pass
-                # Aborted as ERR_ABORTED: nothing leaves the browser, and
-                # chromium keeps the current page without an error page
-                # (unlike ERR_BLOCKED_BY_CLIENT). Not a local 204: chromium
-                # drops that navigation without telling Playwright, so a
-                # click, a press or a form submit that triggered it waited
-                # for it until the action's timeout. Verified in real
-                # chromium-1248 for link clicks, JS location changes, GET
-                # and POST forms (click and Enter) and popups.
+                # ERR_ABORTED keeps the current page without an error page. Not a
+                # local 204: chromium drops that navigation without telling
+                # Playwright, so the click or submit behind it waits for its timeout.
                 route.abort("aborted")
                 return
         try:
@@ -265,33 +209,25 @@ def install_request_guard(context, nav_allowed=None, on_blocked_nav=None,
     context.route("**/*", handler)
 
 
-# The load states a refusal leaves unreported for good. networkidle is not
-# one: chromium still reports it for a stalled document (a plain
-# wait_for_load_state("networkidle") returned at 0.51 s, chromium-1248), and
-# cutting it short would end an intercept's wait for the page's XHRs.
+# Load states a refusal leaves unreported for good. Not networkidle: chromium
+# still reports it for a stalled document, and an intercept waits on it for XHRs.
 _STALL_STATES = ("domcontentloaded", "load")
 # Playwright's sync API cannot race a load-state wait against the guard's
-# refusal, so the wait runs in slices and reads the guard's flag between
-# them. A slice is a client-side wait, no round trip to the browser.
+# refusal, so the wait runs in client-side slices and checks the flag between them.
 _LOAD_SLICE_MS = 100
 
 
 def _is_timeout(e: Exception) -> bool:
-    # Playwright's TimeoutError is not the builtin one, and this module
-    # does not import playwright (hermetic tests load it without a
-    # browser), so it is matched by name.
+    # Matched by name: Playwright's TimeoutError is not the builtin, and hermetic
+    # tests load this module without playwright.
     return type(e).__name__ == "TimeoutError"
 
 
 def wait_for_load(page, state: str, timeout_ms: int, watch: LoadWatch | None) -> None:
     """`page.wait_for_load_state(state)` that a refused navigation cannot stall.
 
-    Ends at once, without waiting, whenever the guard's last decision on the
-    page's main frame was a refusal (LoadWatch): chromium will send that
-    document no DOMContentLoaded or load. The refusal may predate the call
-    (a click returns ~2 ms after the self-refusal of the page it opened).
-    Otherwise Playwright's lifecycle alone decides, so a permitted
-    navigation in flight is waited for.
+    Returns at once when the guard's last decision on the main frame was a
+    refusal, which may predate the call. Otherwise Playwright's lifecycle decides.
     """
     deadline = time.monotonic() + timeout_ms / 1000
     while True:

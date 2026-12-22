@@ -1,28 +1,14 @@
-"""Egress policy shared by the broker (host) and the scraper (chromium VM).
+"""Egress policy shared by the broker (host) and the scraper (chromium VM),
+imported natively by both so the rules cannot drift.
 
-One module, imported natively by both sides, so the rules cannot drift:
+A fetch tool never fetches a URL the model built, which could carry prompt
+data to an attacker's server. A run may fetch only a URL from the user's
+prompt, one returned earlier in the run by a fixed-endpoint tool or found on
+a page it rendered, a shop search template whose one free parameter is
+bounded, or an operator-listed fixed entry URL (exact match).
 
-  * URL provenance: which URLs a research run may make a crawler fetch.
-    A fetch tool (render_page and friends) must never fetch a URL the model
-    built itself — it could carry prompt data or keys to an attacker's
-    server. A run may fetch only:
-      - a URL that appeared in the user's prompt,
-      - a URL returned earlier in the same run by a fixed-endpoint tool
-        (search results, shopping listings, register hits) or found on a
-        page the run already rendered,
-      - an operator-maintained shop search template, where only the query
-        parameter is free and it is bounded (short, no opaque tokens, no
-        embedded URL),
-      - an operator-listed fixed entry URL (exact match only).
-  * Typed text: what the agent may type into a page (`fill`, `press`).
-  * Search queries: a query sent to a search provider is rewritten to plain
-    words (no URL survives), because the provider may crawl one live.
-  * Model-chosen numbers that page script can observe (coordinates, scroll,
-    waits, viewport): snapped to coarse grids so they carry few bits.
-
-Pure: no I/O, no clocks, stdlib only. The scraper VM mounts only
-`scraper/`, and the broker puts exactly `broker/` and `scraper/` on its
-path, so this file must not import anything from the repo.
+Pure and stdlib only: the scraper VM mounts only `scraper/`, so this file
+must not import anything from the repo.
 """
 from __future__ import annotations
 
@@ -33,9 +19,7 @@ from dataclasses import dataclass, field
 from urllib.parse import parse_qsl, quote, unquote_plus, urlsplit, urlunsplit
 
 MAX_URL_LEN = 4096
-# Body caps of the scraper's HTTP API, here so the broker (the sender) and the
-# scraper (the receiver) read one number. The gated routes (/gated/intercept,
-# /gated/session/open and act) carry the run's URL snapshot, so they get the larger cap.
+# Body caps of the scraper's HTTP API; the gated routes carry the URL snapshot.
 REQUEST_MAX_BYTES = 64 * 1024
 POLICY_REQUEST_MAX_BYTES = 4 * 1024 * 1024
 # Free template query: long enough for any product search, too short to
@@ -79,30 +63,22 @@ def _pct_canon(m: re.Match) -> str:
 
 
 def _canon_component(value: str, safe: str) -> str:
-    """RFC 3986 §6.2.2 form of a path or query: every character that may not
-    appear raw is percent-encoded as UTF-8, escapes use uppercase hex, and an
-    escaped unreserved character is decoded.
+    """RFC 3986 §6.2.2 form of a path or query: characters that may not appear
+    raw are percent-encoded as UTF-8, escapes use uppercase hex, and escaped
+    unreserved characters are decoded.
 
-    A `%` that starts no valid escape is the literal `%25` (RFC 3986 allows
-    `%` only as an escape). Leaving it raw is not a fixed point: in `%%341`
-    the decoded `%34` -> `4` would complete a new escape `%41` for the next
-    pass. With every `%` either a valid escape or `%25`, and decoding yielding
-    only unreserved characters, one pass reaches the canonical form: the
-    output always equals the output of normalizing it again."""
+    A `%` that starts no valid escape becomes `%25`. Left raw, a second pass
+    could change the result: in `%%341`, decoding `%34` to `4` completes a new
+    escape `%41`."""
     return _PCT_RE.sub(_pct_canon, quote(value, safe=safe))
 
 
 def normalize(url: str) -> str | None:
     """Canonical form used for ledger keys, or None if not fetchable.
 
-    Lowercases scheme and host, IDNA-encodes the host, drops default ports,
-    fragments and userinfo-bearing URLs, and gives an empty path "/".
-    Path and query get the RFC 3986 §6.2.2 canonical encoding
-    (`_canon_component`), so `/wiki/Malmö` (prompt or page text) and
-    `/wiki/Malm%C3%B6` (chromium's request.url) are one key. That re-encoding
-    is equivalence-preserving: no character changes meaning, and an escaped
-    reserved character stays escaped. The query is otherwise kept as sent:
-    it is where data would hide.
+    Path and query go through `_canon_component`, so `/wiki/Malmö` (prompt or
+    page text) and `/wiki/Malm%C3%B6` (chromium's request.url) are one key. The
+    query is otherwise kept as sent: it is where data would hide.
     """
     if not isinstance(url, str) or len(url) > MAX_URL_LEN:
         return None
@@ -133,11 +109,9 @@ def normalize(url: str) -> str | None:
 def without_fragment(url: str) -> str:
     """`url` cut at its first `#`: what the scraper hands page.goto.
 
-    A fragment is never sent to the server, but the page's own script reads
-    it (location.hash) and can beacon it out, so a ledgered URL plus
-    `#<bytes>` would carry model-written data past the provenance gate. The
-    broker already forwards only normalized (fragment-free) URLs; this is
-    the scraper's own line for a direct caller (docs/egress-broker.md §3.1).
+    The page's script can read a fragment (location.hash) and beacon it out,
+    so a ledgered URL plus `#<bytes>` would carry model-written data past the
+    provenance gate. The broker already strips it; this covers a direct caller.
     """
     return url.split("#", 1)[0]
 
@@ -157,7 +131,7 @@ def extract_urls(text: str, limit: int = MAX_URLS_PER_TEXT) -> list[str]:
     return out
 
 
-# A scheme-less "host.tld/path" token in the USER's prompt (people paste
+# A scheme-less "host.tld/path" token in the user's prompt (people paste
 # links without https://). Only used on the prompt, which is trusted input.
 _BARE_LINK_RE = re.compile(
     r"(?<![\w@/.:-])((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}/" + _URL_BODY + "*)",
@@ -184,15 +158,13 @@ def extract_prompt_urls(prompt: str) -> list[str]:
     return out
 
 
-# --- data-shape rules shared by template params, typed text and queries ----
-
 _SCHEME_MARKER = re.compile(r"://|%3a%2f%2f", re.IGNORECASE)
 
 
 def has_scheme_marker(value: str) -> bool:
     """True if `value`, raw or after up to three rounds of percent/`+`
-    decoding, contains `://` (G1: echo laundering of a URL through a page
-    that reflects the query into a link)."""
+    decoding, contains `://`, so a URL cannot be laundered through a page that
+    reflects the query into a link."""
     cur = value or ""
     for _ in range(4):
         if _SCHEME_MARKER.search(cur):
@@ -219,10 +191,9 @@ def query_is_bounded(value: str) -> bool:
     return True
 
 
-# Text the agent types into pages. Script on an attacker's page can read any
-# field the agent fills and send it anywhere (fetch/beacon are subresources,
-# deliberately ungated), so typed text is held to the same shape as a shop
-# search query: short, human words, no long opaque runs, no URL.
+# Text the agent types into pages. A hostile page's script can read any
+# filled field and send it anywhere, so typed text is held to the shape of a
+# shop search query: short human words, no long opaque runs, no URL.
 MAX_TYPED_CHARS = MAX_QUERY_LEN  # per call, all fill actions together
 MAX_TYPED_TOKEN = MAX_TOKEN_LEN
 MAX_KEY_LEN = 32  # press: a key name or chord ("Enter", "Control+A")
@@ -259,14 +230,10 @@ def press_key_error(key) -> str | None:
 
 
 # Search queries (Exa, Tavily). A provider may crawl a URL-shaped query live,
-# which would turn a search into a fetch of a model-built URL. Queries are not
-# classified (a URL detector kept missing shapes and refusing real queries);
-# every query is rewritten so that no URL can survive it: NFKC, then keep
-# letters, combining marks, decimal digits and " ' - + & , _, and a '.' only
-# between two ASCII digits (3.5mm, 2.4GHz); every other character becomes a
-# space. Nothing is refused for its shape. `site:<domain>` is lifted out first
-# and goes to the provider's domain filter, never into the query text, when
-# the domain is a bare hostname.
+# turning a search into a fetch of a model-built URL, so every query is
+# rewritten to plain words (`plain_query`) rather than classified, which
+# missed URL shapes and refused real queries. A `site:<hostname>` goes to
+# the provider's domain filter, not into the query text.
 _PLAIN_MARKS = frozenset("\"'-+&,_")
 _ASCII_DIGITS = frozenset("0123456789")
 MAX_SITE_DOMAINS = 5
@@ -307,10 +274,8 @@ def site_domain(value: str) -> str | None:
 
 
 def search_terms(query: str) -> tuple[str, list[str]]:
-    """A search query as (plain query text, domains for the provider's
-    domain filter). Each `site:<domain>` with a valid hostname is lifted
-    into the domains (deduplicated, the first MAX_SITE_DOMAINS kept, the
-    rest dropped); any other `site:` token is rewritten like other text."""
+    """A search query as (plain query text, domains for the provider's domain
+    filter); a `site:` token without a valid hostname is rewritten like text."""
     domains: list[str] = []
 
     def lift(m: re.Match[str]) -> str:
@@ -323,8 +288,6 @@ def search_terms(query: str) -> tuple[str, list[str]]:
 
     return plain_query(_SITE_TOKEN.sub(lift, query or "")), domains
 
-
-# --- operator-curated URL shapes --------------------------------------------
 
 @dataclass(frozen=True)
 class Template:
@@ -374,8 +337,7 @@ class Template:
 _PAGE = r"[0-9]{1,3}"
 
 # Mirrors the Shopping routing table in agent/CLAUDE.md. A row added there
-# that renders a search URL needs a row here, or the gate refuses it
-# (tests/test_egress_drift.py checks both directions).
+# that renders a search URL needs a row here, or the gate refuses it.
 SHOP_TEMPLATES: tuple[Template, ...] = (
     Template("www.tradera.com", "/search", "q"),
     Template("www.amazon.se", "/s", "k", (("page", _PAGE),)),
@@ -410,13 +372,9 @@ class FixedURL:
     why: str
 
 
-# Empty on purpose (2026-10-04): the only entry the prompt named was TMview,
-# whose Legal Notice reserves against automated use, so it was dropped from
-# the prompt instead of allow-listed here.
+# Empty. TMview is not listed: its Legal Notice reserves against automated use.
 FIXED_URLS: tuple[FixedURL, ...] = ()
 
-
-# --- relative item paths (Clas Ohlson JSON) ----------------------------------
 
 # A quoted root-relative path: a JSON string value or an href/src attribute.
 # No query and no `//` prefix, so it carries nothing beyond what the site
@@ -463,18 +421,15 @@ def relative_targets(paths: list[str], final_url: str,
     return out
 
 
-# --- the per-run ledger and the check ----------------------------------------
-
 @dataclass
 class Ledger:
     """URLs one research run has legitimately seen.
 
     `max_urls` caps the count and `max_bytes` the stored URL text (None =
-    unbounded): a count alone let maximum-length URLs (MAX_URL_LEN each)
-    hold forty times the memory of ordinary ones. At either cap new URLs are
-    dropped and `full` is set; later fetches of unseen URLs are refused with
-    reason `ledger_full` (fail closed). `text_bytes` is the stored text, one byte
-    per character (normalized URLs are ASCII).
+    unbounded); a count alone lets maximum-length URLs hold far more memory.
+    At either cap new URLs are dropped and `full` is set, so later fetches of
+    unseen URLs are refused as `ledger_full` (fail closed). `text_bytes` counts
+    one byte per character: normalized URLs are ASCII.
     """
 
     urls: set[str] = field(default_factory=set)
@@ -535,7 +490,6 @@ NOT_IN_LEDGER_REASON = (
 
 def check(url: str, ledger: Ledger, templates: tuple[Template, ...] = SHOP_TEMPLATES,
           fixed: tuple[FixedURL, ...] = FIXED_URLS) -> Verdict:
-    """Decide whether this run may fetch `url`."""
     norm = normalize(url)
     if norm is None:
         return Verdict(False, "not a fetchable http(s) URL", None, "bad_url")
@@ -554,7 +508,7 @@ def check(url: str, ledger: Ledger, templates: tuple[Template, ...] = SHOP_TEMPL
 
 
 def same_site(url: str, current_url: str) -> bool:
-    """Same host, ignoring one leading `www.` (the §0.4 navigation allowance)."""
+    """Same host, ignoring one leading `www.`."""
     a, b = normalize(url), normalize(current_url)
     if a is None or b is None:
         return False
@@ -562,10 +516,9 @@ def same_site(url: str, current_url: str) -> bool:
     return bool(ha) and ha.removeprefix("www.") == hb.removeprefix("www.")
 
 
-# --- model-chosen numbers that page script can observe -----------------------
-# Snapped, not refused: normal browsing never fails on them. Applied by the
-# broker before forwarding and again by the scraper (defence in depth); the
-# functions are idempotent, so applying them twice changes nothing.
+# Model-chosen numbers that page script can observe. Snapped, not refused, so
+# normal browsing never fails on them. Both the broker and the scraper apply
+# them; they are idempotent.
 
 VIEWPORT_PRESETS: tuple[tuple[int, int], ...] = ((1280, 800), (1920, 1080), (390, 844))
 DEFAULT_VIEWPORT = {"width": 1280, "height": 800}
@@ -573,17 +526,16 @@ GRID_PX = 8
 SCROLL_STEP = 100
 MAX_SCROLL = 5000
 WAIT_STEPS: tuple[int, ...] = (250, 500, 1000, 2000, 5000, 10000, 30000)
-# Request-level page-load timeouts keep the existing 60 s ceiling.
+# Page-load timeouts may also use the 60 s request ceiling.
 TIMEOUT_STEPS: tuple[int, ...] = WAIT_STEPS + (60000,)
 DRAG_STEPS: tuple[int, ...] = (5, 10, 20, 50)
 HOLD_STEPS: tuple[int, ...] = (0, 250, 500, 1000, 2000)
 
 
 def _number(v, what: str) -> float:
-    """A finite number as a float, else ValueError. A missing field (None),
-    NaN, +/-Infinity and an integer beyond float range (JSON accepts
-    10**400, and math.isfinite and float() raise OverflowError on it) are
-    all ValueError, the one exception every caller turns into a 400."""
+    """A finite number as a float, else ValueError, the one exception every
+    caller turns into a 400. None, NaN, infinities and an int beyond float
+    range (JSON accepts 10**400) all raise it."""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise ValueError(f"{what} must be a number")
     try:
@@ -613,7 +565,7 @@ def snap_viewport(v) -> dict:
 
 
 def snap_xy(x, y, viewport: dict) -> tuple[int, int]:
-    """Round to the 8 px grid and clamp inside the viewport."""
+    """Round to the GRID_PX grid and clamp inside the viewport."""
     fx, fy = _number(x, "x"), _number(y, "y")
     max_x = (int(viewport["width"]) - 1) // GRID_PX * GRID_PX
     max_y = (int(viewport["height"]) - 1) // GRID_PX * GRID_PX
@@ -623,7 +575,7 @@ def snap_xy(x, y, viewport: dict) -> tuple[int, int]:
 
 
 def snap_dy(dy) -> int:
-    """Multiple of 100 within ±5000; any non-zero scroll moves at least 100."""
+    """Multiple of SCROLL_STEP within ±MAX_SCROLL; any non-zero scroll moves one step at least."""
     v = _number(dy, "dy")
     if v == 0:
         return 0
@@ -632,9 +584,9 @@ def snap_dy(dy) -> int:
 
 
 def _snap_target(t: dict, viewport: dict) -> dict:
-    """The target in the one form that runs (selector, else ref, else x/y
-    snapped): a mixed one never carries numbers past the snap and the
-    coordinate count (review round 9)."""
+    """The target in the one form that runs (selector, else ref, else snapped
+    x/y), so a mixed one never carries numbers past the snap and the
+    coordinate count."""
     if not isinstance(t, dict):
         return t
     if t.get("selector"):

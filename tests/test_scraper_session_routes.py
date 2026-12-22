@@ -31,15 +31,6 @@ sys.modules.setdefault("playwright", types.ModuleType("playwright"))
 sys.modules["playwright.sync_api"] = _pw_sync
 
 # Stub the token file before _load_token() runs at import time.
-#
-# Assign, don't setdefault: under a full-suite run the render-shim test
-# modules import first (alphabetically) and hard-set SCRAPER_TOKEN_FILE
-# to their own stub, whose contents are "test-token". setdefault would
-# then be a no-op, scraper/server.py would cache that token at import,
-# and every request here would come back 403 "bad bearer" — passing in
-# isolation but failing in the suite. Each module owns the env var for
-# the module it is about to import, so an explicit set is correct
-# regardless of import order.
 _TOKEN_FILE = REPO_ROOT / "tests" / "_scraper_token_stub"
 _TOKEN_FILE.write_text("stub-token-for-tests\n")
 import os
@@ -80,7 +71,6 @@ _fake = _FakeWorker()
 sessions.get_worker = lambda: _fake   # route layer must call through this
 server.get_worker = lambda: _fake     # (server imports the symbol)
 
-# Start a throwaway server on an ephemeral port.
 _srv = server.ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
 _srv_port = _srv.server_address[1]
 threading.Thread(target=_srv.serve_forever, daemon=True).start()
@@ -138,8 +128,6 @@ def _assert(cond: bool, msg: str) -> None:
         print(f"FAIL: {msg}", file=sys.stderr)
         sys.exit(1)
 
-
-# ---- tests ----
 
 def test_open_requires_auth():
     code, body = _gated("/session/open", {"url": "https://example.com/", "run_id": RUN}, auth=None)
@@ -239,7 +227,6 @@ def test_act_goto_blocked_host():
 
 
 def test_act_bad_session_path():
-    # Non-hex session id should 404
     code, body = _post("/session/NOTHEXVALUE!!/act", {"actions": []})
     _assert(code == 404, f"expected 404 for bad path, got {code}: {body}")
 
@@ -289,7 +276,6 @@ def test_artifacts_delete():
     code, body = _delete(f"/artifacts/{run_id}")
     _assert(code == 200, f"expected 200, got {code}: {body}")
     _assert(body.get("cleared") is True, f"no cleared=true: {body}")
-    # Confirm cleared
     code2, body2 = _get(f"/artifacts/{run_id}")
     _assert(body2["artifacts"] == [], f"not cleared after DELETE: {body2}")
 
@@ -326,7 +312,6 @@ def test_open_malformed_viewport_is_400():
 
 
 def test_act_oversized_body_is_400():
-    """A body larger than the policy cap on act must return 400, not 200."""
     sid = "ab12" * 4
     import http.client
     conn = http.client.HTTPConnection("127.0.0.1", _srv_port, timeout=10)
@@ -361,7 +346,6 @@ def test_screenshot_oversized_body_is_400():
 
 
 def test_act_goto_url_too_long_is_400():
-    """goto action with URL > MAX_URL_LEN must return 400."""
     sid = "ab12" * 4
     long_url = "https://example.com/" + "a" * (server.MAX_URL_LEN + 1)
     actions = [{"type": "goto", "url": long_url}]
@@ -371,14 +355,12 @@ def test_act_goto_url_too_long_is_400():
 
 
 def test_artifacts_get_without_bearer_is_401():
-    """GET /artifacts/{id} without bearer must return 401."""
     run_id = "e" * 32
     code, body = _get(f"/artifacts/{run_id}", auth=None)
     _assert(code == 401, f"expected 401, got {code}: {body}")
 
 
 def test_artifacts_delete_without_bearer_is_401():
-    """DELETE /artifacts/{id} without bearer must return 401."""
     run_id = "f" * 32
     code, body = _delete(f"/artifacts/{run_id}", auth=None)
     _assert(code == 401, f"expected 401, got {code}: {body}")
@@ -412,7 +394,7 @@ def test_artifacts_get_does_not_start_worker():
             "a real browser worker was started by the artifact pull")
 
 
-# ---- the gated routes carry the nav gate; nothing else reaches the browser ----
+# The gated routes carry the nav gate; nothing else reaches the browser.
 
 _GATED = (("/gated/session/open", {"url": "https://example.com/", "run_id": RUN}),
           ("/gated/session/ab12ab12ab12ab12/act", {"actions": [], "run_id": RUN}),
@@ -460,8 +442,8 @@ _UNGATED = (("/session/open", {"url": "https://example.com/", "run_id": RUN}),
 
 
 def test_there_is_no_ungated_route_to_the_browser():
-    """Open, act and intercept exist only gated. Their old ungated paths are
-    404 whatever the body carries, and nothing reaches the worker or the
+    """Open, act and intercept exist only gated: the ungated paths are 404
+    whatever the body carries, and nothing reaches the worker or the
     browser."""
     for path, body in _UNGATED:
         for extra in ({}, {"nav_policy": POLICY}):
@@ -474,10 +456,8 @@ def test_there_is_no_ungated_route_to_the_browser():
 
 
 def test_the_broker_reaches_this_scraper_on_its_gated_routes_only():
-    """Group A (review round 8), hermetic: whatever the broker read before,
-    its open, act and intercept reach this scraper on the gated routes with
-    the run's policy. No path exists on which this scraper could take a
-    broker request ungated."""
+    """Hermetic: whatever the broker read before, its open, act and intercept
+    reach this scraper on the gated routes with the run's policy."""
     import time as _time
     from broker import scraper_proxy
     from broker.runs import Run
@@ -502,7 +482,7 @@ def test_the_broker_reaches_this_scraper_on_its_gated_routes_only():
     _assert(len(seen) == 1 and entry in seen[0]["urls"], f"{seen}")
 
 
-# ---- the broker's policy fits the scraper's body cap (real client, real Handler) ----
+# The broker's policy fits the scraper's body cap (real client, real Handler).
 
 def _shop_link(page: int, i: int) -> str:
     # A typical shop search-result link with tracking params (~230 chars).
@@ -514,8 +494,7 @@ def _shop_link(page: int, i: int) -> str:
 def test_a_full_ledger_still_opens_a_session_through_the_real_scraper():
     """Ten link-heavy renders put ~4.5 MB of ledger in a 20 000-URL policy;
     the scraper refuses a body over 4 MiB on the header and resets the
-    connection, which the broker reported as "scraper unavailable" for the
-    rest of the run. The broker now sends the newest URLs that fit."""
+    connection, so the broker sends the newest URLs that fit."""
     import time as _time
     from broker import scraper_proxy
     from broker.runs import Run

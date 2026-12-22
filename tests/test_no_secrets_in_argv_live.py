@@ -1,31 +1,16 @@
 """Live check: no credential value in any process's argv along the launch chain.
 
-argv is world-readable through /proc/<pid>/cmdline (`ps aux`), and the
-memguard systemd scope takes its description from it. Until 2026-10-11
-run-agent.sh passed every tool key as `bwrap --setenv KEY value`, and agent
-sessions that ran `ps aux` captured live keys.
+argv is world-readable through /proc/<pid>/cmdline, and the memguard systemd
+scope takes its description from it. The chain runs for real on this host,
+minus the VM: `_dial_agent` against a fake broker admin socket, a fake ssh that
+runs the remote command locally under a clean login-style env, run-agent.sh,
+the memguard scope (if available) and real bubblewrap, with the agent swapped
+for a probe that dumps its environ and /run/agent-secrets, then blocks. Every
+/proc/*/cmdline is scanned during the launch and while the probe blocks.
 
-This drives the real chain on this host, minus the VM:
-
-  server._dial_agent      real: run registered with the (fake) broker admin
-                          socket, provider auth + run token sent on ssh stdin
-  -> ssh                  fake: runs the remote command locally under a
-                          clean login-style env, as sshd would
-  -> bash -c _GUEST_SCRIPT -> scripts/run-agent.sh           real
-  -> systemd-run --user --scope + memguard shim              real if available
-  -> bwrap                REAL bubblewrap, behind a thin front that maps the
-                          guest-only paths and swaps the agent for a probe
-  -> probe (jail pid 1)   dumps its own environ and /run/agent-secrets,
-                          then blocks
-
-Every /proc/*/cmdline on the host is scanned for per-run random dummy
-values throughout the launch and while the probe blocks. The probe's
-environ proves no third-party key reaches the jail (they are all exported
-in the MCP's own environment here, as by a stale wrapper), and the secrets
-file proves the run token and the provider auth do. Skipped where unprivileged
-bwrap cannot build a jail; tests/test_run_agent_jail.py holds the same argv
-invariant hermetically. Runs on FHS hosts too (GitHub's Ubuntu runners): the
-front adds the host's loader dirs, which only the probe needs.
+Skipped where unprivileged bwrap cannot build a jail;
+tests/test_run_agent_jail.py holds the argv invariant hermetically. On FHS
+hosts the bwrap front adds the host's loader dirs, which only the probe needs.
 """
 from __future__ import annotations
 

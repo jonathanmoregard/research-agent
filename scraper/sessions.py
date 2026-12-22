@@ -1,15 +1,11 @@
-"""Browser session manager + artifact store for the scraper microvm.
+"""Browser session manager and artifact store for the scraper microvm.
 
-Sync-Playwright objects have thread affinity, so a single BrowserWorker
-thread owns the Playwright instance and every browser/context/page.
-HTTP handler threads never touch Playwright: they submit command dicts
-via a queue and block on a per-command Event. Max-2 concurrent sessions
-means serializing all browser work through one thread costs nothing —
-the research agent is single-threaded anyway.
+Sync-Playwright objects have thread affinity, so one BrowserWorker thread
+owns every browser, context and page; HTTP handler threads submit command
+dicts through a queue and wait on a per-command Event.
 
-Artifacts live in memory (<= 10 x 2 MiB per run, 64 MiB global) so the
-guest filesystem stays untouched; the host pulls and clears them after
-each run.
+Artifacts stay in memory so the guest filesystem is untouched; the host
+pulls and clears them after each run.
 """
 from __future__ import annotations
 
@@ -31,13 +27,9 @@ MAX_SESSIONS_PER_RUN = 2
 MAX_SESSIONS = 4
 SESSION_IDLE_TTL_S = 300.0
 MAX_ACTIONS_PER_CALL = 20
-# Worker-side ceiling for one act call. Timeout hierarchy — each layer must
-# outlast the one below it, so a client never gives up while the worker is
-# still executing (an orphaned command would serialize every later command
-# behind this single thread):
-#   shim read timeout (180 s, render_shim.py)
-#   > HTTP submit wait (150 s, server.py act route)
-#   > this budget (+ at most one action's overrun)
+# Worker-side ceiling for one act call. Each wait above it must be longer (the
+# shim's > the broker's > server.py's act wait > this budget), or an orphaned
+# command blocks every later one behind this single thread.
 ACT_BUDGET_MS = 120_000
 MAX_SNAPSHOT_BYTES = 64 * 1024
 MAX_SCREENSHOT_BYTES = 1 * 1024 * 1024
@@ -46,13 +38,10 @@ MAX_ARTIFACTS_PER_RUN = 10
 MAX_ARTIFACT_TOTAL_BYTES = 64 * 1024 * 1024
 ARTIFACT_TTL_S = 30 * 60.0
 DEFAULT_VIEWPORT = dict(urlpolicy.DEFAULT_VIEWPORT)
-# Cap on harvested outlinks per observation; the broker feeds them to the
-# run's URL ledger and does not show them to the model. Bounded in length
-# too (urlpolicy.MAX_URL_LEN, which no longer URL could enter a ledger
-# under anyway), so MAX_LINKS of them stay well inside the reply the broker
-# reads.
+# Cap on outlinks per observation; the broker adds them to the run's URL
+# ledger without showing them to the model.
 MAX_LINKS = urlpolicy.MAX_URLS_PER_TEXT
-# Exact DOM-resolved hrefs of navigable links (docs/egress-broker.md §3.4).
+# Exact DOM-resolved hrefs of navigable links (docs/egress-broker.md).
 LINKS_JS = r"""
 ([max, maxLen]) => {
   const out = [];
@@ -105,7 +94,6 @@ def _valid_target(t) -> bool:
 
 
 def validate_actions(actions) -> str | None:
-    """None if valid, else error string. Mirrors _validate_intercept_inputs style."""
     if not isinstance(actions, list):
         return "actions must be a list"
     if len(actions) > MAX_ACTIONS_PER_CALL:
@@ -167,7 +155,7 @@ NAV_POLICY_MAX_URLS = 20_000
 
 
 def nav_predicate(entry_url: str, ledger_ref, current_url):
-    """URL -> bool for main-frame navigations (docs/egress-broker.md §4.1).
+    """URL -> bool for main-frame navigations (docs/egress-broker.md).
 
     Allowed: the session's own entry URL; the same site as the page being
     navigated away from (a site search via fill + Enter lands on
@@ -253,8 +241,8 @@ class ArtifactStore:
                 del self._runs[rid]
 
 
-# Module-level singleton: artifact pulls (GET/DELETE /artifacts) go straight
-# to the store — they must never lazily boot the browser worker.
+# Artifact pulls go straight to the store and must never boot the browser
+# worker.
 _artifact_store = ArtifactStore()
 
 
@@ -305,11 +293,8 @@ class BrowserWorker(threading.Thread):
         self._q: queue.Queue = queue.Queue()
         self._sessions: dict[str, _Session] = {}
         self._pw = None
-        # Shared singleton by default so artifact pulls work without the
-        # worker; injectable for tests.
         self.artifacts = artifacts if artifacts is not None else get_artifact_store()
 
-    # ---- public API (any thread) ----
     def submit(self, cmd: dict, timeout_s: float = 120.0) -> dict:
         if not self.is_alive():
             raise RuntimeError("browser worker not running")
@@ -326,7 +311,6 @@ class BrowserWorker(threading.Thread):
         self._q.put((None, None, None))
         self.join(timeout=10)
 
-    # ---- worker thread ----
     def run(self) -> None:
         if self._factory is None:
             from playwright.sync_api import sync_playwright
@@ -424,7 +408,7 @@ class BrowserWorker(threading.Thread):
             viewport=viewport,
             accept_downloads=False,
             # context.route does not see requests a service worker serves,
-            # navigations in its scope included (G6).
+            # navigations in its scope included.
             service_workers="block",
         )
         page = context.new_page()
@@ -450,16 +434,13 @@ class BrowserWorker(threading.Thread):
             self._close(sid)
             raise
         out["session_id"] = sid
-        if s.blocked_navs:  # as act and intercept report it
+        if s.blocked_navs:
             out["blocked_navigation"] = s.blocked_navs[0][:300]
         return out
 
     def _act(self, s: _Session, cmd: dict) -> dict:
-        # Bound the whole call to the act budget: per-action timeouts and
-        # wait_ms sleeps are clamped to the remaining budget, so worker-side
-        # execution never exceeds ~budget + one action's overrun. Without
-        # this, 20 actions x 60 s each could run long after the HTTP client
-        # gave up, serializing later commands behind the orphan.
+        # One budget for the whole call, so worker-side execution stays within
+        # about budget + one action's overrun instead of N actions x timeout.
         deadline = time.monotonic() + self._act_budget_ms / 1000.0
         req_timeout = int(cmd.get("timeout_ms") or 30000)
         # The broker's latest snapshot: links seen on the previous

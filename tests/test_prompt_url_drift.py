@@ -1,29 +1,14 @@
-"""§3.7 drift test: every URL the model is SHOWN must be one it may fetch.
+"""Every URL the model is shown must be one it may fetch.
 
-The provenance gate refuses any URL the model constructed. That makes the prompt
-and the tool descriptions part of the gate's contract: if they tell the model to
-open a URL, the gate has to allow it, or the documented workflow is broken the
-first time the model follows instructions. Nothing enforced that agreement, which
-is how `https://www.tmdn.org/tmview/` came to sit in the `intercept_page`
-description as the template to use while `FIXED_URLS` was empty and the gate
-refused it.
-
-So: collect every `https://` literal in the text the model actually reads, and
-assert the gate allows it against an EMPTY ledger — empty because these URLs are
-entry points, reachable before any search has run. A URL that is not meant to be
+The provenance gate refuses any URL the model constructed, so every `https://`
+literal in model-facing text (the markdown prompts, `DEPTH_GUIDANCE`, the
+shims' tool descriptions and schemas) is checked against an empty ledger: these
+URLs are entry points, reachable before any search. The shims' code constants
+are endpoints called host-side and are not collected. A URL not meant to be
 opened goes in `DOC_ONLY_URLS` with a reason.
 
-`DOC_ONLY_URLS` is deliberately defined here and not in `scraper/urlpolicy.py`.
-It grants nothing: it is a list of strings this test agrees not to check. Putting
-it next to `SHOP_TEMPLATES` and `FIXED_URLS` would make it look like a third
-operator allowlist, and the next reader would wire it into `check()`.
-
-Scope note: only model-facing TEXT is collected — the markdown prompts,
-`DEPTH_GUIDANCE`, and the shims' tool `description` / schema text. Deliberately
-NOT the shims' code constants: `https://api.ebay.com/...` and friends are
-endpoints the shim or broker calls host-side, never fetch targets for the model,
-and sweeping them in would force a pile of exemptions that would hollow out the
-test.
+`DOC_ONLY_URLS` lives here, not in scraper/urlpolicy.py: it grants nothing, and
+next to `SHOP_TEMPLATES` and `FIXED_URLS` it would look like a third allowlist.
 """
 from __future__ import annotations
 
@@ -38,11 +23,9 @@ from scraper.urlpolicy import Ledger, check
 
 REPO = Path(__file__).resolve().parent.parent
 
-# A URL literal as it appears in prose: stop at whitespace, quotes, brackets and
-# the punctuation that normally ends a sentence rather than a URL. `<name>` and
-# `{name}` placeholders are matched as PART of the URL rather than ending it —
-# otherwise "https://host/<slug>" would be collected as a bare "https://host/" and
-# silently judged as an entry point it is not.
+# A URL literal in prose: it stops at whitespace, quotes, brackets and sentence
+# punctuation. `<name>` and `{name}` placeholders are part of the URL, so
+# "https://host/<slug>" is not collected as the bare entry point "https://host/".
 _URL_RE = re.compile(r"https://(?:<[A-Za-z_]+>|\{[A-Za-z_]+\}|[^\s\"'`<>{}\\)\]])+")
 _TRAILING = ".,;:!?"
 _PLACEHOLDER = re.compile(r"<[A-Za-z_]+>|\{[A-Za-z_]+\}")
@@ -62,10 +45,8 @@ DOC_ONLY_URLS: dict[str, str] = {
         "Bolagsverket bulk zip, fetched by bolagsverket_shim to /tool-cache (§0.2)",
     # Shapes, not URLs.
     "https://www.sellpy.se/item/…": "illustrative item-URL shape; carries a literal ellipsis",
-    # A base the model is told to CONCATENATE, never to open on its own. CLAUDE.md
-    # calls it "the one case where you join a URL yourself"; §3.3 ledgers the joined
-    # item URL, which is what actually gets fetched (see
-    # test_clas_ohlson_json_render_ledgers_the_joined_item_url).
+    # A base the model joins item paths onto, never opens alone; the joined item
+    # URL is what gets ledgered (test_clas_ohlson_json_render_ledgers_the_joined_item_url).
     "https://www.clasohlson.com/se": "relative_base for joining item paths, not a fetch target",
 }
 
@@ -108,17 +89,11 @@ def _candidates() -> list[tuple[str, str]]:
     for source, text in _model_facing_text().items():
         for match in _URL_RE.finditer(text):
             url = match.group(0).rstrip(_TRAILING)
-            # WHERE a placeholder sits decides what the literal is.
-            #
-            # In the path or host it describes the shape of a URL the model will be
-            # HANDED — an item link inside a result list. Those are reachable only
-            # through the ledger, so requiring one to pass against an EMPTY ledger
-            # would assert the opposite of what the gate is for. Skip them.
-            #
-            # In the query it is a documented parameter of an entry point the model
-            # is told to build (`...?q=<query>`), which is exactly what must stay
-            # fetchable. Substitute and check it. §3.7 names the `<query>` case;
-            # the rule generalises to any placeholder name.
+            # Where a placeholder sits decides what the literal is. In the path or host it
+            # is the shape of a URL the model is handed (an item link in a result list),
+            # reachable only through the ledger, so it is skipped. In the query it is a
+            # parameter of an entry point the model builds (`...?q=<query>`), which must
+            # stay fetchable, so it is filled in and checked.
             head, sep, query = url.partition("?")
             if _PLACEHOLDER.search(head):
                 continue

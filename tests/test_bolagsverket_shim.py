@@ -1,11 +1,10 @@
-"""Tests for bolagsverket_shim pure helpers + a fake-data round trip
-that exercises the indexer + FTS5 search end-to-end without network.
+"""Tests for bolagsverket_shim's pure helpers, plus a fake-data round trip
+through the indexer and FTS5 search, without network.
 
 Use:
     uv run python3 tests/test_bolagsverket_shim.py
 
-Exit 0 on pass, non-zero on first failure (smoke-style, not pytest, to
-match the rest of this repo's test style).
+Exit 0 on pass, non-zero on first failure.
 """
 from __future__ import annotations
 
@@ -21,9 +20,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-# Point the shim's cache dir at a fresh tmpdir BEFORE the module is imported
-# so it doesn't try to download anything when its module-level path globals
-# get evaluated.
+# Set before import: the shim's module-level path globals read it.
 _TMP = tempfile.mkdtemp(prefix="bolagsverket-test-")
 os.environ["BOLAGSVERKET_CACHE_DIR"] = _TMP
 
@@ -35,8 +32,6 @@ def _assert(cond: bool, msg: str) -> None:
         print(f"FAIL: {msg}", file=sys.stderr)
         sys.exit(1)
 
-
-# ----- pure-helper tests --------------------------------------------------
 
 def test_parse_organisationsidentitet_typical():
     out = bv.parse_organisationsidentitet("5560000001$Organisationsnummer")
@@ -144,8 +139,6 @@ def test_format_results_with_matches():
     _assert("Group-scheduling SaaS" in out, f"activity missing: {out}")
 
 
-# ----- round trip: build SQLite from a fake CSV ---------------------------
-
 def _make_fake_zip(rows: list[list[str]], path: Path) -> Path:
     """Pack a header + rows into a ;-delimited CSV inside a zip."""
     header = [
@@ -206,7 +199,6 @@ def test_build_and_search_round_trip():
 
 
 def test_format_results_truncates_long_output():
-    # Build 200 fake records and check the cap fires.
     results = []
     for i in range(200):
         results.append({

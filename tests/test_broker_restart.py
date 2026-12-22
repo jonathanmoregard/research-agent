@@ -1,14 +1,10 @@
-"""The broker's one lifecycle contract (docs/egress-broker.md §2.2, §6).
+"""The broker's lifecycle contract (docs/egress-broker.md).
 
-The broker is socket-activated: systemd holds both listening sockets and
-starts the process on demand. Runs live in memory only. So a stop (SIGTERM)
-must exit cleanly, and the next process systemd starts on the SAME sockets
-must know no run of the old one: a token issued before the restart is
-refused, and the shim tells the agent to finish with what it has.
-
-This drives the real `broker/server.py` as a subprocess, handed two
-listening sockets the way systemd hands them (sd_listen_fds: fds 3 and 4,
-named by $LISTEN_FDNAMES, for this PID only).
+The broker is socket-activated and keeps runs in memory only, so a SIGTERM
+must exit cleanly and the next process on the same sockets must refuse every
+token of the old one. The real `broker/server.py` runs as a subprocess,
+handed two listening sockets the way systemd does (fds 3 and 4, named by
+$LISTEN_FDNAMES, for this PID only).
 """
 from __future__ import annotations
 

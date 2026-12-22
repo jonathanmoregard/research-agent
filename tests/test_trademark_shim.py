@@ -1,13 +1,9 @@
-"""Tests for the EUIPO helpers — RSQL filter construction (incl.
-injection-escaping) and the defensive response normalizer, which live in
-the broker (broker/trademark.py) — and the shim's formatting of the
-broker's hits.
+"""EUIPO helpers in broker/trademark.py (RSQL filter construction and
+escaping, the response normalizer) and the shim's formatting of the broker's
+hits.
 
 Use:
     uv run python3 tests/test_trademark_shim.py
-
-Exit 0 on pass, non-zero on first failure (smoke-style, not pytest, to
-match the rest of this repo's test style).
 """
 from __future__ import annotations
 
@@ -93,7 +89,6 @@ def test_filter_class_out_of_range_raises():
 def test_rsql_quote_escapes():
     out = _rsql_quote('foo" or niceClasses=in=(1) or x=="bar')
     _assert('\\"' in out, f"quote not escaped: {out!r}")
-    # No bare (unescaped) double-quote remains.
     _assert(out.replace('\\"', "") .count('"') == 0, f"bare quote left: {out!r}")
 
 

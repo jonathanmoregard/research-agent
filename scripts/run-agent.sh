@@ -1,43 +1,20 @@
 #!/usr/bin/env bash
-# Runs a single research call inside an ephemeral bubblewrap jail.
+# Runs one research call inside an ephemeral bubblewrap jail.
 #
-# Usage:
 #     run-agent.sh <report_uuid> <prompt_file>
 #
-# The jail:
-#   - Fresh tmpfs at $HOME — no session files, history, or cache leak.
-#   - /scratch is a fresh per-call directory (on guest /tmp) — the agent
-#     writes its report here; publish_report copies it to /out afterwards.
-#   - Read-only bind of /workspace/agent — CLAUDE.md + .mcp.json. Neither
-#     holds a secret, and no third-party key enters the jail at all: the
-#     shims reach every keyed API and the scraper through the egress broker
-#     (docs/egress-broker.md) with this run's token.
-#   - Built-in tools: Write only (--tools), scoped to /scratch. No Read,
-#     Glob, Grep or Bash, so the agent cannot read its env, its config or
-#     anything else in the jail; see AGENT_ARGV below.
-#   - Read-only bind of /usr, /etc, /lib* — system libraries.
-#   - /out is not bound at all — the report is published after the jail exits.
-#   - Writable bind of /tool-cache (when present) — persistent PRV +
-#     Bolagsverket SQLite indexes for the shims; see CACHE_ARGS below.
-#     The agent's own Write is NOT allowed there (Edit(//scratch/**)).
-#   - Environment: default-deny (--clearenv); see ENV_ARGS below.
-#   - Network: inherited; the shims talk only to the broker at
-#     10.0.2.2:8124 (PRV and Bolagsverket fetch their open data directly).
-#   - Memory: bounded by a per-call cgroup cap; see MEMGUARD below and
-#     lib/memguard.sh.
-#
-# When the jail exits, tmpfs is reaped. Nothing persists except the
-# report file and the /tool-cache indexes.
+# The agent keeps only its Write tool, scoped to /scratch, so it cannot read
+# its environment, config or anything else in the jail. No third-party key
+# enters the jail: the shims reach every keyed API and the scraper through the
+# egress broker (docs/egress-broker.md) with this run's token. Network is
+# inherited; PRV and Bolagsverket fetch their open data directly. The report
+# is copied to /out after the jail exits; only it and the /tool-cache indexes
+# outlive the call.
 
 set -euo pipefail
 
-# Resolved before anything else so the memguard helper can be sourced
-# regardless of the caller's cwd (the MCP server invokes us by absolute
-# path from the ssh login shell's $HOME).
+# Resolved first, so the memguard helper is found whatever the caller's cwd.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# `source=` lets `shellcheck -x` follow the helper; `disable=SC1091` keeps
-# a plain `shellcheck scripts/run-agent.sh` (no -x) clean too, since the
-# path is only resolvable at runtime.
 # shellcheck source=lib/memguard.sh disable=SC1091
 . "${SCRIPT_DIR}/lib/memguard.sh"
 
@@ -46,11 +23,8 @@ PROMPT_FILE="${2:?prompt file required}"
 DEPTH="${RESEARCH_DEPTH:-normal}"
 PROVIDER="${RESEARCH_PROVIDER:-claude}"
 
-# Defense-in-depth: gate the uuid to 32 lowercase hex chars before it
-# reaches any path expansion below (touch / bwrap --bind / mktemp).
-# The MCP server already validates with `uuid.uuid4().hex`, so a bad
-# value can only arrive via direct ssh-into-microvm — but the cost of
-# checking here is one regex match.
+# Checked before the uuid reaches any path. The MCP server sends uuid4().hex,
+# so only a direct ssh caller could pass a bad one.
 if ! [[ "${REPORT_UUID}" =~ ^[a-f0-9]{32}$ ]]; then
   echo "run-agent: invalid REPORT_UUID '${REPORT_UUID}'" >&2
   exit 4
@@ -60,70 +34,41 @@ case "${PROVIDER}" in
   *) echo "run-agent: invalid RESEARCH_PROVIDER=${PROVIDER}" >&2; exit 7 ;;
 esac
 
-# The MCP server's guest script exports the broker run token it read from
-# stdin. A server from before the egress broker sends API keys and no token;
-# refuse with a line that names the fix rather than start an agent whose
-# every tool fails.
+# The MCP server's guest script exports the broker run token. Refuse without
+# it rather than start an agent whose every tool fails.
 if [[ -z "${RESEARCH_BROKER_TOKEN:-}" ]]; then
   echo "run-agent: no RESEARCH_BROKER_TOKEN (an MCP server from before the egress broker?); reconnect the research-agent MCP and retry" >&2
   exit 11
 fi
 
-# Per-depth tool allowlist. The prompt tells the agent *how* to use these;
-# we restrict *which* are callable at all.
 EXA_TOOLS="mcp__exa__web_search_exa"
-# tavily_shim.py implements tavily_search and nothing else. URL-fetch tools
-# (Exa /contents, Tavily /extract) are gone: their crawlers fetch any URL the
-# model writes, an exfil channel. Search can return full page text instead.
+# tavily_shim.py implements tavily_search only. URL-fetch tools (Exa
+# /contents, Tavily /extract) stay out: their crawlers fetch any URL the
+# model writes.
 TAVILY_SEARCH="mcp__tavily-remote-mcp__tavily_search"
-# Headless-browser tools. Cross VMs (broker -> scraper microvm), gated by
-# the broker's URL-provenance check, and an order of magnitude slower than a
-# search with full text; the agent's CLAUDE.md says when to use them.
 RENDER_TOOLS="mcp__render__render_page,mcp__render__intercept_page"
-# Interactive browser sessions (screenshot -> act loop) on the scraper VM.
 BROWSE_TOOLS="mcp__render__browse_open,mcp__render__browse_act,mcp__render__browse_screenshot,mcp__render__browse_save_screenshot,mcp__render__browse_close"
-# EUIPO trademark word-mark search (REST API, OAuth2, credentials held by
-# the broker). The broker answers "not configured" when it has none, so
-# listing it here is always safe.
+# The broker answers "not configured" without EUIPO credentials, so listing it is safe.
 TRADEMARK_TOOLS="mcp__trademark__trademark_search"
-# Bolagsverket (Swedish company register) name search via the free CC-BY
-# open-data bulk file. Self-contained — no creds. Builds a SQLite index
-# on first call (~30-90s cold; <100ms subsequent in same jail).
+# Bolagsverket: the Swedish company register, indexed into SQLite on first call.
 BOLAGSVERKET_TOOLS="mcp__bolagsverket__bolagsverket_search"
-# PRV (Swedish national trademark register) via official open-data FTP.
-# Needs opendata.prv.se in the microvm egress allowlist + the persistent
-# /tool-cache bind below (888 MiB full-extract index; rebuilding per-jail
-# is impractical — see shim header).
+# PRV (Swedish trademark register) via open-data FTP. Needs opendata.prv.se
+# in the microvm egress allowlist and the /tool-cache bind: the index is too
+# large to rebuild per jail.
 PRV_TOOLS="mcp__prv__prv_search"
-# Shopping search on the marketplaces' own read-only APIs (eBay Buy Browse,
-# Tradera REST v4), keys held by the broker. Same not-configured behaviour
-# as TRADEMARK_TOOLS.
-# Search only — neither shim can bid, buy or message.
+# Read-only marketplace search; the keys live in the broker.
 SHOPPING_TOOLS="mcp__shopping__ebay_search,mcp__shopping__tradera_search"
-# The one built-in the agent keeps (see --tools below), and only under
-# /scratch. Claude Code matches file writes against Edit(path) rules (a
-# Write(path) rule is ignored with a warning); `//` anchors the path at the
-# filesystem root. A bare `Write` here used to reach the RW /tool-cache
-# share, i.e. host-persistent state shared by every later call.
+# The one built-in the agent keeps, and only under /scratch. Claude Code
+# matches writes against Edit(path) rules (Write(path) is ignored), and `//`
+# anchors at the filesystem root. A bare `Write` would reach the RW
+# /tool-cache share.
 SCRATCH_WRITE="Edit(//scratch/**)"
 
-# Default model for BOTH agent depths (fast runs no agent at all — it is
-# a direct server-side Exa call, so no model applies there). Single
-# constant rather than a literal repeated per depth so the two pins can
-# never silently drift apart.
-#
-# Opus 5.5 as of 2026-10-02 (was claude-opus-5; before that claude-fable-5).
-# Needs the system claude-code >= 2.1.280 — older CLIs reject the id with
-# "does not support this model". Bare `claude-opus-5-5`, no
-# `[1m]` suffix: the id is charset-gated by MODEL_ID_RE in server.py and
-# again below, and neither pattern admits brackets. The CLI recognises the
-# bare id (`claude --model claude-opus-5-5` exits 0; an unrecognised id exits
-# 1 with "is not a model this version of Claude Code recognizes"), so it
-# already applies the model's real context window without the suffix.
-#
-# Overridable per depth via RESEARCH_MODEL_NORMAL / RESEARCH_MODEL_DEEP,
-# and per call via RESEARCH_MODEL (the MCP tool's `model` param) — see
-# below; this constant is only the floor when nothing else is set.
+# Default model for both agent depths (fast runs no agent), overridden per
+# depth by RESEARCH_MODEL_NORMAL / RESEARCH_MODEL_DEEP and per call by
+# RESEARCH_MODEL. Needs claude-code >= 2.1.280. No `[1m]` suffix: MODEL_ID_RE
+# in server.py and the gate below admit no brackets, and the CLI applies the
+# real context window to the bare id.
 DEFAULT_MODEL="claude-opus-5-5"
 
 case "${DEPTH}" in
@@ -136,30 +81,24 @@ case "${DEPTH}" in
     MODEL="${DEFAULT_MODEL}"
     ;;
   *)
-    # fast is handled server-side (direct Exa call, no agent);
-    # anything else here is an error.
+    # fast is handled server-side; anything else is an error.
     echo "run-agent: invalid RESEARCH_DEPTH=${DEPTH}" >&2
     exit 2
     ;;
 esac
 
-# Optional per-depth model override via env.
 case "${DEPTH}" in
   normal) MODEL="${RESEARCH_MODEL_NORMAL:-$MODEL}" ;;
   deep)   MODEL="${RESEARCH_MODEL_DEEP:-$MODEL}" ;;
 esac
 
-# Per-call model override (RESEARCH_MODEL, set by the MCP server's `model`
-# tool param) beats both the default and the per-depth env pins.
+# The per-call override (the MCP tool's `model` param) beats both.
 if [[ -n "${RESEARCH_MODEL:-}" ]]; then
   MODEL="${RESEARCH_MODEL}"
 fi
 
-# Gate the FINAL model id whatever its source (default, per-depth env,
-# per-call ssh env) before it reaches claude's argv. First char must be
-# alphanumeric so a value can never be parsed as a flag (e.g.
-# '--dangerously-...' would otherwise ride in as the --model value one
-# argv-parser quirk away from flag injection).
+# Gate the final model id, whatever its source, before it reaches claude's
+# argv. A leading alphanumeric keeps it from parsing as a flag.
 if [[ -n "${MODEL}" ]] && ! [[ "${MODEL}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
   echo "run-agent: invalid model id '${MODEL}'" >&2
   exit 5
@@ -170,10 +109,8 @@ if [[ -n "${MODEL}" ]]; then
   MODEL_FLAGS=(--model "${MODEL}")
 fi
 
-# Per-call memory cap. Validated here, alongside the other config gates,
-# so a typo'd RESEARCH_MEM_MAX fails immediately and loudly instead of
-# surfacing 20 minutes later as an opaque systemd-run error. The argv is
-# assembled further down, just above bwrap. See lib/memguard.sh.
+# Validated with the other config gates, so a bad RESEARCH_MEM_MAX fails now
+# rather than as an opaque systemd-run error later.
 if ! MEM_CAP="$(memguard_cap)"; then
   echo "run-agent: invalid RESEARCH_MEM_MAX '${RESEARCH_MEM_MAX:-}' (want bytes or K/M/G/T suffix, e.g. 2G; or off)" >&2
   exit 6
@@ -184,29 +121,18 @@ OUT_DIR="${RESEARCH_REPORTS_DIR:-/out}"
 SCRATCH_FILE="/scratch/${REPORT_UUID}.md"
 FINAL_FILE="${OUT_DIR}/${REPORT_UUID}.md"
 
-# Pre-create the final file: the host's report slot for this call. The
-# jail never sees it. The agent writes a NEW file under /scratch (Claude
-# Code's Write refuses to overwrite a file it has not Read, and the agent
-# has no Read) and publish_report copies it here after the jail exits.
+# The host's report slot, never seen by the jail. The agent writes a new
+# file under /scratch (Write refuses to overwrite a file it has not Read, and
+# it has no Read); publish_report copies it here afterwards.
 touch "${FINAL_FILE}"
 
 # Prompt passed via a file to avoid shell-quoting issues with arbitrary content.
 PROMPT_CONTENT="$(cat "${PROMPT_FILE}")"
 
-# No credential is ever written to a file the jail can see. agent/.mcp.json
-# is used as shipped: it carries no secrets and no `env` blocks, because
-# Claude Code starts stdio MCP servers with its own environment, which holds
-# the run token (see ENV_ARGS below). Codex likewise passes the names
-# listed in codex-config.toml `env_vars` from its environment.
-#
-# The per-call directories below (scratch, Codex state) are removed by an
-# EXIT trap installed BEFORE the first is made, so no exit path in between
-# (codex missing: 8, no Codex auth: 9) can leak one into the guest's /tmp.
-# Each path starts empty; cleanup skips an empty one.
-#
-# Cleanup runs after the run's result is decided and must never change it:
-# under `set -e` a failing command in the EXIT trap replaces the exit code
-# (exit 0 becomes 1). A path it cannot remove is logged and left behind.
+# The EXIT trap is installed before the first per-call directory is made, so
+# no early exit leaks one into the guest's /tmp. Cleanup must never change
+# the exit code, which a failing command in an EXIT trap under `set -e`
+# would, so a path it cannot remove is only logged.
 SCRATCH_DIR=""
 CODEX_STATE_DIR=""
 # shellcheck disable=SC2329  # invoked by the EXIT trap below
@@ -221,8 +147,8 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Per-call scratch directory, bound at /scratch inside the jail. Guest /tmp
-# (in-VM disk), never a host-visible share.
+# Bound at /scratch in the jail. Guest /tmp (in-VM disk), never a
+# host-visible share.
 SCRATCH_DIR=$(mktemp -d --suffix=.scratch)
 case "${SCRATCH_DIR}" in
   /tmp/*) ;;
@@ -230,9 +156,8 @@ case "${SCRATCH_DIR}" in
 esac
 chmod 700 "${SCRATCH_DIR}"
 
-# Codex auth and state live in a fresh directory on the guest's /tmp.  The
-# directory is bind-mounted into the already-ephemeral bwrap home, then removed
-# when this call exits.  The auth JSON arrived over ssh stdin, never argv.
+# Codex state lives in a fresh directory on guest /tmp, bound into the jail's
+# home and removed on exit. The auth JSON arrived over ssh stdin, never argv.
 CODEX_AUTH_FD=""
 CODEX_BIND_ARGS=()
 if [[ "${PROVIDER}" == "codex" ]]; then
@@ -250,9 +175,9 @@ if [[ "${PROVIDER}" == "codex" ]]; then
     *) echo "run-agent: refusing Codex state outside /tmp" >&2; exit 10 ;;
   esac
   chmod 700 "${CODEX_STATE_DIR}"
-  # Keep the credential out of every persistent or tmpfs-backed file. bwrap
-  # materializes this anonymous pipe as a writable auth.json only inside the
-  # jail, allowing Codex to persist an in-call token refresh.
+  # bwrap materializes this pipe as a writable auth.json inside the jail only,
+  # so the credential is in no file outside it and Codex can still persist an
+  # in-call token refresh.
   : > "${CODEX_STATE_DIR}/auth.json"
   exec {CODEX_AUTH_FD}< <(printf '%s' "${CODEX_AUTH_JSON}")
   cp "${AGENT_DIR}/codex-config.toml" "${CODEX_STATE_DIR}/config.toml"
@@ -271,33 +196,13 @@ else
   unset CODEX_AUTH_JSON
 fi
 
-# Build the bwrap invocation. Each run = fresh ephemeral FS.
-#
-# NixOS guest layout (post-microvm migration):
-#   - /nix/store         — all binaries + libraries live here
-#   - /run/current-system/sw/bin — system PATH (symlinks into /nix/store)
-#   - /etc                — system config (incl. resolv.conf, nsswitch)
-#   - /bin/sh             — symlink to bash in /nix/store
-#   - /usr/bin/env        — symlink to coreutils
-# No /lib, /lib64, /sbin at the root. Binding those (as the docker era
-# did) fails with "Can't find source path /lib".
 HOME_DIR="/home/agent"
-# Strip env vars that nested `claude -p` inherits and that trigger a
-# known ~50%-rate hang when the child runs under CLAUDECODE=1 +
-# CLAUDE_CODE_ENTRYPOINT=cli (anthropic/claude-code#26190). The MCP
-# server spawning us already runs under those vars on the host; though
-# they shouldn't propagate through ssh-into-microvm, belt-and-braces
-# unset is cheap.
+# A nested `claude -p` with these set can hang (anthropic/claude-code#26190).
 unset CLAUDECODE CLAUDE_CODE_ENTRYPOINT
 
-# Persistent tool cache. /tool-cache is a RW virtiofs share backed by
-# /var/lib/research-agent/tool-cache on the host (nixos-config
-# modules/nixos/research-agent-microvm.nix). Binding it into the jail
-# lets the PRV (~888 MiB) and Bolagsverket SQLite indexes survive
-# across calls; building them into the jail's RAM-backed /tmp dies
-# with "database or disk is full". Conditional so the script keeps
-# working on guests that predate the share (falls back to the
-# ephemeral in-jail path) and on dev hosts without the mount.
+# /tool-cache is a RW virtiofs share of the host's tool-cache, so the PRV and
+# Bolagsverket indexes survive across calls; built in the jail's RAM-backed
+# /tmp they fail with "database or disk is full".
 CACHE_ARGS=()
 if [ -d /tool-cache ]; then
   CACHE_ARGS=(
@@ -309,23 +214,14 @@ else
   CACHE_ARGS=(--setenv PRV_CACHE_DIR "${PRV_CACHE_DIR:-/tmp/prv-cache}")
 fi
 
-# MEMGUARD — per-call memory cap.
-#
-# bwrap isolates the filesystem but shares the guest's memory with every
-# other in-flight call. Without a cap, one runaway call drives the whole
-# 6 GiB VM into reclaim, stalls sshd, and gets the VM restarted by the
-# host watchdog — killing unrelated concurrent calls. Wrapping bwrap in
-# its own transient cgroup scope makes a runaway call die alone.
-#
-# MEMGUARD_ARGV is EMPTY when the cap is disabled or unavailable, in which
-# case bwrap runs exactly as it did before this block existed. Expanding
-# an empty array under `set -u` is safe on bash >= 4.4 (guest ships 5.3).
+# Per-call memory cap (lib/memguard.sh): bwrap shares the guest's memory with
+# every other call. MEMGUARD_ARGV stays empty when the cap is off or
+# unavailable; expanding an empty array under `set -u` needs bash >= 4.4.
 MEMGUARD_ARGV=()
 if [[ "${MEM_CAP}" != "off" ]]; then
   if memguard_available; then
-    # Scope name is derived from the (already regex-gated) report uuid, so
-    # concurrent calls can never collide on a unit name and `systemctl
-    # --user status research-<uuid>.scope` is a usable live debug handle.
+    # Unique per call, and `systemctl --user status research-<uuid>.scope` is a
+    # live debug handle.
     mapfile -t MEMGUARD_ARGV < <(
       memguard_scope_argv \
         "${MEM_CAP}" \
@@ -334,10 +230,8 @@ if [[ "${MEM_CAP}" != "off" ]]; then
     )
     echo "run-agent: memory cap ${MEM_CAP} armed (scope research-${REPORT_UUID}.scope)" >&2
   else
-    # Degrade rather than fail: the guest always has a user manager (we
-    # run inside an ssh session), but a developer checkout or a bare
-    # container does not, and refusing to run there would make the script
-    # untestable outside the VM. Loud, greppable, and never silent.
+    # Degrade rather than fail, so the script stays usable outside the VM, where
+    # there is no user manager.
     echo "run-agent: WARNING memory cap ${MEM_CAP} requested but systemd-run --user --scope is unavailable — running UNCAPPED" >&2
   fi
 fi
@@ -358,9 +252,8 @@ else
     claude -p "${PROMPT_CONTENT}"
     --add-dir /scratch
     "${MODEL_FLAGS[@]}"
-    # The built-in tool SET, not only pre-approval: with --allowed-tools
-    # alone Read/Glob/Grep stay live (headless mode auto-allows them in
-    # the cwd). MCP tools are not affected by --tools.
+    # --tools sets the built-in tool set; with --allowed-tools alone, headless
+    # mode leaves Read/Glob/Grep live. MCP tools are unaffected.
     --tools Write
     # Anything not pre-approved below is denied, never prompted for.
     --permission-mode dontAsk
@@ -380,22 +273,11 @@ publish_report() {
   fi
 }
 
-# Credentials never travel as argv. A value in argv (`--setenv KEY value`)
-# is world-readable in /proc/<pid>/cmdline (`ps aux`) for the whole call, and
-# systemd-run makes the scope's description out of it; agent sessions that
-# ran `ps aux` captured live keys that way. Keep every secret off the bwrap
-# and systemd-run command lines, here and in any future --setenv.
-#
-# The jail environment is default-deny: `--clearenv`, then two channels:
-#   1. non-secret names by explicit `--setenv` (here, and HOME/PATH/... in
-#      the bwrap call below; CODEX_HOME in CODEX_BIND_ARGS);
-#   2. secret values — the run token, and CLAUDE_CODE_OAUTH_TOKEN on the
-#      claude path — as `NAME=value` lines written into a pipe that bwrap
-#      materialises as /run/agent-secrets (0600) INSIDE the sandbox. The
-#      jail's entry point sources it and execs the CLI, so a secret is in no
-#      argv and on no host-visible path.
-# Nothing is inherited, so a variable exported upstream tomorrow stays out
-# of the jail unless someone names it here. Never filter with --unsetenv.
+# Secrets never travel as argv: /proc/<pid>/cmdline is world-readable, and
+# systemd-run builds the scope's description from it. After --clearenv,
+# non-secret names come by --setenv and secrets as NAME=value lines in a pipe
+# that bwrap puts at /run/agent-secrets (0600) in the jail. Never --unsetenv
+# instead: a variable exported upstream must stay out unless named here.
 ENV_ARGS=(
   --clearenv
   --setenv LANG "${LANG:-C.UTF-8}"

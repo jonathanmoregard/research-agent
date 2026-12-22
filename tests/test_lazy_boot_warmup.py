@@ -1,13 +1,7 @@
-"""Lazy boot: scanner warmup moved off the MCP pre-handshake path.
-
-`main()` must reach `mcp.run()` without waiting on any network I/O — the
-client enforces a hard 30 s startup deadline and the old boot path
-(scanner update + `_boot_smoke`) spent p90 ~10 s / max ~22 s of it
-before stdio was ever bound.
-
-Because warmup now races the first tool call, the fail-closed guarantee has
-to hold from t=0: `_SCANNER_HEALTH` starts degraded ("warming up") and only
-a passing warmup smoke flips it healthy.
+"""`main()` reaches `mcp.run()` without waiting on network I/O: the client
+gives startup a hard 30 s. Warmup then races the first tool call, so
+`_SCANNER_HEALTH` starts degraded ("warming up") and only a passing warmup
+smoke flips it healthy.
 """
 from __future__ import annotations
 
@@ -33,8 +27,6 @@ def _boom(*a, **k):
 
 @pytest.fixture(autouse=True)
 def _restore_module_state():
-    """Leave the module in a settled, healthy, warmup-finished state so this
-    file cannot slow down or destabilise the rest of the suite."""
     yield
     server._SCANNER_HEALTH.update(ok=True, reason="", last_check=0.0)
     server._SCANNER_WARMUP_DONE.set()
@@ -47,24 +39,17 @@ def _pre_warmup():
 
 
 def _stale_last_check() -> float:
-    """A monotonic timestamp old enough that any admissible recheck interval
-    has already elapsed.
+    """A monotonic timestamp old enough that any recheck interval has elapsed.
 
-    Not 0.0: `time.monotonic()` is CLOCK_MONOTONIC, which on Linux counts
-    from boot. On a fresh CI microVM or container 0.0 is roughly *now*, so
-    the throttle is not bypassed, the probe never runs, and the case fails
-    for a reason that has nothing to do with the code under test. Same
-    helper as tests/test_scanner_health_gate.py.
+    Not 0.0: CLOCK_MONOTONIC counts from boot, so on a fresh CI VM 0.0 is
+    roughly now and the throttle would not be bypassed.
     """
     return time.monotonic() - 86_400.0
 
 
-# --- (a) fail-closed from t=0 ------------------------------------------------
-
 
 def test_scanner_health_starts_degraded_in_a_fresh_process():
-    """A fresh import must not present a healthy scanner. Checked in a
-    subprocess because every other test in the suite mutates the live dict."""
+    """In a subprocess: every other test mutates the live dict."""
     code = (
         "import json, mcp_server.server as s; "
         "print('RESULT' + json.dumps([s._SCANNER_HEALTH['ok'], "
@@ -83,8 +68,6 @@ def test_scanner_health_starts_degraded_in_a_fresh_process():
     assert warmup_done is False
 
 
-# --- (b) research() refused while warming ------------------------------------
-
 
 def test_research_refused_while_warming_up(monkeypatch):
     _pre_warmup()
@@ -100,8 +83,6 @@ def test_research_refused_while_warming_up(monkeypatch):
 
 
 def test_gate_waits_for_a_warmup_that_lands_mid_call(monkeypatch):
-    """The common case: the first research() arrives while warmup is still
-    running. It should block for the result, not refuse."""
     _pre_warmup()
     monkeypatch.setattr(server, "_SCANNER_WARMUP_WAIT_SECS", 10.0)
 
@@ -115,8 +96,6 @@ def test_gate_waits_for_a_warmup_that_lands_mid_call(monkeypatch):
 
     assert ok is True and reason == ""
 
-
-# --- (c) passing warmup heals ------------------------------------------------
 
 
 def test_passing_warmup_flips_health_to_ok(monkeypatch):
@@ -134,7 +113,6 @@ def test_passing_warmup_flips_health_to_ok(monkeypatch):
 
 
 def test_warmup_stays_degraded_when_the_smoke_import_raises(monkeypatch):
-    """An unimportable scanner is an unavailable scanner: fail closed."""
     _pre_warmup()
     monkeypatch.setattr(server, "_run_boot_smoke_once", _boom)
 
@@ -143,8 +121,6 @@ def test_warmup_stays_degraded_when_the_smoke_import_raises(monkeypatch):
     assert server._SCANNER_WARMUP_DONE.is_set()
     assert server._SCANNER_HEALTH["ok"] is False
 
-
-# --- (d) failing warmup keeps research() refused -----------------------------
 
 
 def test_failing_warmup_leaves_research_refused(monkeypatch):
@@ -160,8 +136,6 @@ def test_failing_warmup_leaves_research_refused(monkeypatch):
     assert out["status"] == "error"
     assert "lakera_unavailable:no-key" in out["error"]
 
-
-# --- (e) no concurrent double-smoke ------------------------------------------
 
 
 class _OverlapProbe:
@@ -209,9 +183,6 @@ def test_warmup_and_gate_never_smoke_concurrently(monkeypatch):
 
 
 def test_two_concurrent_gate_rechecks_smoke_once(monkeypatch):
-    """Two research() calls arriving together past the recheck throttle are
-    serialised, and the one that queued behind a peer's check adopts that
-    result instead of running a second smoke."""
     server._SCANNER_WARMUP_DONE.set()
     server._SCANNER_HEALTH.update(
         ok=False, reason="degraded", last_check=_stale_last_check()
@@ -237,9 +208,6 @@ def test_two_concurrent_gate_rechecks_smoke_once(monkeypatch):
 
 
 def test_a_burst_of_degraded_rechecks_smokes_once_and_shares_the_failure(monkeypatch):
-    """A failing check is shared the same way: a burst of callers that all saw
-    the same stale `last_check` costs one smoke, not one per caller (readiness
-    still waits on keyring subprocesses and limiter locks)."""
     server._SCANNER_WARMUP_DONE.set()
     server._SCANNER_HEALTH.update(
         ok=False, reason="degraded", last_check=_stale_last_check()
@@ -269,8 +237,6 @@ def test_a_burst_of_degraded_rechecks_smokes_once_and_shares_the_failure(monkeyp
     assert len(runs) == 1
     assert results == [(False, "lakera_unavailable:no-key")] * 12
 
-
-# --- (f) main() binds stdio immediately --------------------------------------
 
 
 def _main_with_blocked_warmup(monkeypatch):
@@ -322,19 +288,12 @@ def test_main_runs_warmup_in_a_daemon_thread(monkeypatch):
         t.join(10)
 
 
-# --- (g) a hostile env cannot stop the server booting ------------------------
-
 
 def test_import_survives_hostile_scanner_seconds_env():
-    """The recheck interval and the warmup wait are parsed at module scope,
-    which runs before `mcp.run()` binds stdio — so a bare `float()` turns an
-    operator typo into an MCP that dies during the handshake with no useful
-    message anywhere.
-
-    `nan` is the nastier half: it parses, and then `now - last_check >= nan`
-    is False forever, so the degraded server's recheck never fires and it
-    never self-heals. Checked in a subprocess because the parse happens once,
-    at import.
+    """The seconds knobs are parsed at import, before `mcp.run()` binds stdio:
+    a malformed value must not kill the handshake, and `nan` must not leave the
+    recheck never firing (`now - last_check >= nan` is always False). Checked in
+    a subprocess because the parse happens once, at import.
     """
     code = (
         "import json, math, mcp_server.server as s; "

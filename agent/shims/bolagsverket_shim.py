@@ -1,27 +1,14 @@
 #!/usr/bin/env python3
-"""Stdio MCP server exposing `bolagsverket_search` via Bolagsverket's
-free open-data bulk file (Swedish company register).
+"""Stdio MCP server exposing `bolagsverket_search` over Bolagsverket's
+open-data bulk file (the Swedish company register), for trademark and brand
+clearance. Covers every registered organisation, including secondary
+"särskilt företagsnamn" and foreign-language names.
 
-Use for trademark / brand clearance: verify no Swedish company exists
-with a colliding name (the home-turf check that the Kabang/Ides
-incidents made structural). Covers ALL Swedish registered organisations
-(~1.88M rows) including secondary "särskilt företagsnamn" and
-foreign-language names.
-
-Data source:
-  - Bulk file at vardefulla-datamangder.bolagsverket.se (no auth,
-    CC-BY under the EU High Value Datasets directive, weekly refresh).
-  - ~25-60 MB compressed, ~233 MB uncompressed; ;-delimited UTF-8 CSV
-    with $-subseparated composite fields.
-
-Caching strategy (v1):
-  - Database lives at $BOLAGSVERKET_CACHE_DIR/orgs.db (default
-    /tmp/bolagsverket-cache/). Rebuilt if missing or older than 7 days.
-  - In v1 the cache dir defaults inside the bwrap jail's tmpfs, so
-    each run-agent.sh spawn re-downloads + re-indexes (60-90 s cold
-    start). Follow-up: bind a persistent host directory into the jail
-    via run-agent.sh + a tmpfiles rule in the research-agent microvm,
-    so the index survives across research() calls.
+The bulk file (no auth, weekly refresh) is a ;-delimited UTF-8 CSV with
+$-subseparated composite fields. It is indexed into SQLite at
+$BOLAGSVERKET_CACHE_DIR/orgs.db, rebuilt when missing or older than
+STALE_AFTER_DAYS. A cold build takes 60-90 s; run-agent.sh points the cache
+at the persistent /tool-cache share when the host has one.
 
 Protocol: MCP 2024-11-05 over stdio, JSON-RPC 2.0 line-delimited.
 """
@@ -49,12 +36,9 @@ ZIP_PATH = CACHE_DIR / "bolagsverket_bulkfil.zip"
 STALE_AFTER_DAYS = 7
 MAX_HITS = 50
 INSERT_BATCH = 5000
-# Cap the textual output so a wildcard query can't balloon the agent's
-# context. Truncation marker appended when hit.
+# Cap the output so a wildcard query can't balloon the agent's context.
 MAX_OUTPUT_CHARS = 12000
 
-
-# --- Pure helpers (unit-tested without network/disk) -----------------------
 
 def parse_organisationsidentitet(raw: str) -> tuple[str, str]:
     """Parse `id$type` composite into (id, type). Type missing → ("id", "")."""
@@ -67,8 +51,7 @@ def parse_organisationsidentitet(raw: str) -> tuple[str, str]:
 def parse_organisationsnamn(raw: str) -> list[dict]:
     """Parse `|`-separated names, each `name$type$date$activity`.
 
-    The composite encodes one row per name an org has registered:
-    primary, secondary "särskilt företagsnamn", foreign-language. Any
+    One entry per registered name (primary, secondary, foreign-language); any
     of the four fields may be empty.
     """
     if not raw:
@@ -97,8 +80,6 @@ def is_active(avregistreringsdatum: str) -> bool:
     return not (avregistreringsdatum or "").strip()
 
 
-# --- DB schema -------------------------------------------------------------
-
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS orgs (
     org_id TEXT PRIMARY KEY,
@@ -122,8 +103,6 @@ CREATE VIRTUAL TABLE IF NOT EXISTS org_names_fts USING fts5(
 """
 
 
-# --- Cache + indexer -------------------------------------------------------
-
 def _ensure_cache_dir() -> Path:
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     return CACHE_DIR
@@ -139,14 +118,12 @@ def _download(url: str, dst: Path) -> Path:
     _ensure_cache_dir()
     sys.stderr.write(f"[bolagsverket-shim] downloading {url} ...\n")
     sys.stderr.flush()
-    # Use a real-ish UA — the bolagsverket open-data CDN is not WAF-walled,
-    # but a default Python UA gets logged as automated traffic noise.
+    # A default Python UA gets logged as automated traffic.
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "research-agent/bolagsverket-shim 1.0"},
     )
     with urllib.request.urlopen(req, timeout=120) as resp, open(dst, "wb") as out:
-        # Stream copy so a transient corruption can't OOM us.
         while True:
             chunk = resp.read(64 * 1024)
             if not chunk:
@@ -156,7 +133,8 @@ def _download(url: str, dst: Path) -> Path:
 
 
 def _open_csv_in_zip(zip_path: Path):
-    """Yield (header_list, row_iterator) from the single .txt inside the zip."""
+    """Return (header, row_reader, zipfile) for the single .txt inside the zip;
+    the caller closes the zipfile."""
     zf = zipfile.ZipFile(zip_path)
     txt_names = [n for n in zf.namelist() if n.lower().endswith(".txt")]
     if not txt_names:
@@ -167,7 +145,7 @@ def _open_csv_in_zip(zip_path: Path):
     header = next(reader, None)
     if not header:
         raise RuntimeError("empty bolagsverket csv")
-    return header, reader, zf  # zf returned so caller can close it
+    return header, reader, zf
 
 
 def _row_to_record(row: list[str], cols: dict[str, int]) -> tuple | None:
@@ -237,8 +215,7 @@ def _build_index_from_zip(zip_path: Path) -> int:
                 n += len(batch)
         finally:
             zf.close()
-        # Populate FTS index from the orgs table — one row per primary
-        # name plus one row per secondary name in the JSON blob.
+        # One FTS row per primary name plus one per secondary name in the JSON blob.
         conn.execute("DELETE FROM org_names_fts;")
         for org_id, all_names_json in conn.execute(
             "SELECT org_id, all_names_json FROM orgs"
@@ -272,8 +249,6 @@ def _ensure_db() -> None:
         pass
 
 
-# --- Search ----------------------------------------------------------------
-
 _RECORD_COLS = (
     "org_id", "org_id_type", "primary_name", "all_names_json",
     "is_active", "registreringsdatum", "avregistreringsdatum",
@@ -295,8 +270,7 @@ def _search(query: str, max_hits: int) -> list[dict]:
     _ensure_db()
     conn = sqlite3.connect(str(DB_PATH))
     try:
-        # FTS5 first — prefix tokens for the user-supplied terms so
-        # "kab" matches "Kabang" without forcing exact lexemes.
+        # FTS5 prefix tokens, so "kab" matches "Kabang".
         fts_query = " ".join(f"{t}*" for t in query.split() if t)
         if not fts_query:
             return []
@@ -372,8 +346,6 @@ def format_results(query: str, results: list[dict]) -> str:
     return out
 
 
-# --- MCP plumbing ----------------------------------------------------------
-
 TOOLS = [
     {
         "name": "bolagsverket_search",
@@ -423,12 +395,9 @@ def _tool_bolagsverket_search(args: dict) -> str:
     return format_results(query.strip(), results)
 
 
-# --- untrusted wrapping -----------------------------------------------------
-# Register entries are free text anyone can file, and cached rows live on the
-# shared RW /tool-cache. The PostToolUse hook only wraps exa/tavily and Codex
-# runs without hooks, so this shim marks its own output. Same rule as
-# shopping_shim / render_shim: neutralise any wrap tag inside the text so it
-# cannot close the untrusted region early.
+# Register entries are free text anyone can file, and no hook wraps this
+# shim's output (Codex runs without hooks), so it wraps its own. A wrap tag
+# inside the text is neutralised so it cannot close the untrusted region early.
 _WRAP_TAG_RX = re.compile(
     r"<(?=\s*/?\s*untrusted_external_content\b)", re.IGNORECASE
 )

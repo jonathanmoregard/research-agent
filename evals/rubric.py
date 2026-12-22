@@ -1,7 +1,7 @@
-"""Judge rubric. Anthropic's 5-criterion research rubric + per-question expectation.
+"""Judge rubric: Anthropic's 5-criterion research rubric plus a per-question expectation.
 
-JUDGE_MODEL is pinned deliberately: judge upgrades shift absolute scores and
-invert A/B comparisons. Changing it is a breaking change — re-baseline everything.
+JUDGE_MODEL is pinned: a new judge shifts absolute scores and can invert A/B
+comparisons, so changing it means re-baselining everything.
 """
 
 import secrets

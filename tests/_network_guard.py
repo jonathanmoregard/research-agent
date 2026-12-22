@@ -1,36 +1,16 @@
-"""Suite-wide network guard.
+"""Suite-wide network guard: no test may open a real network connection.
 
-Standing directive (tasks/session-constraints.md, 2026-09-06/07): no test,
-locally or in CI, may open a real network connection; HTTP clients are
-exercised only through in-process fakes and loopback stubs. Installed by
-tests/conftest.py at import, before any test module loads, so it covers
-everything the pytest process itself does:
-
-  * Python sockets: `socket.socket.connect` / `connect_ex` / `sendto` to a
-    non-loopback AF_INET/AF_INET6 address, and name resolution of anything
-    but loopback names, IP literals and this host's own name (resolving is
-    already traffic, to the resolver). Names reserved never to resolve
-    (RFC 2606/6761: .test, .invalid, .example, example.com/net/org) are
-    answered NXDOMAIN here, without a lookup: the scraper's SSRF gate
-    resolves every URL host, and fixtures use these names;
-  * curl_cffi, whose libcurl opens its sockets in C where the `socket`
-    patch never looks: `Session.request` / `AsyncSession.request` (under
-    `curl_cffi.requests.request/get/post`) and, as the backstop under every
-    curl_cffi API, `Curl.setopt(CurlOpt.URL, …)`. libcurl connects where
-    the checked URL says only: every proxy is bypassed (NOPROXY "*") and
-    redirects come back unfollowed (FOLLOWLOCATION 0).
-
-Loopback (127.0.0.0/8, ::1, `localhost`) and AF_UNIX stay open: the stub
-brokers, scrapers and upstreams the suite runs are all there.
+Installed by tests/conftest.py at import, before any test module loads. It
+refuses non-loopback socket connects and name resolution of anything but
+loopback names, IP literals and this host's name. Reserved names (.test,
+.invalid, .example, example.com/net/org) get NXDOMAIN without a lookup,
+since the scraper's SSRF gate resolves every fixture host. curl_cffi opens
+its sockets in C, so its requests and URLs are checked too.
 
 Each refusal raises ExternalNetworkBlocked (a ConnectionRefusedError, so
-code under test takes its normal network-failure path) and is recorded; the
-autouse fixture in conftest fails the test on any record, so a broad
-`except Exception` in the code under test cannot hide an attempt.
-
-Not covered: subprocesses (the broker the lifecycle tests exec, shims run
-as children). Those talk only to stubs the test wires up; the guard is about
-this process.
+code takes its normal failure path) and is recorded; conftest fails the
+test on any record, so a broad `except Exception` cannot hide an attempt.
+Subprocesses are not covered.
 """
 from __future__ import annotations
 
@@ -99,7 +79,6 @@ class _Guard:
             f"test network guard: {via} to {t!r} refused — tests are hermetic, "
             "use a loopback stub")
 
-    # --- checks -----------------------------------------------------------
     def check_address(self, sock, address, via: str) -> None:
         if sock.family not in (socket.AF_INET, socket.AF_INET6):
             return  # AF_UNIX paths, netlink, …
@@ -128,7 +107,7 @@ class _Guard:
         if not self.is_loopback(host):
             self._block(via, host or url)
 
-    # --- for the guard's own tests -------------------------------------------
+    # Used by the guard's own tests.
     @contextlib.contextmanager
     def expect_block(self, target: str):
         """Run the body, expect exactly-this-target refusals, and take them

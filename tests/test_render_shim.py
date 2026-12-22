@@ -1,8 +1,6 @@
 """Tests for the render-shim MCP tools (render_page, intercept_page).
 
-Stubs `broker_client.post` so the tests don't need a broker or a scraper
-microvm. Exercises input validation + payload shape + formatted output
-for both tools.
+Stubs `broker_client.post`, so no broker or scraper microvm is needed.
 
 Use:
     uv run python3 tests/test_render_shim.py
@@ -54,8 +52,6 @@ def _reset(return_value: dict) -> None:
     _captured["return_value"] = return_value
     broker_client.post = _stub_broker_post
 
-
-# ----- intercept_page validation ---------------------------------------
 
 def test_intercept_missing_url():
     _reset({"status": "ok"})
@@ -176,8 +172,6 @@ def test_intercept_propagates_scraper_error():
     _assert(False, "scraper failure was swallowed")
 
 
-# ----- render_page sanity ----------------------------------------------
-
 def test_render_page_payload_shape():
     _reset({
         "status": "ok",
@@ -196,8 +190,6 @@ def test_render_page_payload_shape():
             f"render_page payload wrong: {p}")
     _assert("<p>hi</p>" in out, f"render output wrong: {out!r}")
 
-
-# ----- render_page transport cap (real HTTP, no stub) -----------------
 
 def _serve_once(envelope: bytes):
     """Local stand-in for the broker's render route: replies with `envelope`."""
@@ -244,10 +236,9 @@ def _scraper_envelope(html: str, truncated: bool) -> bytes:
 
 
 def test_render_page_accepts_scraper_truncated_page():
-    """A page the scraper truncated to its own HTML ceiling must reach the
-    agent. The JSON envelope is always larger than the HTML it carries
-    (escaping + fields), so a transport cap equal to the HTML cap rejects
-    every heavy page — which is what shop search pages are."""
+    """A page the scraper truncated to its HTML ceiling must reach the agent:
+    the JSON envelope is always larger than the HTML it carries, so a transport
+    cap equal to the HTML cap would reject every heavy page, like shop searches."""
     # Quotes double under JSON escaping: worst realistic case for markup.
     html = '"' * render_shim.MAX_BODY_BYTES
     srv = _serve_once(_scraper_envelope(html, truncated=True))

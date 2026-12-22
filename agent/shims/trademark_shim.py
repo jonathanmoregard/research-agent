@@ -1,19 +1,14 @@
 #!/usr/bin/env python3
 """Stdio MCP server exposing `trademark_search` over the EUIPO register.
 
-The egress broker holds the EUIPO client credentials and the OAuth token,
-builds the RSQL filter (validating name, classes and status) and
-normalizes the hits (broker/trademark.py). This shim forwards the
-arguments, formats the hits and wraps them as untrusted.
+The egress broker (broker/trademark.py) holds the EUIPO client credentials and
+the OAuth token, builds the RSQL filter (validating name, classes and status)
+and normalizes the hits. This shim forwards the arguments, formats the hits
+and wraps them as untrusted.
 
-Scope note (why only EUIPO):
-  - USPTO TSDR is lookup-by-serial only (no text search); the TESS
-    replacement at tmsearch.uspto.gov has no official API (AWS-WAF).
-  - WIPO Global Brand DB / Madrid Monitor TOS *forbid* automated query.
-  - Sweden PRV has no online API (FTP bulk XML only); its live data is
-    mirrored into TMview.
-  These belong to the headless-browser form-driver path (render side),
-  not here. See agent/CLAUDE.md.
+Only EUIPO: USPTO TSDR is lookup-by-serial only and its search site has no
+official API, WIPO's terms forbid automated queries, and PRV publishes only a
+bulk export (prv_shim). agent/CLAUDE.md routes the others.
 
 Protocol: MCP 2024-11-05 over stdio, JSON-RPC 2.0 line-delimited.
 """
@@ -135,12 +130,9 @@ def _tool_trademark_search(args: dict) -> str:
     return header + _format_broker_hits(body)
 
 
-# --- untrusted wrapping -----------------------------------------------------
-# Register entries are free text anyone can file, and cached rows live on the
-# shared RW /tool-cache. The PostToolUse hook only wraps exa/tavily and Codex
-# runs without hooks, so this shim marks its own output. Same rule as
-# shopping_shim / render_shim: neutralise any wrap tag inside the text so it
-# cannot close the untrusted region early.
+# Register entries are free text anyone can file, and no hook wraps this
+# shim's output (Codex runs without hooks), so it wraps its own. A wrap tag
+# inside the text is neutralised so it cannot close the untrusted region early.
 _WRAP_TAG_RX = re.compile(
     r"<(?=\s*/?\s*untrusted_external_content\b)", re.IGNORECASE
 )

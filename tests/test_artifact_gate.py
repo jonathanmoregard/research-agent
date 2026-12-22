@@ -1,7 +1,5 @@
-"""Tests for mcp_server/artifact_gate.py — OCR+scan artifact gate.
-
-Injected fetcher/ocr_fn/scan_fn (types.SimpleNamespace verdict stubs).
-Never touches the real reports/ directory (uses tempfile).
+"""Tests for mcp_server/artifact_gate.py with injected fetcher/ocr_fn/scan_fn
+stubs; the real reports/ directory is never touched.
 
 Use:
     uv run --group dev python3 tests/test_artifact_gate.py
@@ -29,10 +27,6 @@ def _assert(cond: bool, msg: str) -> None:
         sys.exit(1)
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
 def _verdict(ok: bool, reason: str = "", text: str = "") -> types.SimpleNamespace:
     return types.SimpleNamespace(ok=ok, reason=reason, sanitized_text=text)
 
@@ -55,10 +49,6 @@ def _b64(data: bytes) -> str:
 def _artifact(name: str, data: bytes = _PNG_BYTES) -> dict:
     return {"name": name, "mime": "image/png", "data_b64": _b64(data)}
 
-
-# ---------------------------------------------------------------------------
-# Original tests
-# ---------------------------------------------------------------------------
 
 def test_no_artifacts_noop():
     audit_calls: list = []
@@ -120,7 +110,6 @@ def test_fail_quarantines():
 
 
 def test_ocr_missing_fails_closed():
-    """ocr_fn raises FileNotFoundError -> quarantined with reason containing 'ocr_error'."""
     report_id = "d" * 32
     audit_calls: list = []
 
@@ -145,7 +134,6 @@ def test_ocr_missing_fails_closed():
 
 
 def test_bad_name_rejected():
-    """Artifact with name '../../x.png' is quarantined with a sha-derived name."""
     report_id = "e" * 32
     audit_calls: list = []
     with tempfile.TemporaryDirectory() as td:
@@ -167,7 +155,6 @@ def test_bad_name_rejected():
 
 
 def test_oversize_rejected():
-    """Artifact > 2 MiB is quarantined, not saved."""
     report_id = "f" * 32
     big_data = b"\x89PNG" + b"\x00" * (2 * 1024 * 1024 + 1)
     audit_calls: list = []
@@ -189,7 +176,6 @@ def test_oversize_rejected():
 
 
 def test_link_rewrite():
-    """rewrite_artifact_links rewrites passing links and stubs quarantined ones."""
     report_id = "a1b2c3d4" * 4  # 32 hex chars
     saved = ["shot.png"]
     quarantined = ["bad.png"]
@@ -204,7 +190,6 @@ def test_link_rewrite():
 
 
 def test_ocr_real():
-    """Render 'INJECTION MARKER 42' with PIL, run real tesseract, check output."""
     if shutil.which("tesseract") is None:
         print("ok: test_ocr_real [SKIP — tesseract not in PATH]")
         return
@@ -230,13 +215,7 @@ def test_ocr_real():
         tmp.unlink(missing_ok=True)
 
 
-# ---------------------------------------------------------------------------
-# Regression tests for reviewed defects
-# ---------------------------------------------------------------------------
-
 def test_preexisting_file_no_raise():
-    """Pre-existing target file -> gate returns without raising; item is isolated
-    with a write_error reason; audit fires."""
     report_id = "aa" * 16
     audit_calls: list = []
     with tempfile.TemporaryDirectory() as td:
@@ -246,7 +225,6 @@ def test_preexisting_file_no_raise():
         art_dir.mkdir(parents=True)
         (art_dir / "shot.png").write_bytes(b"old")
 
-        # Must not raise.
         saved, quarantined = gate_artifacts(
             report_id,
             reports,
@@ -263,12 +241,9 @@ def test_preexisting_file_no_raise():
 
 
 def test_symlink_at_report_id_blocked():
-    """Symlink planted at reports/<id> -> vetted artifact does NOT land through it;
-    gate returns without raising; target dir stays empty."""
     report_id = "bb" * 16
     with tempfile.TemporaryDirectory() as td:
         reports = Path(td)
-        # Plant a symlink at reports/<report_id> pointing to a separate dir.
         target_dir = Path(td) / "attacker_controlled"
         target_dir.mkdir()
         symlink_path = reports / report_id
@@ -282,21 +257,17 @@ def test_symlink_at_report_id_blocked():
             fetcher=lambda rid: [_artifact("shot.png")],
             ocr_fn=lambda p: "clean",
         )
-        # Nothing should have been written through the symlink.
         files_in_target = list(target_dir.rglob("*"))
         _assert(len(files_in_target) == 0,
                 f"artifact was written through symlink: {files_in_target}")
-        # Gate must not raise (already returned).
         _assert(saved == [], f"expected no saved (symlink should block), got {saved}")
 
 
 def test_non_dict_item_skipped_audited():
-    """Non-dict item in fetched list -> skipped with audit record, gate completes."""
     report_id = "cc" * 16
     audit_calls: list = []
     with tempfile.TemporaryDirectory() as td:
         reports = Path(td)
-        # Mix a non-dict with a valid item.
         saved, quarantined = gate_artifacts(
             report_id,
             reports,
@@ -305,9 +276,7 @@ def test_non_dict_item_skipped_audited():
             fetcher=lambda rid: ["not-a-dict", _artifact("good.png")],
             ocr_fn=lambda p: "clean",
         )
-        # The string item should have been skipped/isolated with an audit call.
         _assert(len(audit_calls) >= 1, f"expected audit call for non-dict item, got {audit_calls}")
-        # The valid item should have been saved.
         _assert("good.png" in saved, f"expected good.png saved, got {saved}")
 
 
@@ -334,7 +303,6 @@ def test_trailing_newline_name_rejected():
 
 
 def test_traversal_link_neutralized():
-    """Traversal link ](artifacts/../evil.png) is neutralized in rewrite output."""
     report_id = "ee" * 16
     saved = ["shot.png"]
     quarantined: list = []
@@ -346,13 +314,11 @@ def test_traversal_link_neutralized():
             f"traversal link not neutralized: {result!r}")
     _assert("unresolved artifact link" in result,
             f"traversal link not replaced with inert text: {result!r}")
-    # The good link should still be rewritten.
     _assert(f"]({report_id}/artifacts/shot.png)" in result,
             f"saved link not rewritten: {result!r}")
 
 
 def test_sabotage_gate_never_raises():
-    """ocr_fn raises, fetcher returns garbage types -> gate never raises."""
     report_id = "ff" * 16
 
     def chaos_ocr(path):
@@ -361,7 +327,6 @@ def test_sabotage_gate_never_raises():
     def chaos_fetcher(rid):
         return [None, 42, "string", _artifact("ok.png"), {"name": None, "data_b64": "!!!"}]
 
-    # Must not raise regardless of the chaos.
     saved, quarantined = gate_artifacts(
         report_id,
         Path("/tmp"),
@@ -370,14 +335,10 @@ def test_sabotage_gate_never_raises():
         fetcher=chaos_fetcher,
         ocr_fn=chaos_ocr,
     )
-    # We don't assert specific saved/quarantined counts here — just that it returned.
+    # No counts asserted: only that it returned.
     _assert(isinstance(saved, list), "saved is not a list")
     _assert(isinstance(quarantined, list), "quarantined is not a list")
 
-
-# ---------------------------------------------------------------------------
-# Runner
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):

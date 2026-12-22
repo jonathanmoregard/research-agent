@@ -1,9 +1,7 @@
-"""Tests for the new /intercept code path in scraper/server.py.
+"""Tests for the /intercept validation and helper functions in scraper/server.py.
 
-Exercises ONLY the pure validation + helper functions — the actual
-Playwright `intercept()` call needs a browser and lives in the scraper
-microvm. Stubs out `playwright.sync_api` before import so the rest of the
-module loads in a normal venv without the heavy browser dependency.
+The Playwright `intercept()` call needs a browser in the scraper microvm;
+`playwright.sync_api` is stubbed so the module imports without it.
 
 Use:
     uv run python3 tests/test_scraper_intercept.py
@@ -29,11 +27,7 @@ _pw_sync.sync_playwright = _stub_sync_playwright
 sys.modules.setdefault("playwright", types.ModuleType("playwright"))
 sys.modules["playwright.sync_api"] = _pw_sync
 
-# Stub the token file before _load_token() runs at import time.
-# Assign rather than setdefault — see the same block in
-# test_scraper_session_routes.py: the render-shim modules import earlier
-# in a full-suite run and point this var at a stub holding a different
-# token, which setdefault would silently keep.
+# Stub the token file before _load_token() runs at import.
 _TOKEN_FILE = REPO_ROOT / "tests" / "_scraper_token_stub"
 _TOKEN_FILE.write_text("stub-token-for-tests\n")
 import os
@@ -55,8 +49,6 @@ def _assert(cond: bool, msg: str) -> None:
         print(f"FAIL: {msg}", file=sys.stderr)
         sys.exit(1)
 
-
-# ----- validation -----
 
 def test_valid_minimal():
     _assert(_validate_intercept_inputs("https://x.com", [], [], 30000) is None,
@@ -145,8 +137,6 @@ def test_actions_not_list():
             f"non-list actions not caught: {err}")
 
 
-# ----- truncation -----
-
 def test_truncate_short_unchanged():
     out, trunc = _truncate_text("hello", 100)
     _assert(out == "hello" and not trunc, f"short text mutated: ({out!r}, {trunc})")
@@ -169,10 +159,9 @@ def test_truncate_multibyte_safe():
     out.encode("utf-8")
 
 
-# --- per-action time bounds (security review 2026-10-03, D5) ---------------
-# The top-level timeout_ms was capped, but an action's own `timeout_ms` and a
-# `wait_for_timeout_ms` action's `ms` went straight to Playwright, so one call
-# could pin a chromium + handler thread for ~24 days after the shim gave up.
+# An action's own `timeout_ms` and a `wait_for_timeout_ms` action's `ms` reach
+# Playwright directly, so they need the top-level cap too, or one call could
+# pin a chromium and its handler thread for weeks after the shim gave up.
 
 
 def test_action_timeout_over_cap_rejected():
@@ -247,7 +236,7 @@ def test_exhausted_deadline_stops_actions():
 
 
 def test_click_fill_press_get_the_deadline_too():
-    # Refuter (Codex) bypass: these took Playwright's own ~30 s default.
+    # Without the deadline these take Playwright's own ~30 s default.
     import time as _t
     deadline = _t.monotonic() + 1.0
     for action in ({"type": "click", "selector": "#never"},
@@ -289,7 +278,6 @@ def main() -> int:
         t()
         print(f"ok  {t.__name__}")
     print(f"\n{len(tests)} tests passed.")
-    # Clean up the token-file stub so we don't leave detritus.
     try:
         _TOKEN_FILE.unlink()
     except OSError:

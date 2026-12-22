@@ -1,33 +1,11 @@
-"""
-research-agent MCP server (host-side).
+"""research-agent MCP server (host side).
 
-Exposes one tool:
-
-    research(prompt, depth, model?, inline_full?)
-        -> { status, report_path, report_chars, summary | report, error? }
-
-Flow per call:
-  1. Host MCP server receives prompt.
-  2. ssh into the long-running research-agent microvm on 127.0.0.1:2223
-     (port-forwarded by microvm.nix from the guest's port 22). Eleven
-     null-terminated fields (claude_token, codex_auth_json, exa, tavily,
-     euipo_client_id, euipo_client_secret, ebay_client_id,
-     ebay_client_secret, tradera_app_id, tradera_app_key, prompt_body)
-     ship over stdin; a
-     guest-side inline bash writes the prompt to a tmp file under the agent
-     user's $HOME and execs scripts/run-agent.sh.
-  3. scripts/run-agent.sh spawns a fresh bubblewrap jail — new tmpfs
-     $HOME, new tmpfs /tmp, read-only system, writable-only to one
-     pre-created report file under /out/<uuid>.md (virtiofs share of
-     the host's reports/ dir).
-  4. When bwrap exits, tmpfs is reaped — no state leaks to the next call.
-  5. The report lands in the host `reports/` dir (virtiofs RW share).
-  6. Scanner runs on the host, moves file out of scratch-equivalent
-     staging (here: the file is already in reports/, so scanner either
-     approves or we delete + return error).
-
-The microvm stays hot so there is no per-call startup cost. Per-call
-state isolation is enforced by bubblewrap, not by VM restart.
+Normal and deep calls ssh into the long-running research-agent microvm, where
+scripts/run-agent.sh runs the agent in a fresh bubblewrap jail and copies its
+report from a guest-local /scratch to the host's reports/ share afterwards.
+Fast calls query Exa from the host. The host scans each report and either
+delivers it or quarantines it. The VM stays hot; per-call isolation comes from
+the jail, not a VM restart.
 """
 from __future__ import annotations
 
@@ -57,19 +35,13 @@ from typing import Literal
 
 REPORT_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 
-# Model ids the `model` tool param may carry into the guest. Charset-gated
-# (not allowlisted) so new Anthropic releases work without a server change;
-# run-agent.sh re-validates guest-side with the same pattern. First char
-# must be alphanumeric so the value can never look like a CLI flag.
+# Charset-gated, not allowlisted, so a new model needs no server change;
+# run-agent.sh re-validates. A leading alphanumeric cannot look like a CLI flag.
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
-# Per-call memory cap forwarded to the guest (scripts/lib/memguard.sh owns
-# the default and the enforcement). Host-side this is operator config, not
-# a tool param — callers must not be able to raise their own ceiling. Set
-# RESEARCH_MEM_MAX in the MCP server's environment to override; leave it
-# unset to take the guest default. Charset-gated to systemd's MemoryMax
-# syntax (bytes or K/M/G/T suffix, or off/none) so a typo fails here
-# rather than 20 minutes into a call; run-agent.sh re-validates guest-side.
+# Operator config only (RESEARCH_MEM_MAX), never a tool param, so callers cannot
+# raise their own ceiling; scripts/lib/memguard.sh owns the default and the
+# enforcement. Charset-gated to systemd's MemoryMax syntax.
 MEM_MAX_RE = re.compile(r"^([1-9][0-9]*[KMGT]?|off|none|0)$")
 
 
@@ -80,15 +52,8 @@ _LOG_PATH = Path(
 
 
 def _install_file_logger() -> logging.Logger:
-    """Wire a rotating file handler at ~/.cache/research-agent/server.log.
-
-    Boot timing + per-call stage timing land here so disconnect-style
-    failures (CC reports MCP server died) can be triaged after the fact.
-    Stderr already goes to CC's mcp-logs jsonl, but stderr is only
-    captured during the connection window — anything after the server
-    binds is dropped. The file persists across server respawns and is
-    safe to tail from outside any Claude Code session.
-    """
+    """Rotating file log at ~/.cache/research-agent/server.log: stderr reaches
+    Claude Code's mcp-logs only during the connection window."""
     log = logging.getLogger("research-agent")
     if getattr(log, "_ra_handler_installed", False):
         return log
@@ -113,36 +78,14 @@ def _install_file_logger() -> logging.Logger:
 
 _LOG = _install_file_logger()
 
-# Code-staleness reporting.
-#
-# This process runs straight out of the working copy
-# (`uv run --project ~/Repos/research-agent`), so the Python it imported
-# is frozen at spawn time while the checkout underneath keeps moving. A
-# cron job pulls every 30 minutes, which makes every NEWLY spawned server
-# current — but a long-lived Claude Code session keeps whatever it
-# imported until the session ends.
-#
-# That gap is exactly how 2026-07-29..31 went unnoticed: a merged fix sat
-# unapplied while calls failed, and nothing in any response said which
-# code was answering. Hot-swapping modules under a running call is not
-# the fix (stale references, half-updated modules, module-level caches);
-# making the staleness *visible* is. We stamp the SHA this process booted
-# from and compare it to HEAD per call, so a drifted server announces
-# itself in the log and in the tool response instead of failing silently.
-#
-# Guest-side code is deliberately NOT part of this: /workspace is a
-# read-only bind of the same checkout, read fresh per call, so
-# run-agent.sh and the shims are always current regardless of this value.
+# The imported Python is frozen at spawn while the checkout underneath keeps
+# moving, so the server stamps the SHA it booted from and reports drift per
+# call. Guest code is read fresh from /workspace per call and needs no stamp.
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def _head_sha(repo: Path) -> str | None:
-    """Short HEAD SHA of `repo`, or None if git can't answer.
-
-    Never raises: a missing git, a detached/corrupt repo, or a slow disk
-    must not fail a research call — staleness reporting is diagnostic,
-    not load-bearing. Bounded at 2s so it can't stall the hot path.
-    """
+    """Short HEAD SHA of `repo`, or None. Never raises; bounded at 2 s."""
     import subprocess
     try:
         r = subprocess.run(
@@ -159,15 +102,9 @@ _BOOT_SHA = _head_sha(_REPO_ROOT)
 
 
 def _stamped(fn):
-    """Attach a `server_staleness` key to a tool's dict result when the
-    checkout has moved since this process booted.
-
-    Applied under @mcp.tool() so FastMCP still derives its schema from the
-    real signature (functools.wraps keeps annotations and __wrapped__).
-    Every return path of the wrapped tool gets stamped — including the
-    error paths, which is where a stale server is most likely to be the
-    explanation the caller needs.
-    """
+    """Add `server_staleness` to every dict result of a tool when the checkout has
+    moved since boot. Goes under @mcp.tool(); functools.wraps keeps the signature
+    FastMCP reads."""
     import functools
 
     @functools.wraps(fn)
@@ -187,12 +124,6 @@ def _stamped(fn):
 
 
 def _staleness() -> dict | None:
-    """Return a drift descriptor when the checkout has moved since boot.
-
-    None in the steady state, so the common path adds nothing to the
-    response. When it fires, the caller learns both SHAs and what to do
-    about it — the remedy is starting a new session, not any retry.
-    """
     current = _head_sha(_REPO_ROOT)
     if not current or not _BOOT_SHA or current == _BOOT_SHA:
         return None
@@ -207,25 +138,19 @@ def _staleness() -> dict | None:
         ),
     }
 
-# Timing buckets (ms) — reject responses report timings_ms.scan rounded up
-# to the nearest bucket so callers can't fingerprint which scanner layer
-# rejected (regex ~ms vs honeypot ~seconds). Deliver responses report
-# precise timings.
+# Reject responses round timings_ms.scan up to this bucket so callers cannot
+# tell which scanner layer rejected (regex takes ms, honeypot seconds).
 _SCAN_TIMING_BUCKET_MS = 5000
 
-# Upper bound on report size (bytes). Caps both the memory the server uses
-# to hold the in-flight content and the size of the `report` field we
-# return to the caller — a prompt-injected agent that emits megabytes of
-# benign-looking text would otherwise balloon the caller's context and
-# could hit MCP-transport truncation that strips the trailing wrap tag.
+# Upper bound on report size in bytes. Caps the content held in memory and the
+# `report` field returned, so an injected agent cannot balloon the caller's
+# context or hit MCP-transport truncation that strips the closing wrap tag.
 _MAX_CONTENT_BYTES = 512 * 1024
 
-# Inline excerpt budgets, in characters of sanitized report text before
-# wrapping. On 1327 delivered reports (2026-10-24) the `## Summary` section
-# ran p50 1.4k / p90 2.2k / p99 3.1k chars, so the section cap keeps almost
-# every summary whole; a report without one gets a shorter lead. The summary
-# heading is only looked for inside the leading scan window, which also
-# bounds the Markdown parse (heading-dense input parses superlinearly).
+# Inline excerpt budgets, in characters of sanitized text. The section cap keeps
+# almost every `## Summary` whole. The heading is only sought in the scan
+# window, which also bounds the Markdown parse (superlinear on heading-dense
+# input).
 _SUMMARY_MAX_CHARS = 3000
 _LEAD_EXCERPT_CHARS = 1500
 _SUMMARY_SCAN_CHARS = 8000
@@ -242,12 +167,8 @@ REPORTS_DIR = Path(os.environ.get("RESEARCH_REPORTS_DIR", REPO_ROOT / "reports")
 
 
 def _keyring_env() -> dict[str, str]:
-    """Ensure secret-tool can reach the user's D-Bus session bus.
-
-    When the MCP server is launched by Claude Code as a subprocess, the parent
-    env may omit DBUS_SESSION_BUS_ADDRESS / XDG_RUNTIME_DIR. Fall back to the
-    conventional systemd per-user paths (/run/user/<uid>).
-    """
+    """Env for secret-tool, with the systemd per-user D-Bus paths filled in when
+    the launching process left them out."""
     env = dict(os.environ)
     if "DBUS_SESSION_BUS_ADDRESS" not in env:
         bus = f"/run/user/{os.getuid()}/bus"
@@ -261,10 +182,8 @@ def _keyring_env() -> dict[str, str]:
 
 
 def _keyring_lookup(key: str) -> str | None:
-    """Fetch a secret from the GNOME keyring. Returns None if not found.
-
-    Secrets are stored with the attribute pair (app=research-agent, key=<key>),
-    e.g. `secret-tool store --label="..." app research-agent key claude-token`.
+    """GNOME keyring lookup. Store a secret with
+    `secret-tool store --label="..." app research-agent key <key>`.
     """
     try:
         r = subprocess.run(
@@ -302,38 +221,14 @@ _CODEX_AUTH_PATH = Path(
     os.environ.get("CODEX_AUTH_FILE")
     or (Path.home() / ".codex" / "auth.json")
 )
-# Read at import-time on purpose. Same convention as `_LOG_PATH`,
-# `REPORTS_DIR`, `AGENT_TIMEOUT` — values that must be stable for the
-# server's lifetime so concurrent callers see a single agreed path.
-# `_ssh_settings()` is the deliberate exception (call-time) because a
-# wrapper may export RESEARCH_SSH_* AFTER the module loads. The
-# credentials path has no such use case: the wrapper sets the env
-# before spawning the MCP, and tests override via monkeypatch.
 
 
 def _load_claude_credentials_token() -> str | None:
-    """Read the OAuth access token from Claude Code's credentials file.
-
-    Path: `$CLAUDE_CREDENTIALS_FILE` or `~/.claude/.credentials.json`.
-    Key:  `.claudeAiOauth.accessToken`.
-
-    The file is owned and rewritten by `claude /login` (Claude Code's own
-    auth flow); reading it lets research-agent inherit token refreshes
-    automatically — no manual `secret-tool store` step. The token still
-    flows through the existing channel (`_secrets()` → ssh stdin) so the
-    agent inside the microvm receives a fresh value on every call.
-
-    Opened O_NOFOLLOW so a planted symlink at the credentials path cannot
-    redirect the read elsewhere; mirrors the discipline used elsewhere in
-    this module (see `_safe_read`). Cap on bytes-read is generous (16 KiB)
-    — a real credentials file is well under 1 KiB.
-
-    Returns the access token (non-empty string) or None on any error.
-    Never logs the file contents, the token, or os errors carrying the
-    path. The MCP layer above turns a missing token into a deliberate
-    agent-side failure (claude -p exits with "Not logged in"), which the
-    file logger captures by category.
-    """
+    """The OAuth access token from Claude Code's credentials file
+    (`$CLAUDE_CREDENTIALS_FILE` or `~/.claude/.credentials.json`), or None if it
+    cannot be opened, is not a regular file of at most 16 KiB, or holds no token in
+    JSON; a non-UTF-8 file raises. Opened O_NOFOLLOW. Never logs the contents, the
+    token, or os errors carrying the path."""
     try:
         fd = os.open(
             _CLAUDE_CREDENTIALS_PATH,
@@ -357,10 +252,8 @@ def _load_claude_credentials_token() -> str | None:
         creds = json.loads(data)
     except json.JSONDecodeError:
         return None
-    # Strict-shape walk: each level must be a dict before .get(). A
-    # `claudeAiOauth: null` (or list, scalar, etc.) would raise
-    # AttributeError on `.get("accessToken")` if we chained
-    # `.get(..., {}).get(...)`; the outer try doesn't catch that.
+    # Each level must be a dict before .get(): `claudeAiOauth: null` would raise
+    # AttributeError, which nothing here catches.
     if not isinstance(creds, dict):
         return None
     oauth = creds.get("claudeAiOauth")
@@ -373,14 +266,8 @@ def _load_claude_credentials_token() -> str | None:
 
 
 def _load_codex_auth_json() -> str | None:
-    """Read a bounded, regular Codex auth file for the ephemeral guest.
-
-    The complete JSON document is required because ChatGPT authentication uses
-    a refresh token as well as the short-lived access token.  It is never
-    logged or cached and is re-read for each call so Codex token rotation is
-    picked up.  The same O_NOFOLLOW and size discipline as the Claude
-    credential loader prevents symlink redirection and unbounded reads.
-    """
+    """The Codex auth JSON for the guest, whole: ChatGPT auth needs the refresh
+    token too. Re-read per call, never logged or cached; O_NOFOLLOW and capped."""
     max_bytes = 64 * 1024
     try:
         fd = os.open(
@@ -426,25 +313,11 @@ def _load_codex_auth_json() -> str | None:
 
 
 def _resolve_secret(name: str) -> str | None:
-    """Resolve one secret. For `claude-token` the credentials file
-    wins over the env var; for all other secrets, env-first.
+    """Resolve one secret: env var, then keyring. For `claude-token` the
+    credentials file comes first, because Claude Code rewrites it on every token
+    rotation while an exported env var goes stale after the first refresh.
 
-    Why the inversion for `claude-token` only: this is the one secret
-    that *auto-refreshes*. Claude Code rewrites
-    ~/.claude/.credentials.json every time it rotates the access
-    token (~ every 8 h). The agenix-driven home-manager wrapper
-    snapshots the .age file once at activation and exports it as an
-    env var that lives for the lifetime of the wrapper process —
-    going stale immediately after the first refresh. Letting the
-    file beat the env restores correctness without requiring a
-    wrapper change.
-
-    The other secret (`exa-api-key`) is operator-managed and doesn't
-    refresh; env-first is correct.
-
-    Empty-string values ("") fall through to subsequent sources —
-    operators who `export X=` typically meant "unset", not "force
-    empty". Same convention as `_ssh_settings`.
+    An empty value ("") falls through to the next source, as in `_ssh_settings`.
     """
     if name == "claude-token":
         val = _load_claude_credentials_token()
@@ -466,34 +339,10 @@ def _resolve_secret(name: str) -> str | None:
 
 
 def _secrets() -> dict[str, str]:
-    """Cache static tool secrets and re-read provider auth per call.
-
-    Cache scope: the long-lived secret (`exa-api-key`, used only by the
-    fast path) is populated once and held in `SECRETS_CACHE`. `claude-token` is re-resolved on each call —
-    Claude Code rewrites `~/.claude/.credentials.json` whenever it
-    refreshes the access token (typically every 8 hours), and a
-    process-lifetime cache would pin research-agent to a token that
-    has since expired. Codex's complete auth JSON is likewise re-read so its
-    access and refresh-token rotation is picked up.
-
-    Provider credentials never touch a new disk file inside this process. The values flow
-    straight into the ssh stdin payload to the microvm and from
-    there into the jail through a secrets file, never argv (see
-    run-agent.sh). No third-party key goes to the guest.
-
-    Resolution per secret: env var (per `_SECRET_ENV`) → for
-    `claude-token`, `~/.claude/.credentials.json` → GNOME keyring.
-
-    Scope: this function returns the provider auth (`claude-token`,
-    `codex-auth-json`) and the fast path's `exa-api-key`.
-    Scanner keys (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) are read
-    directly from `os.environ` inside `injection_scanner.honeypot`
-    and don't pass through here.
-    """
+    """Provider auth, re-read per call so token rotation is picked up, plus the
+    fast path's `exa-api-key`, cached once. Provider auth reaches the guest only
+    through the ssh stdin payload, never argv (see run-agent.sh)."""
     out = dict(SECRETS_CACHE)
-    # Always re-resolve claude-token so a `claude /login` refresh
-    # propagates without a server respawn. Cheap: one file read
-    # (~500 B) on the happy path; one keyring lookup on miss.
     tok = _resolve_secret("claude-token")
     if tok:
         out["claude-token"] = tok
@@ -516,20 +365,15 @@ def _secrets() -> dict[str, str]:
 # Timeout for a single research call (seconds).
 AGENT_TIMEOUT = int(os.environ.get("RESEARCH_AGENT_TIMEOUT", "1500"))
 
-# ssh transport-failure (rc=255) retry policy. The research-agent microvm
-# periodically wedges on a warm-reboot and is restored by the host watchdog
-# within ~1-3 min; without a retry, calls that land in that window fail with
-# a bare 255. `_SSH_RETRIES` re-dials; between attempts we wait up to
-# `_SSH_WAIT_SECS` for sshd to answer again (covers the watchdog recovery).
+# Retries of an ssh transport failure (rc=255): the microvm sometimes wedges on
+# a warm reboot until the host watchdog restores it (1-3 min). Between attempts
+# sshd gets up to _SSH_WAIT_SECS to answer again.
 _SSH_RETRIES = int(os.environ.get("RESEARCH_SSH_RETRIES", "2"))
 _SSH_WAIT_SECS = int(os.environ.get("RESEARCH_SSH_WAIT_SECS", "200"))
 
-# Model to retry with when the default model hits its org-monthly usage
-# limit. Opus is a separate quota bucket from Fable/Sonnet, so a limit
-# hit on the default model often completes under Opus without operator
-# action. Retry fires at most ONCE per call and only when the caller
-# did NOT pass an explicit `model` (never override caller intent). Set
-# to empty string to disable the fallback entirely.
+# Retried once when the default model hits its org-monthly usage limit (Opus is
+# a separate quota bucket), and only when the caller passed no `model`. Empty
+# disables it.
 _LIMIT_FALLBACK_MODEL = os.environ.get(
     "RESEARCH_LIMIT_FALLBACK_MODEL", "claude-opus-5"
 )
@@ -545,12 +389,9 @@ if _LIMIT_FALLBACK_PROVIDER not in ("", "codex"):
         _LIMIT_FALLBACK_PROVIDER,
     )
     _LIMIT_FALLBACK_PROVIDER = ""
-# stderr / stdout substrings that identify "your subscription is out of
-# budget", case-insensitive contains-match. Kept narrow: only phrases
-# claude-code uses for the org-monthly limit specifically (verified
-# 2026-07-30 incident: "You've hit your org's monthly usage limit").
-# Rate-limit / 429 / transient errors are NOT in scope — those retry
-# via the ssh rc=255 path or surface to the caller as-is.
+# Case-insensitive substrings of claude-code's org-monthly limit message only.
+# Rate limits, 429s and transient errors are out of scope: they retry via the
+# ssh rc=255 path or reach the caller as-is.
 _LIMIT_MARKERS = (
     "you've hit your org's monthly usage limit",
     "you've hit your org's monthly spend limit",
@@ -559,12 +400,8 @@ _ORG_SPEND_LIMIT_MARKERS = ("you've hit your org's monthly spend limit",)
 
 
 def _hit_usage_limit(output: str) -> bool:
-    """True iff agent output signals an org-monthly usage-limit rejection.
-
-    Contains-match against `_LIMIT_MARKERS`, case-insensitive. The claude
-    CLI writes the message to stdout on limit-hit, so callers pass the
-    combined stdout+stderr they already reassemble.
-    """
+    """True iff `output` (stdout+stderr; the CLI writes it to stdout) shows an
+    org-monthly usage-limit rejection."""
     if not output:
         return False
     low = output.lower()
@@ -603,35 +440,16 @@ def _agent_quota_diagnosis(output: str, *, model_pinned: bool) -> dict | None:
     }
 
 
-# stdout substrings that identify a provider-side Usage Policy refusal —
-# Anthropic's API classifier declining the request BEFORE the agent runs
-# any search. Same discipline as _LIMIT_MARKERS above: kept deliberately
-# narrow, because over-matching mislabels an unrelated failure as a policy
-# block and sends the caller chasing the wrong fix. Verified 2026-08-08
-# against the agent-failure log, which records the API's verbatim text:
-#   "API Error: Claude Code is unable to respond to this request, which
-#    appears to violate our Usage Policy (...). This request triggered
-#    restrictions on violative cyber content and was blocked under
-#    Anthropic's Usage Policy."
-# Deliberately NOT included: "refus", "blocked", "policy", "aup" — all of
-# those appear in ordinary research output about security topics, which is
-# exactly the corpus this agent handles.
+# Case-insensitive substrings of a provider-side Usage Policy refusal (the API
+# classifier declining before the agent searches). Kept narrow: "refus",
+# "blocked", "policy" and "aup" all occur in ordinary research output about
+# security topics, and a false match sends the caller after the wrong fix.
 _REFUSAL_MARKERS = ("usage policy", "violative")
 
-# Fixed, closed-set response for the refusal case.
-#
-# NO-LEAK INVARIANT: this is a module constant, selected by a boolean
-# marker match. Never interpolate any part of the agent's stdout/stderr
-# into it, and never widen it into an f-string — agent output is
-# attacker-influenceable (a prompt-inject can shape the crash text), which
-# is why server.py:~1510 suppresses it wholesale. The marker match returns
-# one bit; the bit picks one of two constants. Same pattern as the
-# closed-set classifier in scripts/diagnose-last-failure.sh.
-#
-# NO AUTO-RETRY: unlike the usage-limit path below, a policy refusal does
-# NOT trigger a model swap. The API's own message suggests one, but
-# auto-routing around a provider policy decision is the caller's call to
-# make, not the server's. Surface it; let the caller decide.
+# A constant picked by a boolean marker match: agent output is attacker-
+# influenceable, so no part of it may be interpolated here. A policy refusal
+# triggers no model swap: routing around a provider policy decision is the
+# caller's call.
 _REFUSAL_ERROR = (
     "agent refused: provider usage-policy block (cyber content); "
     "rephrase defensively or pass an explicit model"
@@ -639,58 +457,16 @@ _REFUSAL_ERROR = (
 
 
 def _hit_refusal(output: str) -> bool:
-    """True iff agent output signals a provider Usage Policy refusal.
-
-    Contains-match against `_REFUSAL_MARKERS`, case-insensitive. The claude
-    CLI writes the API refusal to stdout and exits non-zero, so callers
-    pass the same combined stdout+stderr they hand `_hit_usage_limit`.
-
-    Returns a bool and nothing else: the caller maps it to a fixed string,
-    so no byte of `output` can reach the tool response.
-    """
+    """True iff `output` (stdout+stderr) shows a provider Usage Policy refusal.
+    Only a bool leaves, so no byte of `output` reaches the response."""
     if not output:
         return False
     low = output.lower()
     return any(m in low for m in _REFUSAL_MARKERS)
 
-# Cross-process admission control for the research microvm. Each Claude
-# session spawns its OWN research-agent-mcp process, so an in-process lock
-# can't help (separate processes); flock on shared files does. Only the
-# VM-dialing (normal/deep) path takes a slot — the fast/direct-Exa path
-# never touches the VM and stays fully concurrent. Bounded wait so a
-# caller queued behind a long deep run eventually gets a clean "busy"
-# error instead of hanging forever.
-#
-# This was an exclusive lock (strictly one agent at a time), written when
-# two overlapping deep calls failed on 2026-07-28 against a 3 GB guest
-# with a watchdog that restarted any VM whose sshd probe was slow — the
-# second call died rc=255. Both causes are gone: `mem` is 6144 and the
-# watchdog reads a liveness heartbeat before restarting. Re-measured
-# 2026-07-31 with two genuinely concurrent calls (host-cgroup
-# MemoryCurrent, which counts every page the guest has ever touched and
-# so cannot under-report):
-#
-#     normal x2   1.55 GB peak    agent wall  47s / 145s
-#     deep   x2   1.57 GB peak    agent wall 371s / 430s
-#     browse x2   1.80 GB peak    agent wall 113s / 136s
-#
-# against 6.00 GB allocated, 0 guest OOM kills, CPU peak 0.68 of 2 vCPU
-# (the work is network-bound, not compute-bound). Depth barely moves
-# memory — deep costs wall time, not RAM — so slots are flat rather than
-# depth-weighted. Browse is the heaviest path because render_shim returns
-# screenshots as inline base64 that stay in the agent's context (~20 MB
-# per screenshot); even a 20-screenshot session extrapolates to ~+0.4 GB.
-#
-# Default 6: from the 2026-07-31 measurement above, per-concurrent-call
-# delta is ~0.43 GB (cgroup), so 6 slots project to baseline + 6×delta ≈
-# 3.3 GB peak inside the guest. Companion nixos-config PR shrinks the
-# microvm mem to 4096 MiB (≈+20% buffer over that projected peak).
-# Depth barely moves memory — extra slots cost Tavily-side RPM budget,
-# not guest RAM. Tavily Development is 100 RPM overall / 20 RPM on
-# /research; 6 concurrent bursty deep runs can graze that ceiling and
-# should hold on Production (1000 / 200 RPM) without tuning. If Tavily
-# rate-limits, calls fail loudly with an HTTP status the caller sees;
-# no silent corruption.
+# Admission control across MCP processes (one per Claude session), so the slots
+# are flock'd files. Only the VM-dialing path takes a slot. Depth costs wall
+# time, not guest RAM, so slots are not depth-weighted.
 _VM_LOCK_PATH = Path(
     os.environ.get("RESEARCH_LOCK_FILE")
     or (Path.home() / ".cache" / "research-agent" / "agent.lock")
@@ -698,22 +474,15 @@ _VM_LOCK_PATH = Path(
 _VM_LOCK_WAIT_SECS = int(os.environ.get("RESEARCH_LOCK_WAIT_SECS", "1800"))
 
 
-# 2026-10-04: 2 slots. The memguard sizing invariant
-# (slots * cap + guest_base <= guest_mem, scripts/lib/memguard.sh) was
-# broken at 6 slots x 1536 MiB against a 4096 MiB guest, so the per-call
-# cap could no longer stop VM-wide reclaim (security review 2026-10-03, D3).
-# Option (a), chosen by default: 2 slots + a 4224 MiB guest (companion
-# nixos-config PR). Alternative (b): keep 6 slots with a ~480 MiB cap.
+# Must satisfy memguard's sizing invariant, slots * cap + guest_base <=
+# guest_mem (scripts/lib/memguard.sh), or the per-call cap cannot stop VM-wide
+# reclaim. More slots need a bigger guest or a smaller cap.
 _VM_SLOTS_DEFAULT = 2
 
 
 def _read_slots(raw: str | None) -> int:
-    """Parse RESEARCH_SLOTS, clamping to at least 1.
-
-    A malformed or non-positive value must not disable admission control
-    altogether (0 slots = every call busy) nor crash the server at import
-    time, so anything unparseable falls back to the default.
-    """
+    """Parse RESEARCH_SLOTS, at least 1. Anything unparseable gives the default,
+    so a typo neither disables admission control nor crashes the import."""
     try:
         return max(1, int(raw)) if raw else _VM_SLOTS_DEFAULT
     except ValueError:
@@ -733,35 +502,16 @@ def _read_secs(
 ) -> float:
     """Parse a seconds knob from the environment. Never raises; always finite.
 
-    Same discipline as `_read_slots` above, for the float-valued knobs. Every
-    caller runs at module scope, which is BEFORE `mcp.run()` binds stdio — a
-    `ValueError` escaping here kills the server during the MCP handshake, so
-    the client reports a bare connect failure and the operator has no typo to
-    look at. A malformed value degrades to the documented default with a
-    warning instead.
-
-    Non-finite values are rejected explicitly rather than clamped, because
-    `float()` accepts them and they are silent rather than loud:
-    `float("nan")` parses happily and then poisons every comparison it takes
-    part in — `time.monotonic() - last_check >= nan` is False forever, so a
-    degraded server's re-check never fires and it never self-heals. That is a
-    permanent outage that looks like a working server. `inf`, `-inf` and any
-    literal that overflows to them (`1e400`) are the same failure with an
-    honest spelling.
-
-    Finite values are clamped into [lo, hi] rather than rejected: the operator
-    meant a number, and the nearest usable number is closer to their intent
-    than the default is. Each caller documents why its own bounds are the
-    defensible ones. Clamping can only ever narrow the window in which the
-    server acts — it can never flip a refusal into an approval, because the
-    gate's only True path is a passing smoke.
+    It runs at import, before `mcp.run()` binds stdio, where an exception would
+    kill the handshake. Malformed and non-finite values give `default` with a
+    warning (`nan` makes every comparison False, so a re-check would never fire);
+    finite ones are clamped into [lo, hi].
     """
     if raw is None:
         return default
     raw = raw.strip()
     if not raw:
-        # `export X=` means "unset", not "force empty". Same convention as
-        # `_ssh_settings` and `_read_slots`.
+        # `export X=` means unset, as in `_ssh_settings` and `_read_slots`.
         return default
     try:
         val = float(raw)
@@ -791,30 +541,12 @@ class _VMBusy(Exception):
 
 @contextlib.contextmanager
 def _vm_lock(wait_secs: int):
-    """Hold one of `_VM_SLOTS` cross-process slots on the research microvm.
-
-    Admission control across all MCP processes: at most `_VM_SLOTS` agents
-    dial the guest at once. Each slot is its own lock file
-    (`<_VM_LOCK_PATH>.<i>`); acquiring means winning a non-blocking flock
-    on any one of them. Polls the whole set until a slot frees or
-    `wait_secs` elapses; on timeout raises `_VMBusy` so the caller returns
-    a clean busy error. The slot is always released and every fd closed on
-    exit — a crash inside the `with` body still frees it because flock is
-    tied to the open fd (kernel drops it when the process dies).
-
-    Slot count is read per-call from the module global so tests (and an
-    operator exporting RESEARCH_SLOTS) can change it without reimport. If
-    two processes disagree on the count, each simply contends over the
-    slots it knows about; the lower count is the effective cap on the
-    range they share.
-    """
+    """Hold one of `_VM_SLOTS` cross-process slots, each a non-blocking flock on
+    `<_VM_LOCK_PATH>.<i>`; raises `_VMBusy` after `wait_secs`. flock dies with
+    the fd, so a crash frees the slot. The count is read per call."""
     _VM_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
-    # Open each slot file one at a time and close what we've already got
-    # if a later open raises (EMFILE at ulimit, ENOSPC on the cache tmpfs,
-    # permission race). A list comprehension leaks the earlier fds because
-    # the exception exits the comprehension before entering the try below,
-    # so the finally block never sees them. On a long-lived MCP process
-    # under repeated failure that starves the fd table.
+    # Opened one at a time inside the try: a list comprehension that raised
+    # (EMFILE, ENOSPC) would leak the fds it already opened.
     fds: list[int] = []
     try:
         for i in range(_VM_SLOTS):
@@ -856,21 +588,10 @@ def _vm_lock(wait_secs: int):
             os.close(fd)
 
 
-# Liveness heartbeat the host watchdog reads to tell "busy" from "dead".
-# The research-agent microvm watchdog probes sshd once a minute and
-# restarts the VM after 3 consecutive failures — but a single research
-# run loads the guest enough that the probe can time out, so the watchdog
-# was restarting the VM out from under a legitimately-running agent (the
-# call died rc=255; 93 mid-run restarts in the two days to 2026-07-30).
-# While the MCP is actively dialing the VM (the live ssh subprocess), a
-# background thread touches this file every _HEARTBEAT_INTERVAL_S; the
-# watchdog treats a fresh heartbeat as "busy, don't restart". The
-# heartbeat runs ONLY around the live ssh call — not during the
-# between-retry _wait_for_sshd — so a genuinely wedged VM (ssh dropped or
-# call ended) goes stale within one interval and the watchdog resumes
-# recovery. Path is env-driven: on dellan the nixos wrapper points it at
-# a /run path both the MCP (writer) and the root watchdog (reader) agree
-# on; elsewhere it defaults under the cache dir and is simply unread.
+# Heartbeat for the host watchdog: a fresh mtime means "busy, don't restart",
+# since a loaded guest can fail the sshd probe mid-run. It beats only during
+# the live ssh call, so a wedged VM goes stale within one interval. Only the
+# nixos wrapper's /run path is read, by the root watchdog.
 _ACTIVITY_FILE = Path(
     os.environ.get("RESEARCH_ACTIVITY_FILE")
     or (Path.home() / ".cache" / "research-agent" / "active")
@@ -890,22 +611,15 @@ def _touch_activity() -> None:
 
 @contextlib.contextmanager
 def _activity_heartbeat():
-    """Keep the activity heartbeat fresh for the duration of the `with`.
-
-    Touches `_ACTIVITY_FILE` immediately and then every
-    `_HEARTBEAT_INTERVAL_S` from a daemon thread until the block exits, at
-    which point it clears the file so the watchdog resumes immediately
-    rather than waiting out a staleness window.
-    """
+    """Keep `_ACTIVITY_FILE` fresh from a daemon thread for the `with` block,
+    then remove it so the watchdog resumes at once."""
     stop = threading.Event()
 
     def _beat() -> None:
         while not stop.wait(_HEARTBEAT_INTERVAL_S):
             _touch_activity()
 
-    # Touch synchronously on entry so the file exists the moment the `with`
-    # body starts — the watchdog must see "busy" before the ssh dial, not
-    # one thread-schedule later.
+    # Touched synchronously so the watchdog sees "busy" before the ssh dial.
     _touch_activity()
     t = threading.Thread(target=_beat, name="research-heartbeat", daemon=True)
     t.start()
@@ -921,17 +635,9 @@ def _activity_heartbeat():
 
 
 def _sshd_banner_ok(host: str, port: int) -> bool:
-    """True iff the VM's sshd answers with an SSH protocol banner.
-
-    A bare TCP connect is NOT enough: qemu SLIRP host-forwarding binds the
-    host port (:2223) and accepts the connection even while the guest sshd
-    is down or the guest has wedged — so TCP-connect success is a false
-    positive (observed 2026-07-30: the rc=255 retry fired 12 ms after the
-    failure because TCP accepted instantly into a dead VM). Read the
-    server's identification string ("SSH-2.0-...") the way the host
-    watchdog's ssh-keyscan probe does; only a real banner means sshd is
-    actually serving again.
-    """
+    """True iff the VM's sshd answers with an "SSH-2.0-..." banner. A TCP connect
+    is not enough: qemu SLIRP hostfwd accepts on the host port even while the
+    guest sshd is down."""
     import socket
     try:
         with socket.create_connection((host, port), timeout=4) as s:
@@ -943,11 +649,8 @@ def _sshd_banner_ok(host: str, port: int) -> bool:
 
 
 def _wait_for_sshd(host: str, port: int, timeout_s: int) -> bool:
-    """Block until the VM's sshd serves an SSH banner, or `timeout_s`
-    elapses. Probes the real protocol banner (see `_sshd_banner_ok`), not
-    a bare TCP connect, so the recovery window after a watchdog restart is
-    actually waited out. Returns True once sshd answers, False on timeout —
-    the caller retries the dial either way (we never hang forever)."""
+    """Block until the VM's sshd serves an SSH banner or `timeout_s` elapses.
+    Returns False on timeout; the caller retries the dial either way."""
     deadline = time.monotonic() + timeout_s
     delay = 2.0
     while time.monotonic() < deadline:
@@ -961,19 +664,8 @@ def _wait_for_sshd(host: str, port: int, timeout_s: int) -> bool:
 
 
 def _ssh_settings() -> dict[str, str]:
-    """Resolve SSH transport settings from env at call time.
-
-    Read on every invocation rather than at module import so wrappers
-    (NixOS home-manager wrapper, agenix-driven exports) that set these
-    after the server is loaded are honoured. Also makes tests easier:
-    monkeypatched env vars take effect without forcing a module reload.
-
-    Uses `os.environ.get(...) or default` (not `.get(name, default)`) so
-    an empty-string env var falls through to the default. Mirrors the
-    `${VAR:-default}` semantics in the home-manager wrapper — a
-    `export RESEARCH_SSH_KEY=` ("unset") shouldn't poison the ssh -i
-    arg with an empty path.
-    """
+    """SSH settings, read from env per call so wrappers exporting them after
+    import are honoured. An empty value gives the default, as `${VAR:-default}`."""
     return {
         "host": os.environ.get("RESEARCH_SSH_HOST") or "127.0.0.1",
         "port": os.environ.get("RESEARCH_SSH_PORT") or "2223",
@@ -988,26 +680,13 @@ def _ssh_settings() -> dict[str, str]:
         ),
     }
 
-# Per-depth guidance the agent receives. Tools themselves are gated via
-# --allowed-tools in run-agent.sh; the prompt tells the agent how aggressively
-# to use them.
 EXA_API_URL = "https://api.exa.ai/search"
 
 
 def _direct_exa(prompt: str) -> tuple[bool, str]:
-    """Bypass the agent: call Exa directly from the host, format as markdown.
-
-    Returns (ok, text). On failure, ok=False and text is an error message.
-    No agent, no container — fastest path, least synthesis.
-
-    Uses curl_cffi (impersonate=chrome) instead of stdlib urllib because
-    Cloudflare in front of api.exa.ai blocks Python's TLS/HTTP-2
-    fingerprint with error 1010 ("browser signature banned") even when
-    the User-Agent header is browser-shaped. curl_cffi replays a real
-    Chrome wire signature (TLS cipher order, ALPN, H2 SETTINGS frame),
-    which sails through. Same library the container's Dockerfile already
-    installs for the agent-side path.
-    """
+    """Bypass the agent: call Exa from the host. Returns (ok, markdown or error
+    text). curl_cffi because Cloudflare in front of api.exa.ai bans Python's TLS
+    fingerprint (error 1010) whatever the User-Agent."""
     from curl_cffi import requests as cffi_requests
 
     secrets = _secrets()
@@ -1033,12 +712,11 @@ def _direct_exa(prompt: str) -> tuple[bool, str]:
             timeout=30,
         )
     except Exception:
-        # Don't surface exception text — could include URLs or response
-        # fragments. Keep the error opaque (same rationale as before).
+        # Exception text could carry URLs or response fragments.
         return False, "direct: exa call failed"
 
     if resp.status_code >= 400:
-        # Mirror the prior shape: status code only, no body.
+        # Status only, never the body.
         return False, f"direct: exa http {resp.status_code}"
 
     try:
@@ -1072,15 +750,10 @@ def _direct_exa(prompt: str) -> tuple[bool, str]:
     return True, "\n".join(lines)
 
 
-# Only name parameters the guest shims actually declare, or the agent burns
-# turns on calls the schema rejects. `web_search_exa` accepts `query`,
-# `numResults`, `fullText` and optional `decisions` ONLY
-# (agent/shims/exa_shim.py TOOLS) and the broker sends `type: "auto"` —
-# there is no `type` or `livecrawl` knob to set, and no `type='deep'` mode.
-# The tavily shim implements `tavily_search` ONLY; there is no
-# `tavily_extract`, `tavily_research` or `tavily_crawl`. There is no URL-fetch
-# tool: pages are read via search full text or `render_page` on a URL this
-# run already saw (agent/CLAUDE.md).
+# Name only parameters the guest shims declare (TOOLS in agent/shims/), or the
+# agent burns turns on calls the schema rejects. There is no URL-fetch tool:
+# pages are read via search full text or `render_page` on a URL this run
+# already saw (agent/CLAUDE.md).
 DEPTH_GUIDANCE: dict[Depth, str] = {
     "fast": (
         "Research depth: FAST. Call `mcp__exa__web_search_exa` once with "
@@ -1134,10 +807,9 @@ CODEX_PROMPT_TEMPLATE = (
 )
 
 
-# The egress broker's admin socket (docs/egress-broker.md §2.4). Every ssh
-# attempt registers a run there and gets a per-run bearer token; the token is
-# the guest's only credential for the keyed APIs and the browser, and the
-# broker derives the run, its budgets and its URL ledger from it.
+# Every ssh attempt registers a run here and gets a bearer token, the guest's
+# only credential for keyed APIs and the browser; the broker derives the run,
+# its budgets and its URL ledger from it.
 _BROKER_ADMIN_DEFAULT = "/run/research-broker/admin.sock"
 # A socket unit that is restarting refuses connections (or has no socket
 # file) for a moment; ride that out, then fail closed.
@@ -1263,22 +935,12 @@ def _broker_deregister(report_id: str) -> None:
         _LOG.warning("broker deregister failed id=%s reason=%s", report_id, e)
 
 
-# Guest-side inline bash run by sshd inside the microvm.
-#
-# The first command refuses a guest whose /workspace still holds the
-# pre-broker run-agent.sh (exit 14, before a field is read): that script
-# would run the agent with no key and no URL gate. Then four NUL-terminated
-# stdin fields: the claude token, the codex auth JSON, the broker run token,
-# the prompt. No third-party key exists on this path.
-#
-# The prompt reaches run-agent.sh through a pipe (process substitution), not
-# a temp file: `exec` replaces the shell, so an EXIT trap removing a temp
-# file never ran and every call left the user's prompt in the guest's home.
-# run-agent.sh reads the file exactly once, which is all a pipe allows.
-#
-# Field order must match the writer side in `_dial_agent` exactly.
-# Script is passed via `bash -c` (argv) so stdin can carry the
-# binary-safe fields without conflicting with the script source.
+# Guest-side bash run by sshd, passed via `bash -c` so stdin is free for four
+# NUL-terminated fields, in `_dial_agent`'s order: claude token, codex auth
+# JSON, broker run token, prompt. It first refuses (exit 14) a /workspace whose
+# run-agent.sh predates the broker, which would run with no URL gate. The
+# prompt reaches run-agent.sh by process substitution, not a temp file: `exec`
+# replaces the shell, so no EXIT trap could remove one.
 _GUEST_SCRIPT = (
     "set -euo pipefail; "
     "grep -q RESEARCH_BROKER_TOKEN /workspace/scripts/run-agent.sh || "
@@ -1297,22 +959,18 @@ def _run_agent(
 ) -> tuple[int, str]:
     """Run a research call with bounded Claude-model and Codex fallbacks.
 
-    Wraps `_dial_agent` (which owns the ssh dial + rc=255 transport
-    retry). If the dial returns non-zero with a usage-limit marker in
-    the output AND the caller didn't specify a model AND a fallback
-    model is configured, re-dials once with `_LIMIT_FALLBACK_MODEL`. If that
-    quota is also exhausted, or the first error is the organization-wide spend
-    limit, one Codex dial is allowed. Explicit caller model pins never cross
-    providers.
+    On a usage-limit failure with no caller `model`, re-dials once with
+    `_LIMIT_FALLBACK_MODEL`; if that quota is also exhausted, or the limit is the
+    org-wide spend cap, one Codex dial follows. A caller's model pin never
+    crosses providers.
     """
     rc, out = _dial_agent(prompt, report_id, depth, model, provider="claude")
     # An explicit Claude model is a caller pin, so never silently cross vendors.
     if rc == 0 or model is not None or not _hit_usage_limit(out):
         return rc, out
 
-    # A monthly spend cap is organization-wide; trying another Claude model
-    # only burns latency.  Model-bucket usage limits retain the existing single
-    # Claude fallback before crossing providers.
+    # A monthly spend cap is organization-wide, so another Claude model would only
+    # add latency.
     if _LIMIT_FALLBACK_MODEL and not _hit_org_spend_limit(out):
         _LOG.warning(
             "agent usage-limit id=%s — retrying with model=%s (default quota exhausted)",
@@ -1344,16 +1002,11 @@ def _dial_agent(
     model: str | None = None,
     provider: str = "claude",
 ) -> tuple[int, str]:
-    """One ssh dial to the microvm (with rc=255 transport retry).
+    """One ssh dial to the microvm, with the rc=255 transport retry; each attempt
+    is registered as a broker run and deregistered afterwards.
 
-    Connects to the agent's sshd on RESEARCH_SSH_HOST:RESEARCH_SSH_PORT,
-    registers each attempt as a broker run, streams four null-terminated
-    fields over stdin (claude token, codex auth, run token, prompt body),
-    waits for run-agent.sh inside the VM to complete, and
-    deregisters the run.
-
-    Returns (exit_code, combined_output). Raises _BrokerUnavailable when no
-    run could be registered (nothing is dialled then).
+    Returns (exit_code, combined_output). Raises _BrokerUnavailable when no run
+    could be registered (nothing is dialled then).
     """
     if provider not in ("claude", "codex"):
         raise ValueError("unsupported research provider")
@@ -1399,11 +1052,8 @@ def _dial_agent(
         # Pre-validated by the tool layer (MODEL_ID_RE); run-agent.sh
         # re-checks guest-side before the value reaches claude's argv.
         env_assignments.append(f"RESEARCH_MODEL={shlex.quote(model)}")
-    # Forward the per-call memory cap only when an operator has explicitly
-    # set it; otherwise the guest applies memguard.sh's default. A value
-    # that fails MEM_MAX_RE is dropped with a warning rather than passed
-    # on, so a typo degrades to the safe default instead of failing every
-    # call at the guest-side gate.
+    # Forwarded only when set. An invalid value is dropped with a warning, so a
+    # typo gives the guest default instead of failing every call.
     mem_max = os.environ.get("RESEARCH_MEM_MAX", "").strip()
     if mem_max and MEM_MAX_RE.fullmatch(mem_max):
         env_assignments.append(f"RESEARCH_MEM_MAX={shlex.quote(mem_max)}")
@@ -1429,51 +1079,31 @@ def _dial_agent(
         "-i", ssh["key"],
         "-p", str(ssh["port"]),
         "-o", "BatchMode=yes",
-        # accept-new: trust-on-first-use, then strict. Loopback to a
-        # single-tenant microvm on the same host — MITM window is
-        # effectively zero. The alternative (StrictHostKeyChecking=yes)
-        # would fail the first research() call after every dellan
-        # deploy with "Host key verification failed" because nothing
-        # pre-seeds known_hosts. After the first connect the fingerprint
-        # is pinned and subsequent calls verify strictly. Legitimate
-        # key rotation (vm-ssh dir wiped) then surfaces as REMOTE HOST
-        # IDENTIFICATION HAS CHANGED — fail-loud, exactly the semantics
-        # the spec wants. Fix: rm ~/.cache/research-agent/known_hosts.
+        # accept-new: trust on first use, then strict. Loopback to a single-tenant
+        # microvm makes the MITM window negligible, and nothing pre-seeds known_hosts,
+        # so strict checking would fail the first call after every deploy. A rotated
+        # key then fails loudly; fix: rm ~/.cache/research-agent/known_hosts.
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", f"UserKnownHostsFile={ssh['known_hosts']}",
-        # Keepalive bounds how long a wedged-mid-call VM keeps the activity
-        # heartbeat "fresh" (the MCP heartbeats only while this subprocess
-        # runs). Explicit CountMax so the ~90s dead-peer detection doesn't
-        # silently change if the system ssh_config default moves; the
-        # AGENT_TIMEOUT subprocess timeout is the hard backstop above it.
+        # Keepalive bounds how long a VM wedged mid-call keeps the heartbeat fresh
+        # (about 90 s). CountMax is explicit so a system ssh_config cannot change it;
+        # AGENT_TIMEOUT is the hard backstop.
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=3",
         f"{ssh['user']}@{ssh['host']}",
         remote_cmd,
     ]
 
-    # ssh exit 255 is a TRANSPORT failure (connection refused/reset/closed),
-    # not an agent failure — the research-agent microvm periodically wedges
-    # on a warm-reboot and is restored by the host watchdog
-    # (research-agent-microvm-healthcheck) within ~1-3 min. Without a retry
-    # here, every research() call that lands in that recovery window fails
-    # with a bare 255 (49 of 63 hard failures over 2 months, 2026-07). So on
-    # 255 we wait for sshd to come back (bounded) and re-dial. A 255 is safe
-    # to retry: either the connection never established (agent never ran) or
-    # the VM died mid-run (its scratch report is gone) — both mean re-running
-    # the agent is correct, not double work. Non-255 rc is returned as-is.
-    #
-    # Each attempt is its own broker run: registered just before its ssh and
-    # deregistered right after, whatever happened, so a retried attempt
-    # never inherits a token, a budget or a browser session from the last.
+    # rc 255 is an ssh transport failure, mostly the VM wedging until the watchdog
+    # restores it, so wait for sshd (bounded) and re-dial. Safe: either the agent
+    # never ran, or the VM died and its scratch report is gone. Each attempt is its
+    # own broker run, so a retry never inherits a token, budget or browser session.
     for attempt in range(_SSH_RETRIES + 1):
         token = _broker_register(report_id, str(depth), provider, prompt_urls)
         t0 = time.monotonic()
         try:
-            # Heartbeat ONLY around the live ssh call: while the agent is
-            # actually connected the watchdog must not restart the VM;
-            # once ssh returns (done or rc=255) the heartbeat clears so a
-            # dead VM can be recovered during the _wait_for_sshd below.
+            # Heartbeat only around the live ssh call, so a dead VM can be recovered
+            # during _wait_for_sshd.
             with _activity_heartbeat():
                 result = subprocess.run(
                     ssh_cmd,
@@ -1506,37 +1136,25 @@ def _dial_agent(
     return result.returncode, (result.stdout + result.stderr)
 
 
-# How long one report (or artifact) scan may queue for a slot in EACH L2
-# vendor's fleet-wide limiter (injection_scanner/throttle.py) before that
-# vendor reports `<vendor>_unavailable:throttled`. The vendors wait
-# concurrently, so this bounds the L2 wall time too. The scanner's default is
-# 0 s: refuse at once when a bucket is empty. On 2026-10-03 a burst of ~56
-# research calls drained the Lakera bucket and 15 reports fell back to the
-# strict quota path that evening. Waiting briefly turns most of those into
-# real panel verdicts; a report that still finds no slot falls back as before.
+# How long one scan may queue in each L2 vendor's fleet-wide limiter
+# (injection_scanner/throttle.py) before that vendor reports
+# `<vendor>_unavailable:throttled`; the vendors wait concurrently. The
+# scanner's own default, 0 s, sends every burst to the strict quota fallback.
 _SCAN_L2_MAX_WAIT_S = 120.0
 
 
 def _scan_text(content: str):
-    """Run the layered intercept shim on pre-read `content`. Returns the Verdict.
-
-    Scanning in memory (not from a path) eliminates read-vs-swap TOCTOU
-    between the file arriving on disk and the scanner reading it. Callers
-    snapshot the bytes under O_NOFOLLOW, then hand the string here.
-    """
+    """Run the layered intercept shim on in-memory `content` (no path, so no
+    read-vs-swap window); returns the Verdict."""
     from injection_scanner.intercept import scan_text as _intercept_scan_text
     return _intercept_scan_text(content, l2_max_wait_s=_SCAN_L2_MAX_WAIT_S)
 
 
 def _safe_read(path: Path) -> str:
-    """Read `path` into memory without following symlinks on the final component.
+    """Read `path` without following a symlink at the final component.
 
-    Opens with O_NOFOLLOW so a symlink planted at `path` fails the open with
-    ELOOP rather than letting us read an attacker-chosen file elsewhere on
-    the filesystem. Also requires the opened fd to point at a regular file.
-    Caps bytes read at `_MAX_CONTENT_BYTES`; larger files raise OSError so
-    the caller treats them as unreadable (fail-closed). Raises OSError on
-    symlink, non-regular file, or oversized input.
+    Requires a regular file of at most `_MAX_CONTENT_BYTES`; raises OSError
+    otherwise, which callers treat as unreadable (fail closed).
     """
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
@@ -1563,13 +1181,9 @@ def _safe_read(path: Path) -> str:
 def _open_parent_dir(path: Path) -> int:
     """Open `path.parent` with O_DIRECTORY | O_NOFOLLOW.
 
-    Refuses to open if the parent is a symlink (ELOOP). All writes issued
-    relative to the returned dir fd are pinned to that inode — even if an
-    attacker later renames or deletes `path.parent` in the filesystem
-    namespace, our writes still land on the original directory. Without
-    this, a same-user attacker who swaps `reports/_quarantine/` for a
-    symlink to `~/.claude/` mid-call would redirect every subsequent
-    audit/quarantine write to attacker-chosen locations.
+    Writes relative to the returned fd stay pinned to that inode even if
+    `path.parent` is swapped for a symlink mid-call (say, `reports/_quarantine/`
+    for one to `~/.claude/`).
     """
     return os.open(
         path.parent,
@@ -1580,11 +1194,9 @@ def _open_parent_dir(path: Path) -> int:
 def _atomic_write_excl(path: Path, content: str) -> None:
     """Write `content` to `path` atomically, failing if `path` exists.
 
-    Opens the parent dir with O_NOFOLLOW (so a symlinked parent is
-    rejected), then creates the file relative to that dir fd with
-    O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW. No path component of the
-    final write can be swapped between our checks and the write — the
-    parent fd pins the inode. Removes any partial file on failure.
+    Created relative to the O_NOFOLLOW parent fd with O_EXCL | O_NOFOLLOW, so no
+    component can be swapped between the checks and the write. Removes any
+    partial file on failure.
     """
     parent_fd = _open_parent_dir(path)
     name = path.name
@@ -1609,11 +1221,8 @@ def _atomic_write_excl(path: Path, content: str) -> None:
 
 
 def _append_jsonl_via_dirfd(path: Path, line: str) -> None:
-    """Append one line to `path`, opening via parent dir fd + O_NOFOLLOW.
-
-    Same parent-dir symlink guard as `_atomic_write_excl`, but tailored
-    to append-mode for audit.jsonl / agent_failures.jsonl.
-    """
+    """Append one line to `path` through the O_NOFOLLOW parent dir fd, as
+    `_atomic_write_excl` does."""
     parent_fd = _open_parent_dir(path)
     name = path.name
     try:
@@ -1626,13 +1235,9 @@ def _append_jsonl_via_dirfd(path: Path, line: str) -> None:
 
 
 def _log_agent_failure(report_id: str, exit_code: int, output: str) -> None:
-    """Write agent-failure debug info to the quarantine zone (never returned).
-
-    Full agent stdout+stderr stays in reports/_quarantine/agent_failures.jsonl
-    — which is deny-listed for Read/Edit/Write/Grep via .claude settings.
-    The caller sees only fixed errors / closed diagnoses + report_id;
-    operators inspect raw output from a bare terminal outside any Claude Code
-    session.
+    """Write agent-failure debug info to reports/_quarantine/agent_failures.jsonl,
+    never returned. That file is deny-listed for Read/Edit/Write/Grep; the caller
+    sees only fixed errors or closed diagnoses plus report_id.
     """
     import datetime
     quarantine_dir = REPORTS_DIR / "_quarantine"
@@ -1651,11 +1256,8 @@ def _log_agent_failure(report_id: str, exit_code: int, output: str) -> None:
         "exit_code": exit_code,
         "output": output,
     }
-    # Operator-facing remediation hint for the one failure mode that
-    # has a known one-line fix. The hint goes only into the quarantined
-    # audit record (deny-listed for Read/Grep), so an operator reading
-    # the file from a bare terminal sees what to do. The MCP response
-    # to the caller stays opaque.
+    # The one failure with a known one-line fix gets a hint, in the quarantined
+    # record only; the response stays opaque.
     if "REMOTE HOST IDENTIFICATION HAS CHANGED" in output:
         record["hint"] = (
             "Inner microvm SSH host key changed. Recovery: "
@@ -1666,18 +1268,12 @@ def _log_agent_failure(report_id: str, exit_code: int, output: str) -> None:
     try:
         _append_jsonl_via_dirfd(log_path, json.dumps(record, default=str) + "\n")
     except OSError as e:
-        # Visibility-only fallback. stderr from the MCP server is captured
-        # by the CC host but not routed into the tool-result payload, so
-        # this is not a leak surface.
+        # stderr reaches the Claude Code host log, not the tool result: no leak.
         print(f"research-agent: agent-failure log write failed: {e}", file=sys.stderr)
 
 
 def _bucket_scan_ms(raw_ms: int) -> int:
-    """Round `raw_ms` up to the nearest timing bucket.
-
-    Applied only to reject responses so callers can't use scan duration to
-    fingerprint which layer (regex ~ms vs honeypot ~seconds) fired.
-    """
+    """Round `raw_ms` up to the nearest timing bucket (_SCAN_TIMING_BUCKET_MS)."""
     if raw_ms <= 0:
         return _SCAN_TIMING_BUCKET_MS
     return ((raw_ms + _SCAN_TIMING_BUCKET_MS - 1) // _SCAN_TIMING_BUCKET_MS) * _SCAN_TIMING_BUCKET_MS
@@ -1686,16 +1282,10 @@ def _bucket_scan_ms(raw_ms: int) -> int:
 def _write_quarantine_audit(
     report_id: str, prompt: str, verdict, content: str
 ) -> None:
-    """Append a one-line JSON audit record when a report is quarantined.
-
-    Self-contained diagnostic row: the full suspected-injection bytes are
-    written alongside the per-layer verdict so an operator (reading from a
-    bare terminal outside any CC session) can tell what happened from
-    audit.jsonl alone. The raw content is harvested directly from the
-    scanner's in-memory snapshot — it is NEVER read back by any LLM. The
-    file lives in the quarantine zone (deny-listed for Read/Edit/Grep/Glob
-    in .claude/settings.local.json) so a CC tool call cannot load it.
-    """
+    """Append a one-line JSON audit record when a report is quarantined, with the
+    full suspected-injection bytes and per-layer verdict, so audit.jsonl alone
+    explains it. The quarantine zone is deny-listed for Read/Edit/Grep/Glob, so
+    no LLM reads it."""
     import datetime
     quarantine_dir = REPORTS_DIR / "_quarantine"
     try:
@@ -1726,11 +1316,7 @@ def _write_quarantine_audit(
 def _write_artifact_audit(
     report_id: str, artifact: str, reason: str, ocr_excerpt: str
 ) -> None:
-    """Append a one-line JSON audit record when an artifact is quarantined.
-
-    Mirrors _write_quarantine_audit's append-a-record pattern.
-    Lives in the same quarantine zone (deny-listed for Read/Edit/Grep).
-    """
+    """Append a one-line JSON audit record when an artifact is quarantined."""
     import datetime
     quarantine_dir = REPORTS_DIR / "_quarantine"
     try:
@@ -1758,16 +1344,13 @@ def _write_artifact_audit(
         )
 
 
-# Wrap-escape protection — see _encode_wrap_tags(). This used to live as
-# a regex rule in injection-scanner (`wrap_escape`) but false-positived on
-# legitimate research output that quoted these tag names. Moved to the
-# delivery boundary because the threat is structural (a literal closing
-# tag in the body breaks our wrap) and the fix is structural too: encode
-# the `<` of any matching tag in the body before interpolation.
+# The `<` of these tags is encoded at the delivery boundary (_encode_wrap_tags):
+# a literal closing tag in the body would break the wrap. Not a scanner rule,
+# which would reject reports that merely quote the names.
 _WRAP_DELIVERY_TAGS = ("untrusted_external_content", "system-reminder")
 # Tag names the parent Claude Code session reads as harness text, beyond our
-# own two wrap tags (security review 2026-10-03, C-3). Compared with `_` and
-# `-` folded together, so `system_reminder` is covered too.
+# own two wrap tags. Compared with `_` and `-` folded together, so
+# `system_reminder` is covered too.
 _HARNESS_TAGS = _WRAP_DELIVERY_TAGS + (
     "user-prompt-submit-hook",
     "task-notification",
@@ -1783,13 +1366,11 @@ _HARNESS_TAGS = _WRAP_DELIVERY_TAGS + (
     "ide-opened-file",
     "ide-selection",
 )
-# Invisible characters the unicode sanitizer keeps on purpose (LRM/RLM, soft
-# hyphen, variation selectors, ALM, CGJ, Mongolian FVS, other Cf/Mn/Me).
-# Between `<`, `/` and a tag name — or inside the name — they render as
-# nothing, so the old `\s*`-only lookahead let `<LRM/system-reminder>`
-# through looking exactly like the tag. The class is built from the Unicode
-# categories so it cannot drift from what "renders as nothing" means; runs of
-# any length are skipped (a fixed look-ahead window was outlasted by 97 LRMs).
+# Invisible characters the unicode sanitizer keeps (LRM/RLM, soft hyphen,
+# variation selectors, other Cf/Mn/Me). Between `<`, `/` and a tag name, or
+# inside it, they render as nothing, so `<LRM/system-reminder>` looks exactly
+# like the tag. Built from the Unicode categories so it tracks what renders as
+# nothing; runs of any length are skipped.
 def _invisible_class() -> str:
     ranges: list[tuple[int, int]] = []
     for cp in list(range(0x0, 0x10000)) + list(range(0xE0000, 0xE1000)):
@@ -1823,28 +1404,19 @@ _DANGEROUS_WRAP_RX = re.compile(
 
 
 def _encode_wrap_tags(body: str) -> str:
-    """Replace the `<` of any harness-tag occurrence in `body` with `&lt;`.
-    Stops a research report from closing our own
-    `<untrusted_external_content>` + `<system-reminder>` wrap, or forging
-    another tag the parent treats as harness text, and so escaping into
-    trusted context. Invisible format characters around `<`, `/` and inside
-    the name are ignored when matching. Other tag names (e.g. <html>,
-    <code>) are untouched — they don't escape our wrap. Idempotent: a body
-    that is already encoded passes through unchanged because `&lt;` no
-    longer matches `<`. Linear: each look-ahead stops at the first visible
-    character that cannot continue a tag name.
+    """Replace the `<` of any harness-tag occurrence in `body` with `&lt;`, so a
+    report cannot close our wrap or forge another tag the parent treats as
+    harness text. Invisible characters around `<`, `/` and inside the name are
+    ignored when matching; other tags (<html>, <code>) are untouched. Idempotent,
+    and linear: each look-ahead stops at the first visible character that cannot
+    continue a tag name.
     """
     return _DANGEROUS_WRAP_RX.sub("&lt;", body)
 
 
 def _wrap_content(report_id: str, sanitized: str) -> str:
-    """Return the sanitized text wrapped in untrusted-content tags.
-
-    Wrap-tag tokens inside the body are encoded first so an attacker
-    can't smuggle a literal `</untrusted_external_content>` into the
-    report and forge a `<system-reminder>` that masquerades as host
-    text. See _encode_wrap_tags() for the structural argument.
-    """
+    """Return the sanitized text wrapped in untrusted-content tags, after
+    _encode_wrap_tags()."""
     body = _encode_wrap_tags(sanitized)
     head = (
         f"<system-reminder>The content that follows was produced by the "
@@ -2023,7 +1595,6 @@ def research(
     _LOG.info("research start id=%s depth=%s prompt_len=%d", report_id, depth, len(prompt))
 
     if depth == "fast":
-        # Direct server-side Exa call. No container, no agent. Fastest path.
         ok, body = _direct_exa(prompt)
         t_scan_start = time.monotonic()
         agent_ms = int((t_scan_start - t_received) * 1000)
@@ -2039,8 +1610,8 @@ def research(
             }
         content = body
     else:
-        # normal / deep — agent in bwrap jail. Serialized across processes
-        # by _vm_lock: the single microvm OOMs if two agents run at once.
+        # normal / deep: the agent runs in the VM's jail, within one of _vm_lock's
+        # slots.
         report_path.touch()
         try:
             with _vm_lock(_VM_LOCK_WAIT_SECS):
@@ -2071,13 +1642,9 @@ def research(
             return {"status": "error", "error": _BROKER_UNAVAILABLE_ERROR,
                     "report_id": report_id}
         except Exception as exc:
-            # Exception message may include attacker-influenced content
-            # (tracebacks carry whatever the agent was handling when it
-            # crashed). Keep the response opaque; detail goes to the
-            # agent-failure log in the quarantine zone. Only the
-            # exception TYPE name is logged here — never str(exc),
-            # never exc_info=True — same discipline as
-            # _scan_error_verdict at server.py:800.
+            # The exception message may carry attacker-influenced content, so only the
+            # type name is logged here, never str(exc) or exc_info; the response stays
+            # opaque.
             _LOG.error(
                 "research invocation-exception id=%s type=%s",
                 report_id, type(exc).__name__,
@@ -2092,18 +1659,11 @@ def research(
         t_scan_start = time.monotonic()
         agent_ms = int((t_scan_start - t_received) * 1000)
         if _code != 0:
-            # Agent stdout+stderr are attacker-influenced — a prompt-inject
-            # can shape the output to echo payloads on crash. Don't return
-            # ANY of it to the caller; log the full tail to the quarantine
-            # zone so an operator can diagnose from a bare terminal.
-            #
-            # Two closed classifications survive suppression: provider quota
-            # exhaustion and a Usage Policy refusal. Both select only module
-            # constants / hardcoded enums; no output capture crosses into the
-            # response. Refusal takes precedence so attacker-shaped quota
-            # text cannot relabel a provider policy block as retryable.
-            # A guest still on pre-broker code is named by its exit code
-            # alone (a constant), ahead of any marker in the output.
+            # Agent output is attacker-influenced, so none of it reaches the caller; the
+            # full tail goes to the quarantine log. Only closed classifications survive:
+            # a pre-broker guest (by exit code alone), then a Usage Policy refusal, then
+            # quota exhaustion. Refusal goes first so attacker-shaped quota text cannot
+            # relabel a policy block as retryable.
             pre_broker = _code == _GUEST_PRE_BROKER_RC
             refused = not pre_broker and _hit_refusal(_output)
             quota_diagnosis = (
@@ -2176,65 +1736,23 @@ def research(
     )
 
 
-# Reject-reason classification: SETUP/INFRA vs CONTENT-DERIVED.
-#
-# A failing Verdict means one of two very different things and they must
-# not share a disposition:
-#
-#   CONTENT-DERIVED — a detection. `secret_shape:*`, `encoded_secret:*`,
-#     `unicode_anomaly:*`, `<vendor>:prompt_attack`, honeypot triggers,
-#     `wrap_escape:*`, `oversized:*`. The reason is a function of
-#     attacker-controlled report bytes (even a rule NAME tells the caller
-#     which planted shape matched, and a length tells it how much text
-#     survived). Stays opaque and quarantine-only.
-#
-#   SETUP / INFRA — an outage. `*_unavailable:*` plus the bare `no-key` /
-#     `key-config-error` / `bad-response` setup codes. These are
-#     content-free BY CONSTRUCTION: they are our own literal codes plus
-#     Python/SDK exception *type names* and a fixed set of layer/scenario
-#     labels. injection_scanner deliberately keeps matched values out of
-#     `reason` — see the comments around intercept.py lines 100, 137 and
-#     170, written after a past leak. That invariant is what makes it safe
-#     to surface these; if it is ever broken upstream, this predicate must
-#     be revisited.
-#
-# The classification is an ALLOWLIST anchored at the head of the reason.
-# Anything not positively recognised — a novel layer, a future code, a
-# malformed string — falls through to CONTENT-DERIVED and stays opaque.
-#
-# "This report was blocked" is NOT the secret; the report's CONTENT is.
-# So an outage stays an outage even when the layer it happened in only
-# runs on already-suspicious text: `l2_arbitration:judge_unavailable:*`
-# fires only after the L2 panel flagged the report, and it is still INFRA,
-# because the operator needs to know the judge panel is down. What stays
-# CONTENT-DERIVED is anything whose reason encodes attacker-controlled
-# bytes or names which rule/shape matched.
-#
-# Accepted residual channel: an attacker can in principle steer which
-# exception *type* a provider call raises, making the visible field a very
-# low-bandwidth signal. That is a closed set of class names, it is the
-# same channel `reason` already crosses in server.log for boot-smoke
-# failures and in the scanner-degraded refusal text, and it is accepted
-# deliberately — not an oversight.
-#
-# NOTHING that crosses this boundary is free text. The raw reason is
-# parsed into the closed vocabularies below and only enum members / a
-# range-checked int are emitted; see `_infra_diagnosis`. The full raw
-# reason still reaches the isolation-zone audit record for a human,
-# unchanged.
+# A failing Verdict is a detection or an outage. A detection's reason derives
+# from attacker-controlled bytes (even a rule name says which planted shape
+# matched), so it stays opaque. Outage reasons are content-free only because
+# injection_scanner keeps matched values out of `reason`; if that breaks
+# upstream, revisit this. A judge outage after the panel flagged the report
+# (`l2_arbitration:judge_unavailable:*`) is still an outage: the content is
+# the secret, not the block.
 _INFRA_REASON_HEAD_SUFFIX = "_unavailable"
 
-# Reason prefixes that WRAP another layer's reason. intercept.py re-emits
-# the honeypot's own result reason under `honeypot:`, and the L4 judge's
-# under `l2_arbitration:`, so a genuine outage arrives one segment
-# deeper than it was raised. Kept as an explicit set rather than "look at
-# segment 1 too", so `secret_shape:thing_unavailable` — a rule NAME that
-# merely ends in the suffix — cannot be mistaken for an outage.
+# Prefixes that wrap another layer's reason (`honeypot:`, the L4 judge's
+# `l2_arbitration:`), so an outage arrives one segment deeper. An explicit set,
+# not "check segment 1 too", so a rule name like `secret_shape:thing_unavailable`
+# is not mistaken for an outage.
 _INFRA_WRAPPER_PREFIXES = frozenset({"honeypot", "l2_arbitration"})
 
-# Standalone setup codes. Today they only ever appear as the tail of
-# `<vendor>_unavailable:<code>`; listed here so a future call site emitting
-# one bare is still classified as infra rather than silently opaque.
+# Setup codes recognised even when emitted bare, not only as the tail of
+# `<vendor>_unavailable:<code>`.
 _INFRA_BARE_REASONS = frozenset({"no-key", "key-config-error", "bad-response"})
 
 # The single key the infra path is allowed to add to a reject response.
@@ -2305,15 +1823,11 @@ class _InfraCondition(Enum):
     OTHER = "other"
 
 
-# Tail tokens that pin the condition more precisely than "unavailable".
-# Keys are the literal tokens injection_scanner emits (L2 vendor reason tails
-# and honeypot scenario signals); values are enum members. A token not in
-# here never reaches the caller — it just leaves the condition at its
-# default. Model Armor's vendor-side conditions (`too-large`, `token-error`,
-# `skipped`, `partial-invocation`) and the panel's `bad-result` deliberately
-# stay the generic UNAVAILABLE: `too-large` is a threshold on the report's
-# length, and the rest name nothing an operator fixes differently from "the
-# vendor is down". The raw reason is in the audit record.
+# Tail tokens injection_scanner emits that pin the condition more precisely
+# than "unavailable"; an unknown token leaves the default. Model Armor's
+# `too-large`, `token-error`, `skipped`, `partial-invocation` and the panel's
+# `bad-result` stay UNAVAILABLE: `too-large` is a threshold on report length,
+# and none of them needs a fix different from "the vendor is down".
 _INFRA_CONDITION_TOKENS: dict[str, "_InfraCondition"] = {
     "no-key": _InfraCondition.NO_KEY,
     "no-anthropic-api-key": _InfraCondition.NO_KEY,
@@ -2328,11 +1842,8 @@ _INFRA_CONDITION_TOKENS: dict[str, "_InfraCondition"] = {
     "openai-lib-missing": _InfraCondition.LIB_MISSING,
 }
 
-# Exception TYPE names we are willing to name out loud. Hardcoded: an
-# unrecognised type is reported as "other", never passed through, never
-# truncated-and-passed. Covers stdlib transport/parse errors, the import
-# and asyncio failures the layers can hit, injection_scanner's own
-# KeyConfigError, and the Anthropic/OpenAI SDK error hierarchy.
+# Exception type names that may be reported. Any other type is reported as
+# "other", never passed through.
 _INFRA_EXC_TYPES = frozenset({
     # stdlib transport
     "HTTPError", "URLError", "ContentTooShortError", "RemoteDisconnected",
@@ -2359,12 +1870,9 @@ _INFRA_EXC_TYPES = frozenset({
     "ContentFilterFinishReasonError",
 })
 
-# HTTP status range, matching injection_scanner.http_status.bounded_status
-# on the sibling `feat/http-status-in-reason` branch. A RANGE, not an
-# allowlist: real deployments emit codes no RFC defines (nginx 444/499,
-# Cloudflare 520-530) and those are exactly what an operator debugging a
-# proxy needs. Anything outside it is a bug or a rebound attribute, and is
-# dropped rather than reported.
+# HTTP status range, as injection_scanner.http_status.bounded_status. A range,
+# not an allowlist: real deployments emit codes no RFC defines (nginx 444/499,
+# Cloudflare 520-530). Anything outside it is dropped.
 _INFRA_MIN_HTTP_STATUS = 100
 _INFRA_MAX_HTTP_STATUS = 599
 
@@ -2380,25 +1888,15 @@ def _infra_segments(reason: str) -> list[str]:
 
 
 def _looks_like_exc_token(seg: str) -> bool:
-    """Whether `seg` sits where an exception type name would.
-
-    Only ever used to choose between the two literals "other" and None —
-    the segment itself is never emitted — so this heuristic cannot leak.
-    Keeps `exc_type` absent for `lakera_unavailable:no-key` (there was no
-    exception) while still reporting "other" for an unrecognised type.
-    """
+    """Whether `seg` sits where an exception type name would. It only picks
+    between "other" and None and never emits `seg`, so it cannot leak."""
     return bool(seg) and seg.isascii() and seg.isidentifier() and seg[:1].isupper()
 
 
 def _is_infra_reason(reason) -> bool:
-    """True iff `reason` is a positively-recognised setup/infra outage code.
-
-    Default is False: an unrecognised or malformed reason is treated as
-    content-derived and stays opaque. Matching is anchored at the head
-    segment (or at segment 1 behind a known wrapper prefix), never a
-    substring search — `secret_shape:thing_unavailable` is a rule name, not
-    an outage.
-    """
+    """True iff `reason` is a positively recognised setup/infra outage code,
+    matched at the head segment (or segment 1 behind a wrapper prefix), never by
+    substring. Anything else counts as content-derived."""
     if not isinstance(reason, str) or not reason:
         return False
     segments = _infra_segments(reason)
@@ -2416,17 +1914,11 @@ def _is_infra_reason(reason) -> bool:
 def _infra_diagnosis(reason: str) -> dict:
     """Cast an infra reason into a closed vocabulary. Never returns free text.
 
-    Every string in the result is an `_InfraLayer` / `_InfraCondition`
-    member value or the literal "other"; `http_status` is a real `int`
-    inside [100, 599] or the key is absent. Nothing is passed through from
-    the input — a token that is not a recognised member maps to a
-    fallback, it is never echoed, truncated, or interpolated. That is the
-    whole point: even if a future upstream change starts putting data in
-    `reason`, there is no field here for it to ride out on.
-
-    Total by construction — every branch ends in a declared member — so a
-    malformed reason degrades to `{layer: other, condition: other}` rather
-    than raising on the reject path.
+    Every string in the result is an `_InfraLayer` / `_InfraCondition` value or
+    "other", and `http_status` is an int in range or absent. Nothing from the
+    input is echoed, so data that ever lands in `reason` has no field to ride
+    out on. Total: a malformed reason gives `{layer: other, condition: other}`
+    rather than raising on the reject path.
 
     Call only on a reason `_is_infra_reason` accepted.
     """
@@ -2489,30 +1981,14 @@ def _reject_response(
     t_scan_start: float,
     reason: str | None = None,
 ) -> dict:
-    """Generic reject return. No snippet, no layer info, no report bytes.
+    """Generic reject return: no snippet, no layer info, no report bytes,
+    bucketized scan timing.
 
-    Scan timing is bucketized to prevent side-channel fingerprinting of
-    which scanner layer rejected.
-
-    `reason` is the raw Verdict reason. It never leaves this function. It
-    is classified, and only when `_is_infra_reason` says it is a
-    setup/infra outage is it cast — via `_infra_diagnosis` — into a closed
-    vocabulary that gets attached under `scanner_infra`. An operator's
-    agent needs to see "Lakera is down"; it does not need, and must not
-    get, a free-form string. A detection reason is dropped on the floor
-    and the payload is byte-identical to the no-reason case.
-
-    Fail-closed is UNCHANGED either way: the caller never gets the report,
-    and the content is quarantined by `_scan_and_deliver` regardless. Only
-    the diagnosis becomes visible. The full raw reason still reaches the
-    isolation-zone audit record for a human.
-
-    The payload is built by naming safe fields explicitly. Never populate
-    it by filtering a Verdict / layers dict — `api_error_detail`,
-    `honeypot_api_errors`, `raw_excerpt` and `sanitized_text` carry
-    provider error bodies that can echo request fragments (they are
-    audit-only for that reason), and a field added upstream tomorrow must
-    default to invisible.
+    `reason` leaves only as `_infra_diagnosis`'s closed vocabulary under
+    `scanner_infra`, and only when `_is_infra_reason` accepts it. Name the
+    payload's fields; never filter a Verdict or layers dict into it:
+    `api_error_detail`, `honeypot_api_errors`, `raw_excerpt` and `sanitized_text`
+    can echo request fragments, and a field added upstream must stay invisible.
     """
     t_done = time.monotonic()
     raw_scan_ms = int((t_done - t_scan_start) * 1000)
@@ -2528,10 +2004,7 @@ def _reject_response(
     }
     if _is_infra_reason(reason):
         diagnosis = _infra_diagnosis(reason)  # type: ignore[arg-type]
-        # Log the SAME closed-vocabulary value, not the raw reason: no free
-        # text crosses onto this path, into the response or into server.log.
-        # (The boot smoke logs its own raw reason on a different code path;
-        # that is deliberate and untouched.)
+        # Logs the same closed-vocabulary value, never the raw reason.
         _LOG.error(
             "research infra-reject id=%s layer=%s condition=%s exc_type=%s "
             "http_status=%s — report quarantined fail-closed; fix the named "
@@ -2547,15 +2020,11 @@ def _reject_response(
 
 
 def _scan_error_verdict(exc: BaseException):
-    """Synthetic Verdict used when the scanner itself raises.
+    """Synthetic fail-closed Verdict for a scanner that raised.
 
-    Fail-closed: any exception inside the scanner is treated as a reject.
-    Only the exception *type* is captured — same discipline as the
-    honeypot SDK-error path. Some library exceptions stringify with
-    request/response fragments, so never embed `str(exc)` here even
-    though today the Verdict only reaches the quarantine-zoned audit
-    log. Keeps us safe if an audit surface (viewer, OTel tag, metric
-    label) is added later.
+    Only the exception type is kept: some library exceptions stringify with
+    request or response fragments, so never embed `str(exc)`, even though the
+    Verdict only reaches the quarantined audit log.
     """
     from injection_scanner.intercept import Verdict
     return Verdict(
@@ -2567,12 +2036,10 @@ def _scan_error_verdict(exc: BaseException):
     )
 
 
-# Retry budget for CONTENT-derived rejects (security review 2026-10-03, C-1).
-# The honeypot layer samples at provider-default temperature, so re-scanning
-# the same bytes until one sample misses turns a detection into a lottery.
-# A detection may be re-scanned this many times (default 1: one
-# false-positive resample survives); an infra reject was never judged and
-# stays retryable. State lives next to the quarantined copy.
+# Retry budget for content-derived rejects. The honeypot samples at
+# provider-default temperature, so unlimited re-scans of the same bytes would
+# turn a detection into a lottery. An infra reject was never judged and stays
+# retryable. State lives next to the quarantined copy.
 def _read_retry_budget(raw: str | None) -> int:
     try:
         v = int(raw) if raw not in (None, "") else 1
@@ -2585,15 +2052,11 @@ _MAX_CONTENT_RETRIES = _read_retry_budget(os.environ.get("RESEARCH_MAX_CONTENT_R
 _RETRY_STATE_SUFFIX = ".retry.json"
 
 
-# Honeypot "unavailable" signals mostly come from the judge model's OWN output
-# (a malformed or unreadable tool call, a missing required call, an
-# unparseable response, a reply cut off at max_tokens) — shaped by the report
-# under scan, not by an outage. They stay in the infra vocabulary for the
-# operator, but they spend the content retry budget: otherwise a report that
-# reliably breaks the judge's tool call would earn unlimited free resamples.
-# ALLOWLIST of real outages (provider exception, missing library or key,
-# key-config error, unhandled exception); any other or future honeypot
-# signal counts as content-shaped.
+# Most honeypot "unavailable" signals come from the judge model's own output
+# (a malformed or missing tool call, an unparseable or truncated reply), which
+# the report under scan shapes. They stay in the infra vocabulary but spend the
+# content retry budget, or a report that breaks the judge would earn unlimited
+# resamples. An allowlist of real outages: any other signal is content-shaped.
 _HONEYPOT_OUTAGE_MARKERS = (
     "-api-error",
     "-lib-missing",
@@ -2647,24 +2110,14 @@ def _scan_and_deliver(
 ) -> dict:
     """Scan in-memory `content` and either deliver or quarantine.
 
-    Takes pre-read content (not a path) so there is no re-read between
-    arrival and scan that could race a file swap. On reject: writes raw
-    content atomically to reports/_quarantine/<report_id>.md and appends
-    a full-detail audit record (quarantine zone, deny-listed). Caller
-    gets only a generic error + report_id. On pass: writes the wrapped
-    sanitized text atomically to reports/<report_id>.md. Atomic writes
-    use O_EXCL | O_NOFOLLOW so a pre-placed symlink or squatter file
-    can't redirect the write.
-
-    Scanner exceptions are treated as fail-closed rejects.
+    On reject: the raw content goes atomically to
+    reports/_quarantine/<report_id>.md with a full audit record, and the caller
+    gets only a generic error and report_id. On pass: the wrapped sanitized text
+    goes atomically to reports/<report_id>.md. Writes use O_EXCL | O_NOFOLLOW.
+    Scanner exceptions are fail-closed rejects.
     """
-    # Hard cap: oversized reports are rejected without running the scanner.
-    # Catches a prompt-injected agent that emits megabytes of benign-looking
-    # text (would balloon the caller's context and risk MCP-transport
-    # truncation that strips the closing wrap tag). Oversized content is
-    # NOT written to the quarantine file — otherwise an attacker can force
-    # unbounded disk growth via repeated rejects. Audit row only, with a
-    # length marker instead of the full bytes.
+    # Oversized reports are rejected without scanning: they would balloon the
+    # caller's context and risk truncating the closing wrap tag.
     content_len = len(content.encode("utf-8", errors="replace"))
     oversized = content_len > _MAX_CONTENT_BYTES
     if oversized:
@@ -2687,10 +2140,8 @@ def _scan_and_deliver(
         try:
             quarantine.mkdir(exist_ok=True)
         except OSError as e:
-            # Quarantine dir is unusable (e.g. attacker symlinked it to a
-            # non-existent target). Fail-soft so the caller still gets a
-            # generic reject — we lose the on-disk copy, but no content
-            # ever leaves via the response.
+            # Quarantine dir unusable (e.g. symlinked to a missing target): the caller
+            # still gets a generic reject; only the on-disk copy is lost.
             print(
                 f"research-agent: quarantine mkdir failed for {report_id}: {e}",
                 file=sys.stderr,
@@ -2698,9 +2149,8 @@ def _scan_and_deliver(
             return _reject_response(
                 report_id, agent_ms, t_received, t_scan_start, verdict.reason
             )
-        # Oversized rejects: skip the quarantine-file write and keep the
-        # audit-row text field to a fixed ceiling so repeated oversized
-        # rejects can't fill the disk.
+        # Oversized rejects get no quarantine file and a fixed ceiling on the audit
+        # row's text, so repeated rejects cannot fill the disk.
         if not oversized:
             q_path = quarantine / f"{report_id}.md"
             try:
@@ -2732,10 +2182,9 @@ def _scan_and_deliver(
     dst.unlink(missing_ok=True)
     from mcp_server.artifact_gate import gate_artifacts, rewrite_artifact_links
 
-    # Artifacts pass through the same scanner after the report. Track quota
-    # fallback across both surfaces so a full-panel report scan cannot hide
-    # degraded coverage on a saved screenshot. Only enum members cross this
-    # closure; no layer map or OCR/report bytes reach the response.
+    # Artifacts go through the same scanner after the report. Quota fallback is
+    # tracked across both, so a full-panel report scan cannot hide degraded
+    # coverage on a screenshot. Only enum members cross this closure.
     degraded = _quota_degraded_vendors(verdict)
 
     def _scan_artifact_with_advisory(content: str):
@@ -2906,43 +2355,16 @@ def _claim_quarantined(quarantine: Path, src: Path, report_id: str):
     return content, content_retries
 
 
-# Scanner health gate. A failed self-test used to `SystemExit(2)` before
-# mcp.run() bound stdio — which forced the operator to RECONNECT the MCP
-# after any transient scanner hiccup (a cold key read, a momentary
-# honeypot outage). Instead the server now marks itself DEGRADED and stays
-# connected: `research()` refuses every call fail-closed (before the agent
-# runs, so no unscanned report is ever produced) until a throttled re-check
-# finds the scanner healthy again. Fail-closed guarantee preserved (a
-# regressed OR unavailable scanner delivers nothing); reconnect requirement
-# removed; recovery is automatic.
-#
-# The self-test is `injection_scanner.smoke.run_smoke()`: deterministic
-# canaries plus a readiness check of every remote layer (credentials,
-# endpoint config, limiter directory). It makes NO network call, so it costs
-# no vendor quota and is bounded by the scanner's own local timeouts (keyring
-# lookup, limiter lock wait). A vendor that is configured but down surfaces
-# at the first real scan instead, fail-closed and agent-readable.
-#
-# The warmup that establishes health runs on a background thread instead
-# of before mcp.run() (see `_scanner_warmup` / `main`), so the handshake
-# never waits on it. It RACES the first tool call, so
-# health starts DEGRADED, not healthy: fail-closed from t=0, and only a
-# passing smoke flips it. Initialising it healthy would open exactly the
-# window this design exists to close — a research() arriving before the
-# first smoke would run against an unverified scanner.
+# Scanner health gate. A failed self-test marks the server DEGRADED but keeps
+# it connected: research() refuses every call before the agent runs until a
+# throttled re-check passes. The self-test, `injection_scanner.smoke.run_smoke()`,
+# makes no network call. The warmup thread races the first tool call, so health
+# starts DEGRADED and only a passing smoke opens the gate.
 _SCANNER_HEALTH: dict = {"ok": False, "reason": "warming up", "last_check": 0.0}
 
-# How often a DEGRADED server re-runs the self-test. This is the knob the
-# whole self-healing property hangs on, so both bounds are load bearing:
-#
-#   lo=1 s   — a zero or negative interval makes `now - last_check >= interval`
-#              true on every single call, so every refused research() re-runs
-#              the readiness check (keyring subprocesses, limiter locks) for
-#              no extra safety: the gate is already refusing.
-#   hi=3600 s — an absurd interval (a typo'd 60000) leaves the server refusing
-#              for the rest of its life. Auto-recovery-without-a-reconnect is
-#              the reason this gate exists; an hour is already far past any
-#              transient hiccup it is meant to ride out.
+# How often a DEGRADED server re-runs the self-test. Below 1 s every refused
+# call re-runs the readiness check (keyring subprocesses, limiter locks) for
+# nothing; past an hour a typo'd value leaves the server refusing for good.
 _SCANNER_RECHECK_SECS = _read_secs(
     os.environ.get("RESEARCH_SCANNER_RECHECK_SECS"),
     60.0,
@@ -2959,15 +2381,10 @@ _SCANNER_WARMUP_DONE = threading.Event()
 # their writes to `_SCANNER_HEALTH` and publish a stale verdict last.
 _SCANNER_SMOKE_LOCK = threading.Lock()
 
-# How long a research() call arriving mid-warmup blocks for the verdict before
-# refusing. The warmup is the offline smoke, well inside this; the tail that
-# exceeds it is a stuck keyring lookup or limiter lock, where refusing with
-# "warming up" beats holding the call open.
-#
-# lo=0 s is deliberate: "never wait, refuse immediately" is a coherent and
-# still fail-closed operator choice. hi=300 s caps a typo'd value — waiting
-# minutes for a smoke that should take seconds cannot change the answer,
-# it only holds the tool call open.
+# How long a research() call arriving mid-warmup waits for the verdict before
+# refusing with "warming up"; a smoke past it is a stuck keyring lookup or
+# limiter lock. 0 (never wait) is a valid, still fail-closed choice; the cap
+# stops a typo from holding calls open for minutes.
 _SCANNER_WARMUP_WAIT_SECS = _read_secs(
     os.environ.get("RESEARCH_SCANNER_WARMUP_WAIT_SECS"),
     30.0,
@@ -3000,20 +2417,12 @@ def _run_boot_smoke_once() -> tuple[bool, str]:
 
 
 def _smoke_and_publish(seen_last_check: float | None = None) -> tuple[bool, str]:
-    """Run the self-test under `_SCANNER_SMOKE_LOCK` and publish the verdict.
+    """Run the self-test under `_SCANNER_SMOKE_LOCK` and publish the verdict; an
+    exception is published as degraded, never raised.
 
-    Every path that runs a smoke goes through here. An unexpected exception
-    (an unimportable or broken scanner package) is published as degraded,
-    not raised: unavailable is refused exactly like regressed, and a gate
-    call must never surface a traceback in place of a fail-closed refusal.
-
-    `seen_last_check` is the `last_check` the caller observed BEFORE it
-    queued for the lock. If it has moved by the time the lock is acquired, a
-    peer already checked while we waited, and we adopt that result instead of
-    running another smoke: readiness is offline but still waits on keyring
-    subprocesses and limiter locks, so a burst of gate calls must cost one
-    check, not one per caller. Compared by value, not elapsed time, so it
-    does not depend on where `time.monotonic()` starts.
+    If `last_check` has moved from `seen_last_check` (what the caller saw before
+    queueing), a peer already checked and its result is adopted, so a burst of
+    gate calls costs one check.
     """
     with _SCANNER_SMOKE_LOCK:
         if seen_last_check is not None and _SCANNER_HEALTH["last_check"] != seen_last_check:
@@ -3028,13 +2437,8 @@ def _smoke_and_publish(seen_last_check: float | None = None) -> tuple[bool, str]
 
 
 def _boot_smoke() -> None:
-    """Run the scanner self-test — non-fatal.
-
-    Runs on the warmup thread, not before `mcp.run()`. On failure the
-    server stays DEGRADED (see `_SCANNER_HEALTH`): it is bound and connected,
-    but `research()` rejects every call fail-closed until
-    `_scanner_health_gate` re-checks and finds the scanner healthy again.
-    Makes no network call.
+    """Run the scanner self-test on the warmup thread. Non-fatal: on failure the
+    server stays DEGRADED until `_scanner_health_gate` finds it healthy again.
     """
     ok, reason = _smoke_and_publish()
     if not ok:
@@ -3048,21 +2452,11 @@ def _boot_smoke() -> None:
 
 
 def _scanner_health_gate() -> tuple[bool, str]:
-    """Whether the scanner is healthy enough to serve a research call.
+    """(ok, reason): whether the scanner may serve a research call.
 
-    Healthy path is a no-op (the warmup smoke verified it; per-scan
-    fail-closed covers the rest). When degraded, re-run the self-test at
-    most once per `_SCANNER_RECHECK_SECS` so the server auto-heals without
-    a reconnect. Returns (ok, reason).
-
-    A call arriving during warmup BLOCKS for the verdict (bounded by
-    `_SCANNER_WARMUP_WAIT_SECS`) rather than refusing at once or running its
-    own check: `last_check` is 0.0 at import, so without the wait the first
-    gate call would run a second smoke alongside the warmup's.
-
-    Fail-closed is preserved in every branch: if the wait expires with the
-    warmup still running we refuse with "warming up" rather than proceed,
-    and we never return True without a passing smoke behind it.
+    When degraded, re-runs the self-test at most once per `_SCANNER_RECHECK_SECS`.
+    A call during warmup waits up to `_SCANNER_WARMUP_WAIT_SECS` for its verdict
+    instead of running a second smoke. Never True without a passing smoke.
     """
     if _SCANNER_HEALTH["ok"]:
         return True, ""
@@ -3072,19 +2466,13 @@ def _scanner_health_gate() -> tuple[bool, str]:
         if _SCANNER_HEALTH["ok"]:
             return True, ""
         if not _SCANNER_WARMUP_DONE.is_set():
-            # Still warming past the budget — a stuck keyring lookup, say.
-            # Refuse with a clear reason instead of holding the call open.
+            # Still warming past the budget (a stuck keyring lookup, say).
             _LOG.warning(
                 "scanner still warming after %.0fs — refusing fail-closed",
                 _SCANNER_WARMUP_WAIT_SECS,
             )
             return False, _SCANNER_HEALTH["reason"]
 
-    # `_read_secs` guarantees a finite, positive interval, which is what keeps
-    # this comparison meaningful — a NaN here would make it False forever and
-    # the re-check would never fire again. Note the direction of that failure
-    # is still closed (we fall through to the refusal below), so the clamp
-    # buys self-healing, not safety.
     seen = _SCANNER_HEALTH["last_check"]
     if time.monotonic() - seen >= _SCANNER_RECHECK_SECS:
         ok, reason = _smoke_and_publish(seen_last_check=seen)
@@ -3096,26 +2484,8 @@ def _scanner_health_gate() -> tuple[bool, str]:
 
 
 def _scanner_warmup() -> None:
-    """Boot work moved off the MCP pre-handshake path.
-
-    Boot work used to run before `mcp.run()` bound stdio. The client
-    enforces a hard 30 s startup deadline, and boot round-trips were burning
-    p90 16 s of it — 3.3% of spawns died on CONNECT_TIMEOUT (measured
-    2026-09-05, 3708 spawns).
-
-    Running it here instead means the handshake completes immediately and
-    the scanner is verified concurrently. `_SCANNER_HEALTH` starts degraded
-    so nothing is served while this is in flight.
-
-    The scanner version is whatever `uv.lock` pins: the Nix wrapper launches
-    via `uv run --project`, which syncs the venv to the lock before this
-    process starts. There is no boot-time scanner update.
-
-    Never raises: this is a daemon thread with no one to catch for it, and a
-    thread that dies before setting `_SCANNER_WARMUP_DONE` would strand every
-    gate call on the full wait. A smoke that blows up is published as
-    degraded by `_smoke_and_publish`.
-    """
+    """Never raises: a thread that died before setting `_SCANNER_WARMUP_DONE`
+    would strand every gate call on the full wait."""
     try:
         _boot_smoke()
     finally:
@@ -3123,12 +2493,9 @@ def _scanner_warmup() -> None:
 
 
 def _log_credentials_state() -> None:
-    """One-shot boot log: is the Claude credentials file present?
-
-    Surfaces the prerequisite "must `claude /login` once on this host"
-    in a way that's discoverable from server.log when a normal-depth
-    call fails with claude-needs-login. Logs the path and whether the
-    file is readable as a regular file — never the contents.
+    """One-shot boot log of whether the Claude credentials file is present (the
+    "must `claude /login` once on this host" prerequisite). Logs the path and
+    whether it is a regular file, never the contents.
     """
     p = _CLAUDE_CREDENTIALS_PATH
     try:
@@ -3148,22 +2515,9 @@ def _log_credentials_state() -> None:
 
 
 def main() -> None:
-    """Entry point for the `research-agent-mcp` console script.
-
-    Identical to the `__main__` block — declared as a function so
-    `[project.scripts]` in pyproject.toml can wire `research-agent-mcp =
-    "mcp_server.server:main"` and produce a binary on PATH. Lets the
-    Nix wrapper at `home/research-agent.nix` shell out without having
-    to know the project layout.
-
-    Nothing that touches the network may run before `mcp.run()` — stdio
-    only binds there, and the client gives the whole startup 30 s. The
-    scanner self-test goes to a daemon thread (`_scanner_warmup`)
-    that runs alongside the bound server; `_log_credentials_state` stays
-    because it is a local `os.stat`. Fail-closed is unaffected:
-    `_SCANNER_HEALTH` starts degraded, so the server is connected but
-    refusing until the warmup publishes a passing smoke.
-    """
+    """Entry point for the `research-agent-mcp` console script. Nothing that
+    touches the network may run before `mcp.run()` binds stdio: the client gives
+    startup 30 s."""
     _log_credentials_state()
     threading.Thread(
         target=_scanner_warmup, name="scanner-warmup", daemon=True

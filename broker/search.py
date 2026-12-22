@@ -1,4 +1,4 @@
-"""Exa and Tavily search routes (moved out of the in-VM shims)."""
+"""Exa and Tavily search routes."""
 from __future__ import annotations
 
 import json

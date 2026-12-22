@@ -2,9 +2,8 @@
 
 `_dial_agent` registers each attempt on the broker's admin socket, ships the
 run token to the guest (never a third-party key), and deregisters the run
-when the attempt ends, however it ends. No broker means no dial. The admin
-socket here is the fake from tests/conftest.py (`broker_admin`); ssh is
-`subprocess.run`, patched.
+however the attempt ends. No broker means no dial. ssh is a patched
+`subprocess.run`; the admin socket is conftest's `broker_admin` fake.
 """
 from __future__ import annotations
 
@@ -123,8 +122,6 @@ def test_prompt_urls_are_fitted_to_one_registration():
     assert len(json.dumps(body).encode()) <= broker_config.MAX_ADMIN_BODY_BYTES
 
 
-# --- research(): the caller learns why, in a closed vocabulary ----------------
-
 @pytest.fixture
 def research_env(tmp_path, monkeypatch):
     monkeypatch.setattr(server, "_VM_LOCK_PATH", tmp_path / "agent.lock")
@@ -150,8 +147,6 @@ def test_research_on_a_pre_broker_guest_names_the_fix(research_env, monkeypatch)
     assert out["error"] == server._GUEST_PRE_BROKER_ERROR
     assert "restart microvm@research-agent" in out["error"]
 
-
-# --- the guest script, run for real against a stand-in run-agent.sh -----------
 
 _FAKE_RUN_AGENT = """#!/usr/bin/env bash
 printf '%s\\n' "$1" "$CLAUDE_CODE_OAUTH_TOKEN" "$CODEX_AUTH_JSON" "$RESEARCH_BROKER_TOKEN" > "$OUT"

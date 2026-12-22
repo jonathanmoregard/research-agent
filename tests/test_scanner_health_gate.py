@@ -13,42 +13,25 @@ import mcp_server.server as server
 
 def _reset_health():
     server._SCANNER_HEALTH.update(ok=True, reason="", last_check=0.0)
-    # These cases are all about steady-state behaviour, after the background
-    # warmup has resolved. Without this the gate would (correctly) sit on
-    # _SCANNER_WARMUP_WAIT_SECS waiting for a warmup that never runs here.
-    # Warmup-window behaviour is covered by tests/test_lazy_boot_warmup.py.
+    # Steady-state cases, after warmup has resolved; otherwise the gate would wait
+    # out _SCANNER_WARMUP_WAIT_SECS. Warmup is covered by tests/test_lazy_boot_warmup.py.
     server._SCANNER_WARMUP_DONE.set()
 
 
 @pytest.fixture(autouse=True)
 def _restore_module_state():
-    """Leave the module settled, healthy and warmup-finished so no case here
-    can contaminate a later test that calls research() without its own reset.
-
-    `test_gate_throttles_recheck` in particular used to exit leaving
-    _SCANNER_HEALTH degraded with a fresh last_check, which refuses every
-    later research() that does not reset for itself — order-dependent
-    contamination that only shows up when the suite is resharded.
-
-    Same fixture as tests/test_lazy_boot_warmup.py — these two files are the
-    only ones that mutate the live scanner-health globals, and they must
-    restore identically or the order they happen to run in becomes load
-    bearing.
-    """
+    """Leave the module healthy and warmup-finished. tests/test_lazy_boot_warmup.py
+    has the same fixture; both must restore identically."""
     yield
     server._SCANNER_HEALTH.update(ok=True, reason="", last_check=0.0)
     server._SCANNER_WARMUP_DONE.set()
 
 
 def _stale_last_check() -> float:
-    """A monotonic timestamp old enough that any admissible recheck interval
-    has already elapsed.
+    """A monotonic timestamp old enough that any recheck interval has elapsed.
 
-    Not 0.0: `time.monotonic()` is CLOCK_MONOTONIC, which on Linux counts
-    from boot. On a fresh CI microVM or container 0.0 is roughly *now*, so
-    `now - 0.0 >= _SCANNER_RECHECK_SECS` is False and the throttle is not
-    bypassed at all — the probe never runs and the test fails for a reason
-    that has nothing to do with the gate.
+    Not 0.0: CLOCK_MONOTONIC counts from boot, so on a fresh CI VM 0.0 is
+    roughly now and the throttle would not be bypassed.
     """
     return time.monotonic() - 86_400.0
 
@@ -56,7 +39,7 @@ def _stale_last_check() -> float:
 def test_boot_smoke_failure_is_non_fatal(monkeypatch):
     _reset_health()
     monkeypatch.setattr(server, "_run_boot_smoke_once", lambda: (False, "lakera_unavailable:no-key"))
-    # Must NOT raise SystemExit — the old behavior forced an MCP reconnect.
+    # Must not raise SystemExit, which would force an MCP reconnect.
     server._boot_smoke()
     assert server._SCANNER_HEALTH["ok"] is False
     assert server._SCANNER_HEALTH["reason"] == "lakera_unavailable:no-key"
@@ -110,13 +93,9 @@ def test_healthy_gate_is_noop(monkeypatch):
     assert ok is True and reason == ""
 
 
-# --- tolerant parsing of the seconds knobs -----------------------------------
-#
-# These are parsed at module scope, before stdio is bound, so a bare float()
-# turns an operator typo into a server that dies during the MCP handshake.
-# Worse, float() accepts "nan": every comparison against NaN is False, so
-# `now - last_check >= nan` never fires and a degraded server silently stops
-# self-healing. Mirrors tests/test_vm_lock.py::test_read_slots_parsing.
+# These knobs are parsed at import, before stdio is bound: a malformed value
+# must not kill the MCP handshake, and `nan` must not stop the recheck from
+# ever firing. Mirrors tests/test_vm_lock.py::test_read_slots_parsing.
 
 
 @pytest.mark.parametrize(
@@ -152,8 +131,8 @@ def test_scanner_seconds_knobs_are_finite_and_usable():
 
 
 def test_a_nan_recheck_interval_cannot_wedge_the_gate(monkeypatch):
-    """Belt and braces on the clamp: even if a NaN reached the interval, the
-    gate must refuse rather than return healthy."""
+    """Even if a NaN reached the interval, the gate must refuse rather than
+    return healthy."""
     _reset_health()
     server._SCANNER_HEALTH.update(
         ok=False, reason="degraded", last_check=_stale_last_check()

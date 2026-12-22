@@ -104,7 +104,7 @@ def test_normalize_is_a_fixed_point():
 
 
 def test_a_stray_percent_cannot_complete_an_escape():
-    # `%%341`: decoding %34 to `4` used to leave `%41`, which a second pass
+    # `%%341`: decoding %34 to `4` must not leave `%41` for a second pass to
     # read as `A`. A `%` that starts no valid escape is a literal `%25`.
     assert normalize("https://h.example/%%341") == "https://h.example/%2541"
     assert normalize("https://h.example/a%zz?q=5%") == "https://h.example/a%25zz?q=5%25"
@@ -231,8 +231,6 @@ def test_ledger_counts_and_caps():
     added = ledger.add_text(" ".join(f"https://h.example/{i}" for i in range(5000)))
     assert added == 2000
 
-
-# --- amendments (docs/egress-broker.md §3.2, §3.3, §3.5, §3.6, §3.7, §2.3) ---
 
 import json  # noqa: E402
 import random  # noqa: E402
@@ -526,10 +524,10 @@ def test_drag_snap():
     ({"ref": "e4", "x": 13, "y": 24}, {"ref": "e4"}),
     ({"x": 13, "y": 24}, {"x": 16, "y": 24})])
 def test_a_target_leaves_in_the_one_form_that_runs(target, canonical):
-    """Review round 9 (EC6lN). A target with a selector and x/y was left
-    as it came: not snapped and not counted as a coordinate target, while
-    the scraper's drag took its x/y over the selector. Normalized, a target
-    keeps only the form that runs: selector, else ref, else snapped x/y."""
+    """A target keeps only the form that runs: selector, else ref, else
+    snapped x/y. Left with both, a target is neither snapped nor counted as
+    a coordinate target, while the scraper's drag takes its x/y over the
+    selector."""
     acts = urlpolicy.normalize_session_actions(
         [{"type": "drag", "from": dict(target), "to": dict(target)},
          {"type": "click", "target": dict(target)}], VP)

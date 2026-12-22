@@ -1,29 +1,10 @@
 """Regression tests for the agent jail that scripts/run-agent.sh builds.
 
-Runs the real script with a fake `bwrap` first on PATH. The fake records
-the argv it was given, scans every file the jail would see from a
-per-call bind for the canary key values, and plays the agent: it writes a
-report into whatever directory is bound at /scratch.
-
-Invariants pinned (each was violated before the 2026-10-03 fix):
-  - no third-party key value is in any file bound into the jail
-    (it used to be rendered into .mcp.json in the agent's cwd);
-  - the Claude agent's built-in tool set is Write only, and nothing it
-    was not pre-approved for can be prompted through;
-  - Write is scoped to /scratch, so the RW /tool-cache share is not
-    agent-writable;
-  - the report still reaches /out and the agent's exit code survives.
-
-And since 2026-10-11: no credential VALUE is in bwrap's argv. argv is
-world-readable through /proc/<pid>/cmdline (`ps aux`) and becomes the
-description of the memguard systemd scope; `--setenv KEY value` leaked
-live keys to agent sessions that ran `ps aux`.
-
-Since the egress broker: no third-party key enters the jail at all. The jail
-env is default-deny (--clearenv plus named --setenv); the two secrets it does
-carry (the run token, the Claude token) arrive in a 0600 file bwrap writes
-inside the sandbox. The fake models all of it: the jail env is bwrap's own
-environ with its --setenv/--unsetenv/--clearenv applied.
+Runs the real script with a fake `bwrap` first on PATH. The fake records its
+argv, scans every file the jail would see from a per-call bind for the canary
+key values, and plays the agent: it writes a report into whatever is bound at
+/scratch. The jail env it reports is bwrap's own environ with its
+--setenv/--unsetenv/--clearenv applied.
 """
 from __future__ import annotations
 
@@ -41,8 +22,8 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RUN_AGENT = REPO_ROOT / "scripts" / "run-agent.sh"
 UUID = "0123456789abcdef0123456789abcdef"
-# Fake, recognisable values for every third-party key. The guest no longer
-# receives any of them; a stale wrapper exporting them must not leak them in.
+# Fake, recognisable values for every third-party key, exported as by a stale
+# wrapper; none may reach the jail.
 CANARIES = {
     name: f"CANARY-{name}"
     for name in (
@@ -248,7 +229,7 @@ def test_no_key_value_in_any_file_the_jail_sees(jail):
     # The shipped MCP config itself carries no secret placeholders either.
     mcp = (REPO_ROOT / "agent" / ".mcp.json").read_text()
     assert "${" not in mcp, "agent/.mcp.json must not template anything"
-    # Nothing is bound over /workspace/agent/.mcp.json any more.
+    # Nothing is bound over /workspace/agent/.mcp.json.
     assert all(dst != "/workspace/agent/.mcp.json" for _, dst in rec["binds"])
 
 
@@ -305,10 +286,8 @@ def test_no_credential_value_in_bwrap_argv(jail, provider):
 
 
 
-# --- the broker jail ------------------------------------------------------------
-
 SECRETS_PATH = "/run/agent-secrets"
-# §8.1 channel 1: the non-secret names, set explicitly.
+# The non-secret names, set explicitly.
 CHANNEL_1 = {"HOME", "PATH", "LANG", "RESEARCH_SCRATCH_PATH",
              "RESEARCH_BROKER_URL", "CLAUDE_STREAM_IDLE_TIMEOUT_MS", "PRV_CACHE_DIR"} | (
     {"BOLAGSVERKET_CACHE_DIR"} if os.path.isdir("/tool-cache") else set())
@@ -325,10 +304,10 @@ def _setenv_names(rec):
 
 @pytest.mark.parametrize("provider", ["claude", "codex"])
 def test_broker_jail_env_is_default_deny(jail, provider):
-    """--clearenv, then exactly channel 1 by --setenv; no --unsetenv
-    denylist, which would let a variable exported upstream tomorrow through.
-    Here all 8 keys are exported upstream, as by a stale wrapper. No run id
-    either: the broker derives the run from the token."""
+    """--clearenv, then exactly the non-secret names by --setenv; no --unsetenv
+    denylist, which would let through a variable exported upstream tomorrow.
+    Every third-party key is exported upstream here. No run id either: the
+    broker derives the run from the token."""
     p, rec, _ = jail(provider=provider)
     assert p.returncode == 0, p.stderr
     pre = _pre(rec)
@@ -346,7 +325,7 @@ def test_broker_jail_env_is_default_deny(jail, provider):
 
 @pytest.mark.parametrize("provider", ["claude", "codex"])
 def test_broker_secrets_reach_the_jail_only_through_the_secrets_file(jail, provider):
-    """§8.1 channel 2: `bwrap --file <fd> /run/agent-secrets`, 0600."""
+    """The secrets arrive only via `bwrap --file <fd> /run/agent-secrets`, mode 0600."""
     p, rec, _ = jail(provider=provider)
     assert p.returncode == 0, p.stderr
     f = rec["files"][SECRETS_PATH]
@@ -403,9 +382,8 @@ def test_broker_entry_point_refuses_without_the_secrets_file(jail, tmp_path):
 
 
 def test_a_call_without_a_run_token_is_refused_with_the_fix_named(jail):
-    """An MCP server from before the broker sends keys and no run token. The
-    guest runs no agent with keys: it refuses, says what to do, and starts
-    no jail."""
+    """A pre-broker MCP server sends keys and no run token. The guest refuses,
+    names the fix and starts no jail."""
     p, rec, _ = jail(drop=("RESEARCH_BROKER_TOKEN",))
     assert p.returncode == 11, p.stderr
     assert "reconnect the research-agent MCP" in p.stderr
@@ -421,11 +399,9 @@ def test_a_call_without_a_run_token_is_refused_with_the_fix_named(jail):
 
 
 def test_a_cleanup_failure_is_logged_and_never_changes_the_exit_code(jail):
-    """Cleanup runs after the result is decided; it must not rewrite it.
-
-    A directory the trap cannot remove is a leak worth a log line, not a
-    failed research call. The agent's own exit code, success or not, is
-    what the run returns.
+    """Cleanup runs after the result is decided: a directory the trap cannot
+    remove gets a log line, and the agent's own exit code is what the run
+    returns.
     """
     for rc in (0, 3):
         p, rec, _ = jail(provider="codex", rc=rc,
@@ -459,12 +435,9 @@ def test_every_bind_outside_the_writable_set_is_read_only(jail, provider):
     assert not stray, f"bound writable outside {sorted(WRITABLE_BIND_DESTS)}: {stray}"
 
 
-# --- early exits leave nothing behind (F5) -----------------------------------------
-#
 # run-agent.sh makes two per-call directories in the guest's /tmp (scratch,
-# Codex state). The EXIT trap that removes them used to be installed only
-# after both, so every exit in between leaked them — codex not installed (8),
-# no Codex auth (9), a failed config copy. TMPDIR points at a private dir so
+# Codex state); every early exit (codex not installed (8), no Codex auth (9),
+# a failed config copy) must remove them. TMPDIR points at a private dir so
 # every leftover is this run's.
 
 @pytest.fixture

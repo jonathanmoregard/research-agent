@@ -1,8 +1,8 @@
 """The per-report scan queues for an L2 vendor slot instead of refusing at once.
 
-The scanner's default wait budget is 0 s, so with the fleet-wide bucket empty
-every report fell straight to the strict quota fallback (2026-10-03: 15
-reports in one evening). `_scan_text` must pass an explicit budget through.
+The scanner's default wait is 0 s, which sends every report to the strict
+quota fallback whenever the fleet-wide bucket is empty, so `_scan_text` must
+pass an explicit budget.
 """
 from __future__ import annotations
 

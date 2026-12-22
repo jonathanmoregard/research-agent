@@ -6,8 +6,8 @@ scanner the report went through, and saves passers to
 reports/<report_id>/artifacts/ (quarantining failures). Fail-closed:
 any OCR or scan error quarantines the image.
 
-The OCR gate is best-effort by design (spec: adversarial rendering that
-tesseract can't read will pass) — it raises the bar, it is not a proof.
+OCR raises the bar but is no proof: adversarial rendering that tesseract
+cannot read passes.
 """
 from __future__ import annotations
 
@@ -83,15 +83,10 @@ def ocr_image(path: Path) -> str:
     return out.stdout
 
 
-# ---------------------------------------------------------------------------
-# Dir-fd walk helpers — defeat symlink-planted-at-component attacks.
-# Never import from server.py (circular). Keep all fds in finally blocks.
-# ---------------------------------------------------------------------------
+# Dir-fd walks with O_NOFOLLOW at every component, so a planted symlink cannot
+# redirect a write. Never import from server.py (circular).
 
 def _open_dir_nofollow(parent_fd: int, name: str) -> int:
-    """Open directory `name` relative to `parent_fd`, refusing to follow
-    symlinks (raises OSError / ELOOP / ENOTDIR if `name` is a symlink).
-    """
     return os.open(
         name,
         os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
@@ -111,7 +106,6 @@ def _ensure_dir_nofollow(parent_fd: int, name: str) -> int:
 
 
 def _write_nofollow_excl(leaf_fd: int, fname: str, data: bytes) -> None:
-    """Write `data` to `fname` relative to `leaf_fd`, O_EXCL | O_NOFOLLOW."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
     fd = os.open(fname, flags, 0o644, dir_fd=leaf_fd)
     try:
@@ -124,11 +118,8 @@ def _write_nofollow_excl(leaf_fd: int, fname: str, data: bytes) -> None:
 
 
 def _make_art_dir_fd(reports_dir: Path, report_id: str) -> int:
-    """Open/create reports/<report_id>/artifacts/ via dir-fd walk.
-
-    Each component is opened with O_NOFOLLOW so a pre-planted symlink at
-    any intermediate path cannot redirect writes.  Returns leaf dir fd.
-    """
+    """Open or create reports/<report_id>/artifacts/ by dir-fd walk; returns the
+    leaf dir fd."""
     root_fd = os.open(str(reports_dir), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         rid_fd = _ensure_dir_nofollow(root_fd, report_id)
@@ -158,10 +149,6 @@ def _make_q_art_dir_fd(reports_dir: Path, report_id: str) -> int:
         os.close(rid_fd)
     return art_fd
 
-
-# ---------------------------------------------------------------------------
-# Public gate
-# ---------------------------------------------------------------------------
 
 def gate_artifacts(
     report_id: str,
@@ -203,7 +190,6 @@ def gate_artifacts(
                     pass
 
     except Exception as exc:
-        # Final fallback — gate must never propagate.
         print(f"research-agent: gate_artifacts fatal error {report_id}: "
               f"{type(exc).__name__}: {exc}", file=sys.stderr)
 
@@ -221,7 +207,6 @@ def _process_item(
     quarantined: list[str],
 ) -> None:
     """Process one fetched artifact item. May raise — caller handles."""
-    # Non-dict item: skip with audit.
     if not isinstance(item, dict):
         reason = "non_dict_item"
         name = f"unsafe-{hashlib.sha256(repr(item).encode('utf-8', 'replace')).hexdigest()[:12]}.png"
@@ -274,7 +259,6 @@ def _process_item(
         ok, reason, text = False, f"ocr_error:{type(e).__name__}", ""
 
     if ok:
-        # Write via dir-fd walk — defeats symlink planted at reports/<id>.
         try:
             art_fd = _make_art_dir_fd(reports_dir, report_id)
             try:
@@ -332,10 +316,6 @@ def _do_audit(audit_fn, report_id: str, name: str, reason: str, ocr_text: str) -
             print(f"research-agent: audit_fn failed {report_id}/{name}: "
                   f"{type(exc).__name__}: {exc}", file=sys.stderr)
 
-
-# ---------------------------------------------------------------------------
-# Link rewriting
-# ---------------------------------------------------------------------------
 
 _ARTIFACT_LINK = re.compile(r"\]\(artifacts/([a-zA-Z0-9._-]+)\)")
 # Matches any remaining artifacts/ reference after first rewrite pass —

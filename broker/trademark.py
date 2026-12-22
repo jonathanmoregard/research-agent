@@ -1,12 +1,9 @@
-"""EUIPO Trademark Search route (moved from the trademark shim).
+"""EUIPO Trademark Search route: OAuth2 client-credentials, RSQL filter.
+Sandbox or production is a module constant, not an env setting.
 
-OAuth2 client-credentials, RSQL filter. Sandbox or production is this
-module's constant (it was an env override in the shim that nothing set).
-
-CAVEAT carried over: the record field names are from third-party clients
-of the API (the gated OpenAPI spec was not readable at build time). The
-normalizer tries several spellings and the shim falls back to a raw dump,
-so the first live call reveals the real schema.
+The record field names come from third-party clients of the API, not the
+gated OpenAPI spec, so the normalizer tries several spellings and the shim
+falls back to a raw dump.
 """
 from __future__ import annotations
 

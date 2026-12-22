@@ -27,8 +27,6 @@ CREDS = {name: f"FAKE-{name}-KEY" for name in config.CREDENTIAL_NAMES}
 CANARY = "canary" + "0a1b2c3d" * 4
 
 
-# --- fakes ---------------------------------------------------------------------
-
 class FakeTransport:
     """Records upstream calls; answers by URL prefix."""
 
@@ -52,8 +50,7 @@ class FakeScraper(http.server.ThreadingHTTPServer):
     def __init__(self):
         self.requests: list[tuple[str, dict]] = []
         self.replies: dict[str, tuple[int, dict]] = {}
-        # path key -> seconds to stall before replying. Empty by default, so a
-        # test that does not ask for a delay behaves exactly as before.
+        # path key -> seconds to stall before replying.
         self.delays: dict[str, float] = {}
         # path key -> (arrived, release): set `arrived` on receipt, reply once
         # `release` is set. For a test that must act while a call is at the scraper.
@@ -138,8 +135,6 @@ def _page(final, links=(), text="", html="", **extra):
                        "links": list(links)}, **extra))
 
 
-# --- auth -------------------------------------------------------------------------
-
 def test_auth_missing_unknown_expired_revoked(env):
     tok = env.register()
     assert env.app.handle_vm("POST", "/v1/exa/search", "", {"query": "x"})[0] == 401
@@ -181,7 +176,6 @@ def test_other_runs_session_is_403_and_save_artifact_uses_token_run(env):
                                                   "final_url": "https://x.example/",
                                                   "snapshot": "", "links": []})
     assert env.vm(ta, "/v1/scraper/session/open", {"url": "https://x.example/"})[0] == 403
-    # Prompt URL makes it fetchable.
     ta = env.register(RUN_A, prompt_urls=["https://x.example/"])
     assert env.vm(ta, "/v1/scraper/session/open", {"url": "https://x.example/"})[0] == 200
     sid = "ab" * 8
@@ -206,8 +200,6 @@ def test_path_traversal_is_404(env, path):
     tok = env.register()
     assert env.vm(tok, path, {})[0] == 404
 
-
-# --- keys never leak ------------------------------------------------------------------
 
 def _all_routes(env, tok):
     t = env.transport
@@ -285,8 +277,6 @@ def test_unconfigured_api_is_503_and_sends_nothing(env):
     assert env.transport.calls == []
 
 
-# --- route invariants -----------------------------------------------------------------
-
 FIXED_HOSTS = {"api.exa.ai", "api.tavily.com", "api.ebay.com", "api.tradera.com",
                "auth-sandbox.euipo.europa.eu", "api-sandbox.euipo.europa.eu"}
 
@@ -330,8 +320,6 @@ def test_upstream_urls_are_code_constants():
     assert not hasattr(config, "EXA_URL")
 
 
-# --- OAuth -----------------------------------------------------------------------------
-
 def test_oauth_token_minted_once_and_cached(env):
     tok = env.register()
     _all_routes(env, tok)
@@ -344,7 +332,6 @@ def test_oauth_token_minted_once_and_cached(env):
 
 
 def test_oauth_cold_route_fits_inside_the_shim_timeout():
-    # Fix 7: mint + search share one deadline below the shim's read timeout.
     assert config.OAUTH_MINT_TIMEOUT_S + 1 < config.KEYED_ROUTE_DEADLINE_S
     assert config.KEYED_ROUTE_DEADLINE_S + 5 <= config.SHIM_KEYED_TIMEOUT_S
 
@@ -358,8 +345,6 @@ def test_route_deadline_bounds_the_upstream_timeout(env):
     mint = next(c for c in env.transport.calls if c["url"] == marketplaces.EBAY_TOKEN_URL)
     assert mint["timeout"] <= config.OAUTH_MINT_TIMEOUT_S
 
-
-# --- marketplace etiquette ---------------------------------------------------------
 
 def test_marketplace_budget_and_refusal_close(env, monkeypatch):
     # The env's sleep does not advance the clock, so paced reservations would
@@ -394,8 +379,6 @@ def test_ebay_canonical_urls_are_ledgered(env):
 
 
 def test_a_raw_tradera_record_feeds_nothing_to_the_ledger(env):
-    """A record with no named field goes back as a capped raw dump; a link
-    inside it is data for the model to read, never a ledgered URL."""
     tok = env.register()
     link = "https://www.tradera.com/item/99/renamed"
     env.transport.answers[marketplaces.TRADERA_SEARCH_URL] = (
@@ -405,8 +388,6 @@ def test_a_raw_tradera_record_feeds_nothing_to_the_ledger(env):
     assert link in reply["items"][0]["raw"]
     assert not env.app.registry.lookup(tok).check(link).allowed
 
-
-# --- ledger feed --------------------------------------------------------------------------
 
 def test_search_results_feed_the_ledger_but_not_tavily_answer(env):
     tok = env.register()
@@ -440,16 +421,8 @@ def test_render_feeds_final_url_links_and_text_not_requested_url(env):
 
 
 def test_fragment_is_not_forwarded_to_the_scraper(env):
-    """A ledgered URL must not carry a model-written fragment into chromium.
-
-    `normalize()` drops `#…` when keying the ledger, so `https://x.example/#<data>`
-    passes `check()` on the strength of `https://x.example/` being ledgered. Forwarding
-    the raw URL would make the fragment an unbudgeted exfil channel: browsers do not
-    send it to the server, but the page's own JS reads `location.hash`, and a
-    subresource beacon carries it out — netguard leaves subresources ungated by design
-    (scraper/netguard.py docstring), so nothing downstream catches it. The typed-text
-    rule bounds `fill` text, not URLs, so the fragment is unbudgeted too.
-    """
+    """`normalize()` drops `#…`, so `https://x.example/#<data>` passes `check()`,
+    and the page's JS could read location.hash and beacon it out."""
     tok = env.register(prompt_urls=["https://x.example/"])
     env.scraper.replies["/render"] = _page("https://x.example/")
     env.scraper.requests.clear()
@@ -485,8 +458,6 @@ def test_typed_text_is_never_harvested(env):
     run = env.app.registry.lookup(tok)
     assert not any("typed.example" in u for u in run.ledger.urls)
 
-
-# --- the gate ----------------------------------------------------------------------------
 
 def test_unseen_url_refused_with_the_model_facing_text(env):
     tok = env.register()
@@ -527,9 +498,6 @@ SEARCH_ROUTES = [("/v1/exa/search", "https://api.exa.ai/search", "includeDomains
 
 @pytest.mark.parametrize("route,url,_filter", SEARCH_ROUTES)
 def test_search_query_reaches_the_provider_as_plain_words(env, route, url, _filter):
-    """A provider may crawl a URL-shaped query live, so every query is
-    rewritten to plain words: nothing URL-shaped survives, nothing is refused
-    for its shape."""
     tok = env.register()
     env.transport.answers[url] = (200, {"results": []})
     status, reply = env.vm(tok, route, {"query": f"see callback.example/s?k={CANARY}"})
@@ -548,9 +516,6 @@ def test_search_query_reaches_the_provider_as_plain_words(env, route, url, _filt
 
 @pytest.mark.parametrize("route,url,domain_filter", SEARCH_ROUTES)
 def test_site_tokens_become_the_provider_domain_filter(env, route, url, domain_filter):
-    """`site:<domain>` is lifted out of the query into the provider's
-    structured domain filter, only when the domain is a bare hostname, at
-    most MAX_SITE_DOMAINS of them. The domain never rides in query text."""
     tok = env.register()
     env.transport.answers[url] = (200, {"results": []})
     extra = [f"site:s{i}.example" for i in range(urlpolicy.MAX_SITE_DOMAINS)]
@@ -571,9 +536,6 @@ DECISIONS = {"decisionPrompt": "About Mailgun, the email API.",
 
 
 def test_exa_forwards_decisions_and_returns_the_answers_unharvested(env):
-    """Exa Decisions ride the broker's Exa route: the questions go to Exa
-    with the search, and the answers and warnings come back for the shim to
-    render. They are LLM text, so nothing in them feeds the ledger."""
     tok = env.register()
     answers = {"answers": {"acquired": {"type": "noul", "noul": 0.9,
                                         "note": "see https://answer.example/x"}}}
@@ -594,9 +556,8 @@ def test_exa_forwards_decisions_and_returns_the_answers_unharvested(env):
 
 
 def test_full_page_text_is_a_search_option_never_a_url_fetch(env):
-    """There is no fetch route: page text comes only as a search option
-    (Exa `fullText`, Tavily `include_raw_content`), each off by default.
-    A provider error body never comes back."""
+    """Exa `fullText` and Tavily `include_raw_content` are off by default; a
+    provider error body never comes back."""
     tok = env.register()
     env.transport.answers["https://api.exa.ai/search"] = (200, {"results": []})
     env.transport.answers["https://api.tavily.com/search"] = (200, {"results": []})
@@ -630,9 +591,6 @@ def test_full_page_text_is_a_search_option_never_a_url_fetch(env):
     {"decisionPrompt": "?", "questions": {"q": {"type": "noul", "instructions": "x"}}},
 ])
 def test_malformed_decisions_are_refused_before_exa(env, decisions):
-    """The broker re-checks what it forwards: an object of 1-100 questions,
-    a bounded size, closed fields (question names, types, choice option
-    names) as Exa's schema has them, and non-blank text."""
     tok = env.register()
     env.transport.answers["https://api.exa.ai/search"] = (200, {"results": []})
     status, reply = env.vm(tok, "/v1/exa/search", {"query": "x", "decisions": decisions})
@@ -641,9 +599,8 @@ def test_malformed_decisions_are_refused_before_exa(env, decisions):
 
 
 def test_decision_text_reaches_exa_as_plain_words(env):
-    """Decision text is model-authored like the query (Exa may fetch a URL it
-    is handed), so every free-text value is rewritten the same way; the
-    closed fields pass unchanged and unknown keys are not forwarded."""
+    """Exa may fetch a URL it is handed, so free-text decision values are
+    rewritten like the query; closed fields pass and unknown keys are dropped."""
     tok = env.register()
     env.transport.answers["https://api.exa.ai/search"] = (200, {"results": []})
     url = f"https://callback.example/s?k={CANARY}"
@@ -727,8 +684,6 @@ def test_every_press_charges_one_typed_char(env, key):
 
 
 def test_act_goto_forwards_the_gated_url_never_the_raw_one(env):
-    """C1: the checked form is what travels; a `#<bytes>` tail on a ledgered URL
-    must not ride along to chromium (location.hash), unbudgeted."""
     tok = env.register(prompt_urls=["https://shop.example/", "https://sv.wikipedia.org/wiki/Malmö"])
     s = _open(env, tok)
     env.scraper.requests.clear()
@@ -758,10 +713,8 @@ def _shop_link(i: int) -> str:
 
 
 def test_every_policy_carrying_request_fits_the_scraper_body_cap(env):
-    """20 000 long ledger URLs are ~4.6 MB; the scraper refuses a body over
-    its policy cap. open, act and intercept each send the newest URLs that
-    fit the byte budget (the request's own URLs first), and always a policy:
-    the scraper's gated routes refuse a request without one."""
+    """Each sends the newest URLs that fit the policy body cap, the request's own
+    first, and always a policy: the gated routes refuse a request without one."""
     tok = env.register(prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
     run = env.app.registry.lookup(tok)
@@ -787,9 +740,8 @@ def test_every_policy_carrying_request_fits_the_scraper_body_cap(env):
 
 def test_a_request_too_large_for_the_gated_route_is_refused_before_it_is_charged(
         env, monkeypatch):
-    """Clvc4: a request the broker refuses locally costs nothing and reaches
-    nothing. No body the VM listener takes comes near the gated route's
-    cap, so the cap is shrunk here to reach the refusal."""
+    """No body the VM listener takes comes near the gated route's cap, so the cap
+    is shrunk here to reach the refusal."""
     monkeypatch.setattr(scraper_proxy, "POLICY_BODY_MAX", 64 * 1024)
     tok = env.register(prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
@@ -805,8 +757,6 @@ def test_a_request_too_large_for_the_gated_route_is_refused_before_it_is_charged
     assert (dict(run.budgets), run.browser_actions) == before
 
 
-# --- gated routes: open, act and intercept run only under the nav gate ----------
-
 def _three_policy_calls(env, tok, s):
     env.scraper.replies.setdefault("/intercept", (200, {"status": "ok", "captured": []}))
     env.scraper.requests.clear()
@@ -816,8 +766,6 @@ def _three_policy_calls(env, tok, s):
 
 
 def test_a_scraper_404_on_a_gated_route_fails_closed(env):
-    """A scraper without a gated route answers it 404. The call fails and
-    nothing is resent to an ungated route."""
     tok = env.register(prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
     sid = s.rsplit("/", 1)[-1]
@@ -830,8 +778,6 @@ def test_a_scraper_404_on_a_gated_route_fails_closed(env):
 
 
 def test_every_policy_route_goes_to_its_gated_route_with_the_policy(env):
-    """§4.1: open, act and intercept are sent to the gated routes, and each
-    carries the run's policy."""
     tok = env.register(prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
     sid = s.rsplit("/", 1)[-1]
@@ -844,8 +790,6 @@ def test_every_policy_route_goes_to_its_gated_route_with_the_policy(env):
 
 
 def test_prompt_url_and_its_encoded_form_share_one_ledger_key(env):
-    """C3 through the broker: the prompt carries `ö`, the page link `%C3%B6`
-    (or the other way round); both fetch, and the scraper gets one form."""
     for run_id, prompt_url, asked in ((RUN_A, "https://sv.wikipedia.org/wiki/Malmö",
                                        "https://sv.wikipedia.org/wiki/Malm%C3%B6"),
                                       (RUN_B, "https://sv.wikipedia.org/wiki/Malm%C3%B6",
@@ -947,8 +891,6 @@ def test_scraper_down_is_502(env):
     assert status == 502 and reply["error"] == "scraper unavailable"
 
 
-# --- lifecycle: state, reload, deregistration ----------------------------------------
-
 def test_deregister_closes_sessions_and_summarises(env, capsys):
     tok = env.register(prompt_urls=["https://shop.example/"])
     _open(env, tok)
@@ -965,8 +907,6 @@ def test_ttl_sweep_deregisters(env):
     env.app.sweep()
     assert env.app.registry.active() == 0
 
-
-# --- sockets: real listeners, unix admin + TCP vm ---------------------------------------
 
 def test_real_listeners_over_tcp_and_unix(env, tmp_path):
     vm = socket.create_server(("127.0.0.1", 0))
@@ -1014,11 +954,10 @@ def test_a_scraper_call_fits_the_shim_wait():
 
 
 def test_a_queued_render_waits_for_a_slot_inside_the_shim_wait(env, monkeypatch):
-    """A deep run renders five results at once over four render slots, and the
-    agent never retries a failed render. So the fifth waits for a slot as long
-    as the shim's wait leaves beside the scraper's share (here longer than a
-    default render's whole page budget, not a fixed 10 s), and is answered
-    before the shim stops waiting."""
+    """A deep run renders five results at once over four render slots and
+    never retries a failed render, so the fifth waits for a slot as long as the
+    shim's wait allows beside the scraper's share, and is answered before the
+    shim stops waiting."""
     env.scraper.replies["/render"] = _page("https://x.example/")
     tok = env.register(prompt_urls=["https://x.example/"])
     held, waits, sent = threading.Semaphore(0), [], []  # all four slots taken
@@ -1076,8 +1015,6 @@ def test_a_call_that_gets_no_route_slot_is_answered_as_busy(env):
     assert run.summary()["refusals"] == {"busy": 2}
     assert env.transport.calls == [] and env.scraper.requests == []
 
-
-# --- malformed bodies ---------------------------------------------------------
 
 HUGE = 10**400  # valid JSON; float() and math.isfinite() raise OverflowError on it
 BAD_NUMBERS = (float("nan"), float("inf"), float("-inf"), HUGE)
@@ -1200,8 +1137,6 @@ def test_the_ebay_rate_is_paced_from_the_search_not_the_token_mint(env):
 
 
 def test_a_marketplace_closed_during_the_pacing_wait_sends_nothing(env):
-    """A 429 to one request closes the marketplace for the run; another
-    request already waiting out its interval must not go ahead regardless."""
     tok = env.register()
     run = env.app.registry.lookup(tok)
     env.transport.answers[marketplaces.TRADERA_SEARCH_URL] = (200, {"items": []})
@@ -1272,14 +1207,9 @@ def test_run_end_logs_a_close_the_scraper_answers_with_an_error(env, capsys):
 
 
 def test_retiring_a_run_closes_all_its_sessions_within_one_close_timeout(env, monkeypatch, capsys):
-    """A DELETE answers within one close timeout, however many sessions.
-
-    Closing a run's sessions one after another at a full
-    `SCRAPER_TIMEOUT_S["close"]` apiece made a DELETE N closes long, and the
-    MCP's deregistration waits for it. All of a run's closes share one close
-    timeout; one the budget no longer covers is logged, not sent (the
-    scraper's idle TTL reaps the session).
-    """
+    """The MCP's deregistration waits for the DELETE, so all of a run's closes
+    share one close timeout; a close past it is logged, not sent (the scraper's
+    idle TTL reaps the session)."""
     monkeypatch.setitem(config.SCRAPER_TIMEOUT_S, "close", 1.0)
     tok = env.register(prompt_urls=["https://x.example/"])
     _open_session(env, tok, sid="ab" * 8)
@@ -1345,8 +1275,6 @@ def test_credentials_and_tokens_are_redacted_by_the_vm_listener(env, capsys):
         srv.server_close()
 
 
-# --- wall-clock bounds -----------------------------------------------------------------
-#
 # Timeouts below are scaled-down stand-ins for the production values.
 
 T = 0.3          # stands in for a scraper route timeout
@@ -1354,11 +1282,10 @@ SLACK = 0.4
 
 
 def test_one_delete_retires_every_registration_within_one_close_timeout(env, monkeypatch):
-    """Round 4 finding 3. A retried attempt registers the same run id again,
-    and the scraper's per-run cap admits a session on each registration. One
-    DELETE retired them one after another, each with its own close timeout;
-    they now share one."""
-    close_timeout = 0.5                     # stands in for 135 s
+    """A retried attempt registers the same run id again, and the scraper's
+    per-run cap admits a session on each registration. One DELETE retires them
+    all within one shared close timeout."""
+    close_timeout = 0.5
     monkeypatch.setitem(config.SCRAPER_TIMEOUT_S, "close", close_timeout)
     tok1 = env.register(prompt_urls=["https://shop.example/"])
     _open(env, tok1)                        # attempt 1: session ab*8
@@ -1396,7 +1323,6 @@ def _trickle(body: bytes, gap: float):
 
 
 def test_a_scraper_call_is_bounded_by_wall_clock(env, monkeypatch):
-    """The same for every scraper post: its route timeout is the whole call."""
     monkeypatch.setitem(config.SCRAPER_TIMEOUT_S, "render", T)
     monkeypatch.setattr(env.scraper.RequestHandlerClass, "do_POST",
                         _trickle(json.dumps(_page("https://x.example/")[1]).encode(), 0.05))
@@ -1409,12 +1335,9 @@ def test_a_scraper_call_is_bounded_by_wall_clock(env, monkeypatch):
 
 
 def test_a_token_wait_never_runs_past_the_route_deadline(env):
-    """A call queued behind another call's OAuth mint stops at its own deadline.
-
-    The deadline has to leave a real wait beside SEND_MARGIN_S: with less than
-    that margin left the route is refused before it ever reaches the lock, so
-    an unbounded acquire would pass the test too. The refusal must therefore
-    come after waiting the whole budget, and no longer."""
+    """With less than SEND_MARGIN_S left the route is refused before it reaches
+    the lock, so the deadline leaves a real wait, and the refusal must come after
+    that whole wait and no later."""
     wait = 0.4
     run = env.app.registry.lookup(env.register())
     ctx = server.upstream.Ctx(run=run, creds=dict(CREDS), transport=env.transport,
@@ -1441,12 +1364,8 @@ def test_a_token_wait_never_runs_past_the_route_deadline(env):
 
 
 def test_a_pacing_wait_never_runs_past_the_route_deadline(env):
-    """A marketplace's pacing wait is bounded by the route deadline.
-    Round 5 (Clvco): a send that cannot
-    go out before that deadline is refused at once as a timeout, without
-    waiting, and leaves no reservation behind (it used to wait 0.5 s and
-    keep one): a fresh call two seconds after the last REAL send must not
-    wait for the one that never went out."""
+    """A send that cannot go out before the deadline is refused at once and
+    leaves no reservation, so a later call does not wait for it."""
     tok = env.register()
     run = env.app.registry.lookup(tok)
     run.market_last["tradera"] = 100.0      # the last real send
@@ -1466,9 +1385,6 @@ def test_a_pacing_wait_never_runs_past_the_route_deadline(env):
 
 @pytest.mark.parametrize("status", [403, 429])
 def test_an_ebay_mint_refusal_closes_ebay_for_the_run(env, status):
-    """Clvcw. The pre-broker shopping shim closed eBay on a 403/429 from the token mint
-    too; the broker closed it only on the search's own answer, so every
-    later search minted again."""
     env.transport.answers[marketplaces.EBAY_TOKEN_URL] = (status, {"error": "rate"})
     tok = env.register()
     s1, _ = env.vm(tok, "/v1/ebay/search", {"query": "lamp"})
@@ -1507,8 +1423,6 @@ def test_a_zero_scroll_and_the_shortest_wait_are_still_accepted(env):
 
 
 def test_an_act_refused_by_the_action_budget_charges_no_call(env):
-    """Clvc4, the same class: the call budget was charged and then the
-    browser-action budget refused, so the refused call still cost a call."""
     tok = env.register(prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
     run = env.app.registry.lookup(tok)
@@ -1521,9 +1435,8 @@ def test_an_act_refused_by_the_action_budget_charges_no_call(env):
 
 
 def test_an_open_that_lands_after_its_run_retired_is_closed(env):
-    """ClvdB. The DELETE snapshotted the run's sessions while the open was
-    at the scraper; the open then published its sid on the detached run, and
-    nothing ever closed it."""
+    """The open is still at the scraper when the DELETE snapshots the run's
+    sessions, so its sid arrives on the detached run."""
     tok = env.register(prompt_urls=["https://shop.example/"])
     sid = "ab" * 8
     env.scraper.replies["/session/open"] = (200, {"status": "ok", "session_id": sid,
@@ -1548,7 +1461,6 @@ def test_an_open_that_lands_after_its_run_retired_is_closed(env):
 
 
 def test_a_keyed_call_refused_for_its_own_deadline_stays_a_timeout(env, monkeypatch):
-    """A keyed route that runs out of its own deadline answers 504."""
     tok = env.register()
     monkeypatch.setattr(config, "KEYED_ROUTE_DEADLINE_S", 0.4)
     status, reply = env.vm(tok, "/v1/exa/search", {"query": "x"})
@@ -1556,8 +1468,8 @@ def test_a_keyed_call_refused_for_its_own_deadline_stays_a_timeout(env, monkeypa
 
 
 def test_a_mint_queued_behind_a_refused_mint_is_not_sent(env):
-    """CnVmE. B passed admit() while A's mint was out; A's 429 closed eBay,
-    and B, queued on the token cache's lock, must not mint into it again."""
+    """B passed admit() while A's mint was out; A's 429 closed eBay, and B,
+    queued on the token cache's lock, must not mint into it again."""
     tok = env.register()
     run = env.app.registry.lookup(tok)
     arrived, release = threading.Event(), threading.Event()
@@ -1601,8 +1513,6 @@ def test_a_mint_queued_behind_a_refused_mint_is_not_sent(env):
 
 
 def test_a_scraper_call_with_no_bearer_charges_nothing(env):
-    """CnVmH. Every charging route reads the bearer before it charges: with
-    none, the call is refused before anything is counted or sent."""
     tok = env.register(prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
     run = env.app.registry.lookup(tok)
@@ -1631,8 +1541,8 @@ def test_a_scraper_call_with_no_bearer_charges_nothing(env):
 
 
 def test_bad_input_is_refused_before_the_bearer_and_costs_nothing(env):
-    """UDd. A nameless save_artifact read the bearer first: with none it
-    answered 502 for what is the caller's 400."""
+    """A nameless save_artifact is the caller's 400, answered before the bearer
+    is read (without a bearer it would be a 502)."""
     tok = env.register(prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
     run = env.app.registry.lookup(tok)
@@ -1644,10 +1554,10 @@ def test_bad_input_is_refused_before_the_bearer_and_costs_nothing(env):
 
 
 def test_a_send_after_retirement_is_refused_under_the_run_lock(env, monkeypatch):
-    """Arch 21. A save that passed its ownership check while its run was
-    being retired reached a session the retirement had already closed. The
-    retired check is taken under the lock the charge is, after the bearer:
-    a send that finds its run retired costs nothing and reaches nothing."""
+    """A save that passed its ownership check while its run was being retired
+    must not reach the closed session. The retired check is taken under the
+    charge's lock, after the bearer: a send that finds its run retired costs
+    nothing and reaches nothing."""
     tok = env.register(prompt_urls=["https://shop.example/"])
     s = _open(env, tok)
     run = env.app.registry.lookup(tok)
@@ -1687,8 +1597,6 @@ def _long_urls(start: int, n: int, length: int = urlpolicy.MAX_URL_LEN) -> list[
 
 
 def test_a_link_farm_of_maximum_length_urls_fills_the_ledger_within_its_share():
-    """A page family serving 2000 maximum-length links per render filled
-    the ledger by count only: ~4.6 KB per URL, 1.7 GiB at 400 000 URLs."""
     import tracemalloc
     from broker.runs import Run
     run = Run(run_id=RUN_A, token_hash="h", depth="deep", provider="claude",
@@ -1708,8 +1616,6 @@ def test_a_link_farm_of_maximum_length_urls_fills_the_ledger_within_its_share():
         f"{run.ledger.full}")
 
 
-# --- review round 8 (PR 54): the VM listener ------------------------------------
-
 def _serve_vm(app, handler=None):
     srv = server.make_server(socket.create_server(("127.0.0.1", 0), backlog=64),
                              handler or server.VMHandler, app)
@@ -1719,8 +1625,8 @@ def _serve_vm(app, handler=None):
 
 
 def test_a_call_whose_reply_fails_is_still_logged(env, monkeypatch):
-    """UD8. Runbook item 6 counts `401 reason=unauthenticated` lines in the
-    journal; a client gone before the reply (the write raises) skipped them."""
+    """`401 reason=unauthenticated` journal lines are counted in operations, so
+    a client gone before the reply (the write raises) must still be logged."""
     lines: list[str] = []
     monkeypatch.setattr(server, "log", lines.append)
 
@@ -1744,9 +1650,9 @@ def test_a_call_whose_reply_fails_is_still_logged(env, monkeypatch):
 
 @pytest.mark.parametrize("auth", [b"", b"Authorization: Bearer not-a-token\r\n"])
 def test_an_unauthenticated_call_is_answered_from_its_headers(env, auth):
-    """Arch 5. A call with no run behind it is refused before its body is
-    read: a client that declares a large body and sends a little of it is
-    answered at once, and holds no thread for the read timeout."""
+    """A call with no run behind it is refused before its body is read: a
+    client that declares a large body and sends a little of it is answered at
+    once, and holds no thread for the read timeout."""
     srv = _serve_vm(env.app)
     c = socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=5)
     try:
@@ -1762,8 +1668,6 @@ def test_an_unauthenticated_call_is_answered_from_its_headers(env, auth):
 
 
 def test_the_vm_listener_caps_its_concurrent_connections(env, monkeypatch):
-    """Arch 5. Every accepted connection is a thread; past the cap a new one
-    is closed at once instead, and a freed slot serves again."""
     cap = 4
     monkeypatch.setattr(config, "VM_MAX_CONNECTIONS", cap, raising=False)
     srv = _serve_vm(env.app)
@@ -1794,7 +1698,7 @@ def test_the_vm_listener_caps_its_concurrent_connections(env, monkeypatch):
         srv.server_close()
 
 
-UNIT_TASKS_MAX = 64   # research-broker.service TasksMax (nixos-config; §2.2)
+UNIT_TASKS_MAX = 64   # research-broker.service TasksMax (nixos-config)
 
 
 def test_the_vm_connection_cap_fits_between_the_route_slots_and_the_task_limit():
@@ -1811,8 +1715,6 @@ def test_the_vm_connection_cap_fits_between_the_route_slots_and_the_task_limit()
 
 
 def test_a_connection_thread_that_cannot_start_gives_its_slot_back(env, monkeypatch):
-    """At the unit's task limit a thread does not start; the connection is
-    closed, and the slot it took must not stay taken for good."""
     monkeypatch.setattr(config, "VM_MAX_CONNECTIONS", 1)
     srv = _serve_vm(env.app)
     port = srv.server_address[1]
@@ -1842,8 +1744,6 @@ def test_a_connection_thread_that_cannot_start_gives_its_slot_back(env, monkeypa
 
 
 
-# --- close-out review: reply encoding ------------------------------------------------
-
 def _vm_call(srv, tok, route, body):
     import http.client
     c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=10)
@@ -1857,9 +1757,9 @@ def _vm_call(srv, tok, route, body):
 
 
 def test_a_lone_surrogate_in_upstream_json_still_gets_a_reply(env):
-    """Upstream JSON may escape half a surrogate pair ("\\ud83d"); json.loads
-    keeps it, and a strict UTF-8 encode of the reply raised, so the VM got
-    no reply (shim: 'broker unavailable') for a call already charged."""
+    """Upstream JSON may escape half a surrogate pair ("\\ud83d"), which
+    json.loads keeps; the reply must still encode, or a charged call gets no
+    reply."""
     env.transport.answers["https://api.exa.ai/search"] = (200, (
         b'{"results": [{"title": "cut \\ud83d emoji", "url": "https://x.example/a",'
         b' "highlights": ["h"]}]}'))
@@ -1875,9 +1775,7 @@ def test_a_lone_surrogate_in_upstream_json_still_gets_a_reply(env):
 
 
 def test_a_numeric_credential_inside_a_reply_number_keeps_the_reply_json(env):
-    """scrub() edited the serialized reply: an all-digit credential (a
-    Tradera app id is numeric) inside a number made it 7[redacted]8, which
-    is not JSON. The reply must stay JSON and still never carry the value."""
+    """A Tradera app id is all digits."""
     env.app.creds["tradera-app-id"] = "123456"
     env.transport.answers["https://api.tradera.com/"] = (
         200, {"items": [], "totalNumberOfItems": 71234568})
@@ -1901,10 +1799,9 @@ def _nested(depth: int, leaf) -> object:
 
 @pytest.mark.parametrize("depth", [2000, 200000])
 def test_deeply_nested_upstream_json_gets_an_answer_and_no_secret(env, depth):
-    """Exa `decisions` pass through to the reply; nested ~2000 deep (which
-    json.loads accepts) the recursive reply scrub raised RecursionError, and
-    deeper still json.loads itself did: no reply for a call already charged.
-    The call must be answered, as JSON, with no credential in it."""
+    """Exa `decisions` pass through to the reply. 2000 deep would overflow a
+    recursive scrub, and deeper still json.loads; either way the charged call
+    must get a JSON answer with no credential in it."""
     key = env.app.creds["exa-api-key"]
     env.transport.answers["https://api.exa.ai/search"] = (200, (
         b'{"results": [], "decisions": ' + b"[" * depth + json.dumps(key).encode()
@@ -1923,8 +1820,6 @@ def test_deeply_nested_upstream_json_gets_an_answer_and_no_secret(env, depth):
 
 
 def test_deeply_nested_scraper_json_gets_an_answer(env):
-    """A scraper reply passes through to the VM; nested 2000 deep the reply
-    scrub raised RecursionError and the charged call got no reply."""
     env.scraper.replies["/render"] = _page("https://x.example/", deep=_nested(2000, 1))
     srv = _serve_vm(env.app)
     try:
@@ -1939,9 +1834,9 @@ def test_deeply_nested_scraper_json_gets_an_answer(env):
 
 
 def test_deeply_nested_request_json_gets_an_answer(env):
-    """The same from the VM side: a `decisions` question nested 2000 deep
-    made the broker's URL check recurse past the limit, so the call got no
-    reply. It is refused as bad JSON, and Exa is not called."""
+    """From the VM side: a `decisions` question nested 2000 deep would make the
+    URL check recurse past the limit. It is refused as bad JSON, and Exa is not
+    called."""
     body = {"query": "x", "decisions": {"questions": {"q": _nested(2000, "x")}}}
     srv = _serve_vm(env.app)
     try:
@@ -1953,10 +1848,9 @@ def test_deeply_nested_request_json_gets_an_answer(env):
     assert env.transport.calls == []
 
 
-# The User-Agent each API saw before the cutover (agent/shims on main):
-# Exa, Tavily and EUIPO went out through curl_cffi with impersonate="chrome"
-# and no User-Agent header, so curl_cffi sent Chrome's; eBay and Tradera
-# went through urllib with the shopping shim's own UA.
+# The User-Agent each API gets: Exa, Tavily and EUIPO go out through
+# curl_cffi with impersonate="chrome" and no User-Agent header, so Chrome's
+# is sent; eBay and Tradera get the shopping shim's own UA.
 PRE_CUTOVER_UA = {
     "api.exa.ai": None, "api.tavily.com": None,
     urllib.parse.urlsplit(trademark.AUTH_URL).hostname: None,
@@ -1968,8 +1862,7 @@ PRE_CUTOVER_UA = {
 
 def test_each_api_gets_the_user_agent_it_got_before_the_cutover(env):
     """None = no User-Agent header, so the Chrome impersonation supplies
-    Chrome's own; a custom UA beside a Chrome TLS fingerprint is what a
-    WAF can newly trip on."""
+    Chrome's own; a custom UA beside a Chrome TLS fingerprint can trip a WAF."""
     _all_routes(env, env.register())
     seen = {}
     for c in env.transport.calls:
@@ -1980,13 +1873,9 @@ def test_each_api_gets_the_user_agent_it_got_before_the_cutover(env):
         assert seen[host] == (ua, ua is None), host
 
 
-# --- CodeRabbit round on #57 (adjudicated, reproduced) ----------------------------
-
 def test_intercept_never_ledgers_the_captured_request_side(env):
-    """A captured request's URL and POST data are what the page built from
-    the call's own actions (fill text included): model-authored input,
-    which never feeds the ledger (docs/egress-broker.md §2.5). Only the
-    response side is an observation."""
+    """The captured request is built from the call's own actions (fill text
+    included), so it is model-authored; only the response side is an observation."""
     tok = env.register(prompt_urls=["https://spa.example/"])
     env.scraper.replies["/intercept"] = (200, {
         "status": "ok", "requested_url": "https://spa.example/", "final_url": "https://spa.example/",
@@ -2006,9 +1895,6 @@ def test_intercept_never_ledgers_the_captured_request_side(env):
 
 
 def test_a_keyed_call_still_queued_when_its_run_is_revoked_sends_nothing(env):
-    """A request that passed the token check and waits for a route slot
-    while the run is deregistered must not then use the key: RUN_GONE, and
-    no upstream call."""
     tok = env.register()
     env.transport.answers["https://api.exa.ai/search"] = (200, {"results": []})
     real = env.app._sems["exa"]
@@ -2063,9 +1949,9 @@ def test_euipo_auth_error_body_never_reaches_the_vm(env):
 
 
 def test_a_reply_is_not_held_behind_an_oauth_mint(env):
-    """Every reply is scrubbed of the cached OAuth tokens. Reading them
-    must not wait for a mint in flight (up to OAUTH_MINT_TIMEOUT_S): an
-    admin DELETE's reply then outlived the MCP's 5 s timeout."""
+    """Every reply is scrubbed of the cached OAuth tokens. Reading them must
+    not wait for a mint in flight, or an admin DELETE's reply outlives the
+    MCP's 5 s timeout."""
     minting, release = threading.Event(), threading.Event()
 
     def slow_auth(method, url, headers, body, timeout, impersonate):
@@ -2092,8 +1978,8 @@ def test_a_reply_is_not_held_behind_an_oauth_mint(env):
 
 
 def test_each_refusal_is_counted_once_in_the_run_summary(env):
-    """The server counts every RouteError a route raises; a route that also
-    counted it itself doubled the summary the budget re-fit reads."""
+    """The server counts every RouteError a route raises, so a route must not
+    count it too: the budget re-fit reads that summary."""
     tok = env.register(prompt_urls=["https://shop.example/"])
     env.scraper.replies["/session/open"] = (200, {"status": "ok", "session_id": "ab" * 8,
                                                   "final_url": "https://shop.example/",

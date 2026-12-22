@@ -1,12 +1,7 @@
-"""Register-search shims (PRV, EUIPO trademark, Bolagsverket) must mark their
-results as untrusted data, exactly like the exa / tavily / render / shopping
-shims do.
-
-Why: trademark and company names are free text that anyone can register, and
-the PRV / Bolagsverket rows are served from a SQLite cache on the shared, RW
-/tool-cache. The PostToolUse hook (agent/wrap-untrusted.py) only wraps exa and
-tavily, and Codex runs with hooks disabled, so the wrap has to come from the
-shim itself or the model sees the text bare.
+"""Register-search shims (PRV, EUIPO trademark, Bolagsverket) wrap their
+results as untrusted: names are free text anyone can register, and no hook
+wraps these shims (the PostToolUse hook covers only exa and tavily, and Codex
+runs without hooks).
 """
 from __future__ import annotations
 

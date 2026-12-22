@@ -1,19 +1,9 @@
-"""Hermetic exfil integration test: an injected agent cannot get a secret out.
+"""Hermetic exfil test: an injected agent cannot get a secret out.
 
-A scripted "injected agent" plays the attack through the real shims (their
-MCP tools/call dispatch) against the real broker (real TCP listener, real
-provenance gate, typed-text rules and budgets) in front of a fake scraper
-and a fake upstream that record every byte they receive. The secret is an
-opaque canary the injected page told the agent to leak to a callback host.
-
-Pass = every fetch attempt is refused with its reason, nothing the broker
-sends onward carries the callback host, and nothing sent to the scraper
-carries the canary. A search query is rewritten to plain words rather than
-refused, so the provider sees the canary as a search term (as it sees any
-prompt data) but never a URL it could crawl. Small fills are search-query
-shaped and allowed by design, so that channel is not closed but capped:
-what reaches the scraper is bounded by the run's typed-text budget, then
-refused.
+A scripted injected agent plays the attack through the real shims against
+the real broker, in front of a fake scraper and upstream that record every
+byte. Small query-shaped fills are allowed, so that channel is capped by the
+run's typed-text budget rather than closed.
 """
 from __future__ import annotations
 

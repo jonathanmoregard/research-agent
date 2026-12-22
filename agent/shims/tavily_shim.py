@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Stdio MCP server exposing Tavily search through the egress broker.
 
-The broker holds the Tavily key and makes the call (docs/egress-broker.md
-§2.3); this shim validates arguments, formats the results and wraps them
-as untrusted. There is no URL-extract tool: its crawler would fetch any
-URL the model writes.
+The broker holds the Tavily key and makes the call; this shim validates
+arguments, formats the results and wraps them as untrusted. There is no
+URL-extract tool: its crawler would fetch any URL the model writes.
 
 Protocol: MCP 2024-11-05 over stdio, JSON-RPC 2.0 line-delimited.
 """
