@@ -1,10 +1,6 @@
-"""Code-staleness reporting.
-
-The MCP server imports its Python from the working copy at spawn and then
-keeps it for the life of the session, while cron pulls the checkout every
-30 minutes. A drifted server must say so rather than answer silently with
-old code — that silence is what let a merged fix sit unapplied for three
-days on 2026-07-29..31.
+"""The MCP server keeps the Python it imported at spawn for the life of the
+session while cron keeps pulling the checkout, so a drifted server must say so
+rather than answer silently with old code.
 """
 from __future__ import annotations
 
@@ -14,7 +10,6 @@ import mcp_server.server as server
 
 
 def test_head_sha_reads_the_repo():
-    """Sanity: the helper agrees with git for this very checkout."""
     expected = subprocess.run(
         ["git", "-C", str(server._REPO_ROOT), "rev-parse", "--short", "HEAD"],
         capture_output=True, text=True, check=True,
@@ -99,16 +94,11 @@ def test_stamped_preserves_signature_for_schema_generation():
 
 
 def test_fastmcp_publishes_the_real_schema_over_the_wire():
-    """Signature transparency at the Python level is not the same as
-    what FastMCP actually publishes to a client. This asserts the
-    contract boundary a future FastMCP release could silently break by
-    reading `__signature__` directly and ignoring `__wrapped__`. We ask
-    the registered `mcp` object for its tool schemas and check the
-    parameters are still visible."""
+    """What FastMCP publishes can differ from the Python signature: a release that
+    read `__signature__` and ignored `__wrapped__` would hide the parameters."""
     import asyncio
 
     async def _list():
-        # FastMCP exposes tools via list_tools() on the server instance.
         return await server.mcp.list_tools()
 
     tools = asyncio.run(_list())

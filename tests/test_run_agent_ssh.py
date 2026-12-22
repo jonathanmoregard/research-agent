@@ -1,16 +1,5 @@
-"""Tests for the SSH transport in mcp_server.server._run_agent.
-
-Mocks subprocess.run so we can assert the exact ssh argv and stdin
-protocol without needing a running VM. Verifies:
-
-- ssh is invoked (not docker)
-- exactly four null-terminated fields land on stdin, in order:
-    claude_token, codex_auth_json, broker run token, prompt_body — and no third-party key, even when the
-    MCP's own environment holds them
-- RESEARCH_DEPTH is set on the remote command
-- uuid is passed as a positional arg
-- timeout propagates
-"""
+"""The SSH transport of mcp_server.server._run_agent, with subprocess.run
+mocked."""
 from __future__ import annotations
 
 import subprocess
@@ -175,7 +164,7 @@ def test_run_agent_timeout_propagates():
 
 
 def test_run_agent_missing_provider_auth_still_ships_four_fields(monkeypatch):
-    """With no provider auth anywhere the payload still has exactly five
+    """With no provider auth anywhere the payload still has exactly four
     NUL-terminated fields (empty auth fields), so the guest's reader never
     desynchronises; the agent then fails on auth with a clear error."""
     monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)

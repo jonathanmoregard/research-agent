@@ -98,8 +98,6 @@ def _worker():
     return w
 
 
-# ----- validation -----
-
 def test_validate_actions_ok():
     acts = [
         {"type": "goto", "url": "https://a.test/"},
@@ -132,8 +130,6 @@ def test_validate_names():
     _assert(not validate_run_id("A" * 32), "uppercase run_id accepted")
     _assert(not validate_run_id("short"), "short run_id accepted")
 
-
-# ----- session lifecycle -----
 
 def test_open_act_screenshot_close():
     w = _worker()
@@ -203,8 +199,6 @@ def test_idle_ttl_sweep():
         w.shutdown()
 
 
-# ----- artifact store -----
-
 def test_artifact_caps():
     st = ArtifactStore()
     run = "a" * 32
@@ -231,10 +225,7 @@ def test_artifact_dedup_name():
         pass
 
 
-# ----- regression: browser leak on failed open -----
-
 class _FailingPage(_FakePage):
-    """Page whose goto always raises."""
     def goto(self, url, **kw):
         raise RuntimeError("simulated goto failure")
 
@@ -265,7 +256,6 @@ def test_browser_leak_on_failed_open():
     _failing_made.clear(); _ok_made.clear()
     w.start()
     try:
-        # First open must raise
         raised = False
         try:
             w.submit({"op": "open", "url": "https://x.test/", "run_id": RUN})
@@ -274,7 +264,6 @@ def test_browser_leak_on_failed_open():
             _assert("simulated goto failure" in str(e), f"unexpected error: {e}")
         _assert(raised, "_open did not raise on goto failure")
 
-        # The failing browser must have been closed
         _assert(len(_failing_made) == 1, "failing browser not created")
         _assert(_failing_made[0].closed, "failing browser not closed after error")
 
@@ -290,10 +279,7 @@ def test_browser_leak_on_failed_open():
         w.shutdown()
 
 
-# ----- act budget (review fix: bounded per-call execution) -----
-
 def test_act_budget_exceeded():
-    """An exhausted act budget must fail before running the action."""
     w = BrowserWorker(browser_factory=_fake_factory, idle_ttl_s=9999,
                       act_budget_ms=0)
     w.start()
@@ -342,8 +328,6 @@ def test_act_timeout_clamped_to_remaining_budget():
         w.shutdown()
 
 
-# ----- run binding, nav gate, snapping (docs/egress-broker.md §4) -----
-
 def test_session_ops_refuse_another_run():
     w = _worker()
     try:
@@ -363,8 +347,6 @@ def test_session_ops_refuse_another_run():
 
 
 def test_bound_session_refuses_a_caller_that_names_no_run():
-    """A caller that names no run cannot drive a session: every session is
-    bound to the run that opened it."""
     w = _worker()
     try:
         sid = w.submit({"op": "open", "url": "https://x.test/", "run_id": RUN})["session_id"]
@@ -487,11 +469,11 @@ def test_act_reports_blocked_navigation():
         w.shutdown()
 
 
-# ----- regression: a refused navigation does not stall open/act goto (R13) -----
-# Real chromium-1248: an inline script that sets location while the page is
-# still parsing, refused by the nav gate, leaves DOMContentLoaded unreported
-# to Playwright for good; goto(wait_until="domcontentloaded") ran to its
-# timeout. The fake page reproduces that: its load-state wait never resolves.
+# A refused navigation must not stall open/act goto. In chromium, an inline
+# script that sets location while the page is still parsing, refused by the
+# nav gate, leaves DOMContentLoaded unreported to Playwright, so
+# goto(wait_until="domcontentloaded") runs to its timeout. The fake page's
+# load-state wait never resolves.
 
 _PWTimeoutError = type("TimeoutError", (Exception,), {})  # playwright's, by name
 
@@ -527,7 +509,7 @@ class _StallPage(_FakePage):
             self.navigate(self.inline_nav)
         if wait_until != "commit":
             # Playwright's own lifecycle wait: it sees no event for a
-            # document whose inline navigation was refused (R13).
+            # document whose inline navigation was refused.
             self.wait_for_load_state(wait_until, timeout=timeout)
     def wait_for_load_state(self, state, timeout=None, **kw):
         self.lifecycle_waits += 1
@@ -587,9 +569,9 @@ def test_a_navigation_refused_during_load_does_not_stall_open_or_act_goto(monkey
 
 
 def test_an_earlier_refusal_does_not_vouch_for_the_act_goto(monkeypatch):
-    # M1: act = [a refused click, goto Y]. Y loads slowly (deferred
-    # scripts); the goto must still wait for Y's own DOMContentLoaded, not
-    # take the click's refusal as Y's stall.
+    # act = [a refused click, goto Y]. Y loads slowly (deferred scripts); the
+    # goto must still wait for Y's own DOMContentLoaded, not take the click's
+    # refusal as Y's stall.
     import netguard
     monkeypatch.setattr(netguard, "is_blocked_host", lambda h: False)
     w = BrowserWorker(browser_factory=_StallBrowser, idle_ttl_s=9999)
@@ -611,14 +593,6 @@ def test_an_earlier_refusal_does_not_vouch_for_the_act_goto(monkeypatch):
         w.shutdown()
 
 
-# ----- a document replaced under a content read is not a failure -----
-# A load wait can end on a refused navigation while the page's own script
-# goes on to a permitted one, so the observation's reads can race its
-# commit. Real chromium-1248, a page navigating every ~3 ms: page.title()
-# never failed (8736 reads), page.evaluate raised "Execution context was
-# destroyed" (377 of 1867). page_links is the only evaluate-based read on
-# the gated paths; it must yield no links, never fail the observation.
-
 def test_harvested_links_are_bounded_in_bytes_not_only_in_count():
     """MAX_LINKS hrefs of unbounded length would make one observation larger
     than the broker reads (MAX_SCRAPER_REPLY_BYTES) and fail it whole. A link
@@ -639,6 +613,11 @@ def test_harvested_links_are_bounded_in_bytes_not_only_in_count():
             f"the page script is not told the length bound: {seen['arg']!r}")
 
 
+# A load wait can end on a refused navigation while the page's own script goes
+# on to a permitted one, so a read can race the commit: in chromium,
+# page.evaluate can then raise "Execution context was destroyed". page_links is
+# the only evaluate-based read on the gated paths; it must yield no links, never
+# fail the observation.
 def test_a_document_replaced_under_the_links_read_yields_no_links():
     from sessions import page_links
 
@@ -650,11 +629,10 @@ def test_a_document_replaced_under_the_links_read_yields_no_links():
     _assert(page_links(_Page()) == [], "a racing commit failed the observation")
 
 
-# ----- regression: a fragment never reaches page.goto (C1, defence in depth) -----
-# The broker forwards only normalized, fragment-free URLs, but the scraper must
-# not rely on that: a `#<bytes>` tail on a ledgered URL reaches the page's own
-# script via location.hash, and the nav gate (which compares normalized URLs)
-# cannot see it.
+# A fragment never reaches page.goto. The broker forwards only normalized,
+# fragment-free URLs, but the scraper must not rely on that: a `#<bytes>` tail
+# on a ledgered URL reaches the page's own script via location.hash, and the
+# nav gate (which compares normalized URLs) cannot see it.
 
 _FRAGMENT = "A" * 2000
 
@@ -677,8 +655,8 @@ def test_open_and_act_goto_never_hand_a_fragment_to_page_goto():
 
 
 def test_every_scraper_goto_strips_the_fragment():
-    # Structural pin for the class: every page.goto in the scraper takes either
-    # a literal or the fragment-free form of the URL, never the raw string.
+    # Every page.goto in the scraper takes either a literal or the
+    # fragment-free form of the URL, never the raw string.
     import re as _re
     for name in ("server.py", "sessions.py"):
         src = (REPO_ROOT / "scraper" / name).read_text()
@@ -692,7 +670,7 @@ def test_every_scraper_goto_strips_the_fragment():
                     f"{name}: page.goto({arg}) hands a literal fragment to the page")
 
 
-# ----- regression: non-ASCII paths make one ledger key, not two (C3) -----
+# Non-ASCII paths make one ledger key, not two.
 
 _RAW = "https://sv.wikipedia.org/wiki/Malmö"
 _ENC = "https://sv.wikipedia.org/wiki/Malm%C3%B6"   # what chromium's request.url carries
@@ -745,7 +723,7 @@ def test_route_handler_admits_the_chromium_encoded_entry_navigation(monkeypatch)
             w.shutdown()
 
 
-# ----- regression: every session is gated, and a bad policy fails closed -----
+# Every session is gated, and a bad policy fails closed.
 
 _CROSS = "https://other-site.test/article?id=7"
 
@@ -819,8 +797,6 @@ def test_a_broker_session_with_a_bad_policy_still_fails_closed(monkeypatch):
     _assert(verdict == ("continue",), f"act without policy dropped the snapshot: {verdict}")
 
 
-
-# ----- regression: submit-after-shutdown hangs -----
 
 def test_submit_after_shutdown_raises_fast():
     """submit() after shutdown must raise RuntimeError promptly (< 2 s)."""

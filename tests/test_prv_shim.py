@@ -1,5 +1,4 @@
-"""Tests for prv_shim pure helpers — ST.66 XML parsing (against the
-schema observed live on the PRV FTP 2026-07-06), row mapping, and
+"""Tests for prv_shim pure helpers: ST.66 XML parsing, row mapping and
 formatting. No network.
 
 Use: uv run python3 tests/test_prv_shim.py
@@ -24,7 +23,7 @@ def _assert(cond: bool, msg: str) -> None:
         sys.exit(1)
 
 
-# Trimmed real-world structure (observed on the FTP, 2026-07-06).
+# Trimmed real-world structure from the FTP export.
 _XML = b"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <ns2:Transaction xmlns:ns2="http://www.oami.europa.eu/TM-Search">
   <TradeMarkTransactionBody><TransactionContentDetails><TransactionData>

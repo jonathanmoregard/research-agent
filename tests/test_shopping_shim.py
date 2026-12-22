@@ -1,12 +1,8 @@
-"""Tests for the shopping shim (eBay Browse, Tradera v4) and the pure
-request and link helpers it relies on in the broker (broker/marketplaces.py).
+"""Tests for the shopping shim (eBay Browse, Tradera v4) and the broker's
+request and link helpers it relies on (broker/marketplaces.py).
 
-No network: `broker_client.post` is replaced with a fake broker that
-answers what the broker would, shaped by the broker's own trimming
-functions. The broker's budget, pacing and refusal close are tested in
-tests/test_broker.py. Here: tool arguments cannot add filter clauses,
-seller text cannot escape the untrusted wrap, every listing carries a usable
-link or none, and the shim only ever reads.
+`broker_client.post` is replaced with a fake broker that answers through the
+broker's own trimming functions; budgets and pacing are in tests/test_broker.py.
 """
 from __future__ import annotations
 
@@ -85,7 +81,7 @@ EBAY_PAGE = {
 
 
 
-# ----- the shim only reads, and only through the broker ---------------------
+# The shim only reads, and only through the broker.
 
 def test_each_tool_posts_its_arguments_to_its_broker_route(monkeypatch):
     fake = _broker(monkeypatch, [ebay_reply(EBAY_PAGE), tradera_reply(TRADERA_PAGE)])
@@ -109,7 +105,7 @@ def test_ebay_defaults_to_german_site_delivering_to_sweden():
     assert "deliveryCountry:SE" in qs["filter"][0]
 
 
-# ----- arguments cannot widen the filter -------------------------------
+# Arguments cannot widen the filter.
 
 @pytest.mark.parametrize("args", [
     {"query": "x", "conditions": ["NEW},sellers:{evil"]},
@@ -155,8 +151,6 @@ def test_tradera_query_text_stays_inside_the_query_parameter():
     }
 
 
-# ----- output -----------------------------------------------------------
-
 def test_ebay_output_carries_what_a_shopper_compares(monkeypatch):
     _broker(monkeypatch, [ebay_reply(EBAY_PAGE)])
     out = shim._tool_ebay_search({"query": "leinenhemd"})
@@ -196,8 +190,6 @@ def test_long_seller_text_is_clipped(monkeypatch):
 def test_odd_response_shapes_do_not_crash(body):
     assert isinstance(shim.format_ebay_items(body), str)
 
-
-# ----- Tradera ----------------------------------------------------------
 
 # Shaped like Tradera's documented v4 SearchResult / SearchItem (camelCase).
 TRADERA_PAGE = {
@@ -345,7 +337,7 @@ def test_tradera_raw_fallback_stays_inside_the_wrap(monkeypatch):
     assert len(out) < 6000
 
 
-# ----- error bodies and URLs are marketplace-controlled too --------------
+# Error bodies and URLs are marketplace-controlled too.
 
 def _call_tool(name: str, arguments: dict, capsys) -> dict:
     """Run one tools/call through the real MCP handler; return its result."""
@@ -391,15 +383,13 @@ def test_a_listing_url_is_shown_exactly_or_not_at_all(url, shown):
     assert url[:40] + "…" not in out and (shown or url[:30] not in out)
 
 
-# ----- MCP surface ------------------------------------------------------
-
 def test_every_listed_tool_is_implemented_and_is_a_search():
     names = {t["name"] for t in shim.TOOLS}
     assert names == set(shim.TOOL_IMPL)
     assert all(n.endswith("_search") for n in names)
 
 
-# ----- eBay listing links are short canonical /itm/<id> URLs ---------------
+# eBay listing links are short canonical /itm/<id> URLs.
 
 _EBAY_FIXTURE = pathlib.Path(__file__).parent / "fixtures" / "ebay_item_summary_de.json"
 _TRACKED = ("https://www.ebay.co.uk/itm/315512345678?hash=item4975b2c1de:g:xyz"

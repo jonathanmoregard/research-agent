@@ -1,17 +1,7 @@
-"""retry_research must not turn a stochastic detector into a best-of-N lottery.
-
-Security review 2026-10-03 (C-1): a reject is re-scanned from the same bytes
-on every `retry_research` call, with no memory of earlier verdicts. The
-honeypot layer samples at the provider default temperature, so an injection
-it catches only some of the time is delivered after enough retries.
-
-Policy under test:
-  - a CONTENT-derived reject (a detection) may be re-scanned at most
-    RESEARCH_MAX_CONTENT_RETRIES times (default 1, so one false-positive
-    resample survives);
-  - an INFRA reject (scanner outage) stays retryable without limit, because
-    the report was never actually judged;
-  - the refusal leaks nothing and leaves the report in quarantine.
+"""retry_research must not turn a stochastic detector into a best-of-N lottery:
+the honeypot samples at provider-default temperature, so re-scanning the same
+bytes until one sample misses would deliver an injection it only sometimes
+catches. An infra reject stays retryable, since the report was never judged.
 """
 from __future__ import annotations
 
@@ -127,8 +117,6 @@ def test_provider_outage_skip_stays_free(env, monkeypatch):
 
 
 def test_concurrent_retries_get_one_draw(env, monkeypatch):
-    """Refuter (Codex): two simultaneous retries both read content_retries=0
-    and each got an independent stochastic draw."""
     import threading
     import time
     _first_reject(monkeypatch, DETECTION)

@@ -1,11 +1,9 @@
 """Regression tests for the scraper's SSRF gate (scraper/netguard.py).
 
-The scraper VM sits behind QEMU SLIRP, where 10.0.2.2 is the HOST's
-loopback: before this gate, render_page("http://10.0.2.2:<port>/") returned
-the body of whatever listened on the host's 127.0.0.1. These tests pin the
-invariant "only public unicast destinations", including the indirect
-routes: a hostname that resolves to a private address, a redirect chain
-that ends (or passes) there, and subresource requests a page makes.
+In the scraper VM, QEMU SLIRP maps 10.0.2.2 to the host's loopback, so only
+public unicast destinations may pass, including the indirect routes: a
+hostname that resolves to a private address, a redirect chain that ends (or
+passes) there, and subresource requests a page makes.
 """
 from __future__ import annotations
 
@@ -116,13 +114,13 @@ def test_url_gate_refuses(url):
 
 
 def test_http_api_gate_refuses_host_loopback_url():
-    # The exact URL shape the live oracle used against the scraper API.
+    # A host-loopback URL through SLIRP, as a probe of the scraper API would send.
     h = server.Handler.__new__(server.Handler)
     assert h._check_url_host("http://10.0.2.2:18777/") == "host not allowed"
     assert h._check_url_host(f"http://{PUBLIC}/") is None
 
 
-# --- redirect chains (Playwright does not route redirect hops) -------------
+# Playwright does not route redirect hops.
 
 class _Req:
     def __init__(self, url, redirected_from=None):
@@ -201,8 +199,8 @@ def test_render_withholds_page_redirected_to_private(monkeypatch):
 
 
 def test_render_never_hands_a_fragment_to_page_goto(monkeypatch):
-    """C1 defence in depth: chromium never sends a fragment, but the page's
-    own script reads location.hash, so the scraper strips it itself."""
+    """Chromium never sends a fragment, but the page's own script reads
+    location.hash, so the scraper strips it itself."""
     seen = []
 
     class Page:
@@ -294,8 +292,6 @@ def test_broker_intercept_with_an_empty_policy_fails_closed(monkeypatch):
     assert pred("https://other-site.test/a")
 
 
-# --- per-request guard ------------------------------------------------------
-
 class _Route:
     def __init__(self, url):
         self.request = types.SimpleNamespace(url=url)
@@ -308,8 +304,8 @@ class _Route:
     def continue_(self):
         self.outcome = "continue"
     def fulfill(self, status=200, body=""):
-        # A local 204 kept the page too, but chromium drops that navigation
-        # without telling Playwright: the click that caused it hung.
+        # A local 204 would keep the page too, but chromium drops that navigation
+        # without telling Playwright, so the click that caused it hangs.
         self.outcome = "fulfill"
 
 
@@ -338,9 +334,9 @@ def test_request_guard(guard, url, outcome):
 
 
 class _NavRequest:
-    """Shaped like playwright's Request (1.64): `.frame` raises for a service
-    worker request AND for a navigation issued before its frame's page
-    exists — a popup's first navigation (window.open, target=_blank)."""
+    """Shaped like playwright's Request: `.frame` raises for a service worker
+    request and for a navigation issued before its frame's page exists (a
+    popup's first navigation: window.open, target=_blank)."""
 
     def __init__(self, url, *, nav=True, main=True, method="GET", frameless=False,
                  service_worker=False, page=None):
@@ -409,13 +405,11 @@ def test_a_blocked_destination_is_not_mistaken_for_a_refused_navigation():
     assert reasons == ["blockedbyclient"]
 
 
-# --- a refused navigation must not stall the wait for a load state ----------
-# Real chromium-1248, raw CDP: a navigation refused while the document is
-# still parsing (an inline script setting location) leaves that document
-# with no DOMContentLoaded or load event at all; page.goto(wait_until=
-# "domcontentloaded") ran to its timeout. Before the nav gate that
-# navigation was simply followed. The guard's own decisions say which
-# document is stalled (netguard.LoadWatch); the document is never read.
+# A navigation refused while the document is still parsing (an inline script
+# setting location) leaves that document with no DOMContentLoaded or load
+# event, so a wait for either would run to its timeout. The guard's own
+# decisions say which document is stalled (netguard.LoadWatch); the document
+# is never read.
 
 # Playwright's TimeoutError, which netguard matches by name.
 _PWTimeoutError = type("TimeoutError", (Exception,), {})
@@ -479,8 +473,8 @@ class _GatedPage:
 
     def evaluate(self, js, *a):
         if js == "document.readyState":
-            # readyState is no witness: a same-document navigation or a
-            # hanging subresource made it lie both ways (R15 review).
+            # readyState is no witness: a same-document navigation or a hanging
+            # subresource makes it lie both ways.
             raise AssertionError("the load wait read the document")
         return []
 
@@ -537,9 +531,9 @@ def test_another_pages_refusal_does_not_stall_this_one(kw):
 
 @pytest.mark.parametrize("state", ["domcontentloaded", "load"])
 def test_a_stalled_document_ends_the_wait_at_once(state):
-    # The refusal may land before the wait starts: a click returns ~2 ms
-    # after the self-refusal of the page it opened (real chromium-1248), so
-    # [click, wait_for_load_state] must not wait for an event that never comes.
+    # The refusal may land before the wait starts (a click returns about 2 ms
+    # after the self-refusal of the page it opened), so [click,
+    # wait_for_load_state] must not wait for an event that never comes.
     page, watch = _stalled_page()
     t0 = time.monotonic()
     netguard.wait_for_load(page, state, 30000, watch)
@@ -573,9 +567,8 @@ def test_a_refusal_during_the_last_slice_ends_the_wait_not_a_timeout(timeout_ms)
 
 
 def test_a_same_document_navigation_does_not_unstall_the_wait():
-    # R15 HIGH: location.href = off-ledger (refused), then replaceState 50 ms
-    # later. Playwright fires framenavigated for it; the document is the same
-    # stalled one, and the open ran to its timeout.
+    # location.href = off-ledger (refused), then replaceState 50 ms later:
+    # Playwright fires framenavigated, but the document is the same stalled one.
     page, watch = _stalled_page()
     page.commit(LEDGERED + "/x")
     t0 = time.monotonic()
@@ -594,8 +587,8 @@ def test_goto_commits_then_waits_without_stalling_on_a_refusal():
 
 
 def test_an_earlier_refusal_does_not_vouch_for_the_next_document():
-    # M1: act = [a refused click, goto Y]; Y loads slowly (deferred scripts).
-    # The goto must wait for Y's DOMContentLoaded.
+    # act = [a refused click, goto Y]; Y loads slowly (deferred scripts). The goto
+    # must wait for Y's DOMContentLoaded.
     page, watch = _stalled_page(lifecycle_after=3)
     netguard.goto(page, LEDGERED_Y, "domcontentloaded", 30000, watch)
     assert page.url == LEDGERED_Y and not watch.stalled
@@ -603,8 +596,8 @@ def test_an_earlier_refusal_does_not_vouch_for_the_next_document():
 
 
 def test_a_permitted_navigation_in_flight_is_waited_for():
-    # M2: refusal on A, then a permitted navigation to B starts (slow first
-    # byte); the wait must follow B's lifecycle.
+    # Refusal on A, then a permitted navigation to B starts (slow first byte); the
+    # wait must follow B's lifecycle.
     page, watch = _stalled_page(lifecycle_after=3)
     assert page.navigate(LEDGERED_Y) == "continue"   # B requested, not committed
     netguard.wait_for_load(page, "load", 30000, watch)
@@ -620,9 +613,8 @@ def test_without_a_refusal_the_lifecycle_alone_decides():
 
 
 def test_a_refusal_does_not_cut_a_networkidle_wait():
-    # chromium still reports networkidle for a stalled document (plain
-    # wait_for_load_state("networkidle") returned at 0.51 s, chromium-1248);
-    # cutting it would end an intercept's wait for the page's XHRs.
+    # chromium still reports networkidle for a stalled document; cutting it would
+    # end an intercept's wait for the page's XHRs.
     page, watch = _stalled_page(lifecycle_after=3)
     netguard.wait_for_load(page, "networkidle", 30000, watch)
     assert len(page.waits) == 3
@@ -642,9 +634,9 @@ def test_a_wait_failure_that_is_not_a_timeout_is_raised_at_once():
 
 def test_a_navigation_refused_during_load_does_not_stall_intercept(monkeypatch):
     """intercept() end to end on a fake browser: the page's inline script
-    navigates off-ledger while parsing, the gate refuses it, and chromium
-    never reports DOMContentLoaded. Both the goto and a later
-    wait_for_load_state action used to run to their timeouts."""
+    navigates off-ledger while parsing, the gate refuses it, and chromium never
+    reports DOMContentLoaded. Neither the goto nor a later wait_for_load_state
+    action may run to its timeout."""
     start = LEDGERED
     holder = {}
 
@@ -700,8 +692,6 @@ def test_every_blocked_net_is_actually_rejected():
     assert not netguard.is_blocked_ip(ipaddress.ip_address(PUBLIC))
 
 
-# --- typed text bound -------------------------------------------------------
-
 CANARY = "canary" + "0a1b2c3d" * 4
 
 
@@ -745,9 +735,9 @@ def test_intercept_actions_refuse_key_shaped_fill():
 
 
 def test_every_browser_context_blocks_service_workers():
-    # G6: context.route does not see requests a service worker serves.
-    # Real-chromium check (allow vs block) lives in the local probe; this
-    # pins that no new_context call forgets the flag.
+    # context.route does not see requests a service worker serves. The
+    # real-chromium check lives in the local probe; this pins that no
+    # new_context call forgets the flag.
     for name in ("server.py", "sessions.py"):
         src = (REPO_ROOT / "scraper" / name).read_text()
         chunks = src.split("new_context(")[1:]

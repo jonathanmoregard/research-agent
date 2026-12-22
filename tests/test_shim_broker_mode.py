@@ -84,8 +84,6 @@ def _only(b):
     return path, body
 
 
-# --- keyed search ----------------------------------------------------------------
-
 def test_exa_goes_to_the_broker(broker, capsys):
     broker.answer("/v1/exa/search", {"results": [
         {"title": "T", "url": "https://a.example/x", "publishedDate": "", "author": "",
@@ -171,8 +169,6 @@ def test_trademark_goes_to_the_broker(broker, capsys):
     assert "ACME" in text and "app 0181" in text and "owner Acme AB" in text
 
 
-# --- scraper routes -----------------------------------------------------------------
-
 SID = "ab" * 8
 PNG = "iVBORw0KGgo="
 
@@ -208,8 +204,6 @@ def test_render_tools_go_to_the_broker_without_run_id(broker, capsys, monkeypatc
     assert got_path == path and got_body == body
     assert "run_id" not in json.dumps(got_body)
 
-
-# --- errors (§2.6) --------------------------------------------------------------------
 
 def test_gate_refusal_is_the_tool_result(broker, capsys):
     msg = ("render_page refused by the provenance gate: URL did not come from the prompt\n"
@@ -255,8 +249,6 @@ def test_broker_down_is_infra_unavailable(broker, monkeypatch, capsys):
         assert err and "broker unavailable (infra)" in text, (tool, text)
 
 
-# --- no token, no key, no direct path ------------------------------------------------
-
 def test_without_a_token_every_tool_refuses_and_sends_nothing(broker, monkeypatch, capsys):
     """A jail without a run token means the MCP server that started the run
     predates the broker. Every tool says so and nothing is sent."""
@@ -289,10 +281,8 @@ def test_no_broker_shim_holds_a_key_or_a_direct_path(name):
     assert "broker_client.post(" in src
 
 
-# --- contracts ------------------------------------------------------------------------
-
 def test_shim_timeouts_mirror_the_broker():
-    """§2.3 shim waits are mirrored here (the jail cannot import broker/)."""
+    """The shim's waits mirror the broker's config (the jail cannot import broker/)."""
     from agent.shims import broker_client as bc
     assert bc.KEYED_TIMEOUT_S == config.SHIM_KEYED_TIMEOUT_S
     assert bc.SCRAPER_TIMEOUT_S == config.SHIM_SCRAPER_TIMEOUT_S
@@ -310,9 +300,9 @@ def _cyrillic_prompt_decisions(prompt_chars: int) -> dict:
 
 @pytest.mark.parametrize("prompt_chars", [1000, 4500])
 def test_decisions_the_shim_accepts_the_broker_accepts(prompt_chars):
-    """The shim and the broker measure `decisions` the same way: the shim
-    passed a 4500-char Cyrillic decisionPrompt (within its char limits)
-    that the broker refused as over 24 KiB of escaped JSON."""
+    """The shim and the broker must agree on `decisions`. A 4500-char Cyrillic
+    decisionPrompt is within the shim's char limits but over the broker's cap in
+    escaped JSON bytes, where each such character counts 6."""
     from broker import search
     from broker.runs import RouteError
     d = _cyrillic_prompt_decisions(prompt_chars)
@@ -343,8 +333,6 @@ def test_mcp_json_has_no_env():
     cfg = json.loads((REPO / "agent" / ".mcp.json").read_text())
     assert all("env" not in s for s in cfg["mcpServers"].values())
 
-
-# --- close-out review: page-text answers fit the tool-result limit -------------------
 
 def test_exa_full_text_of_many_results_fits_the_agent_output_cap(broker, capsys):
     """15 results x 8000 chars of fullText is ~120 KB, over the tool-result

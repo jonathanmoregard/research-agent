@@ -1,10 +1,8 @@
 """render_page text mode and agent-sized output for render_page / intercept_page.
 
-A shop search page renders to ~500 KB of HTML on one line. That overflowed
-the agent's tool-result limit, got spooled to a file the agent could not
-slice, and no listing was ever read. These tests pin the contract that fixes
-it: render_page answers with the page's visible text by default, every
-answer fits AGENT_OUTPUT_BYTES, and a long page can be read in slices.
+render_page answers with the page's visible text by default, every answer fits
+AGENT_OUTPUT_BYTES, and a long page is read in slices. A shop search page is
+about 500 KB of HTML on one line, which a spooled tool result cannot slice.
 """
 from __future__ import annotations
 

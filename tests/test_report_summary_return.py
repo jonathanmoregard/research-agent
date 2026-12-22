@@ -1,10 +1,6 @@
-"""Success responses keep the full report on disk and inline only a summary.
-
-A delivered report is 2-10k tokens. By default `research` / `retry_research`
-return `report_path`, `report_chars` and a short wrapped `summary` taken from
-the scanner's sanitized text; `inline_full=True` returns the whole wrapped
-report as `report` instead. Whatever goes inline is framed exactly like the
-on-disk file, and the on-disk file is unchanged by the choice.
+"""Success responses keep the full report on disk and inline only a summary
+(or, with `inline_full=True`, the whole report), framed exactly like the
+on-disk file, which the choice leaves unchanged.
 """
 from __future__ import annotations
 

@@ -1,16 +1,6 @@
-"""
-Regression test for `retry_research()`:
-
-  1. If the second scan still fails, caller gets ZERO bytes of the
-     quarantined content / matched snippet — only a generic error + the
-     same report_id. File stays in quarantine. A fresh audit.jsonl entry
-     is appended.
-  2. If the second scan passes, the report is delivered (wrapped) to
-     reports/<id>.md and the quarantine copy is gone.
-  3. Path-traversal / malformed `report_id` values are rejected before
-     any filesystem access.
-  4. A valid-shape but non-existent `report_id` returns a not-found error
-     without creating a spurious report file.
+"""Regression tests for `retry_research()`: no leak on a repeated reject,
+delivery on a pass, and refusal of malformed or unknown report_ids before any
+filesystem access.
 
 Run:
     uv run python3 tests/test_retry_no_leak.py
@@ -64,9 +54,7 @@ def _seed_quarantine(tmp: Path, report_id: str, body: str) -> Path:
 
 
 def _with_stub_scan(verdict_factory):
-    """Monkeypatch srv._scan_text to return the given verdict. Returns the
-    original so the caller can restore it.
-    """
+    """Stub srv._scan_text; returns the original for the caller to restore."""
     orig = srv._scan_text
     srv._scan_text = lambda text: verdict_factory()
     return orig
@@ -79,7 +67,7 @@ def _failures(results: list[str]) -> int:
 
 
 def case_retry_reject_no_leak(tmp: Path) -> list[str]:
-    """Scenario 1: scan fails again; must not leak canaries."""
+    """Scan fails again: no canary leaks, the file stays quarantined, and a fresh audit entry is appended."""
     report_id = "a" * 32
     srv.REPORTS_DIR = tmp
     quarantined = _seed_quarantine(tmp, report_id, CANARY_BODY)
@@ -119,7 +107,7 @@ def case_retry_reject_no_leak(tmp: Path) -> list[str]:
 
 
 def case_retry_pass_delivers(tmp: Path) -> list[str]:
-    """Scenario 2: scan passes; report moves to reports/ wrapped."""
+    """Scan passes; report moves to reports/ wrapped."""
     report_id = "b" * 32
     srv.REPORTS_DIR = tmp
     src = _seed_quarantine(tmp, report_id, CANARY_BODY)
@@ -159,7 +147,7 @@ def case_retry_pass_delivers(tmp: Path) -> list[str]:
 
 
 def case_retry_path_traversal(tmp: Path) -> list[str]:
-    """Scenario 3: malformed report_ids never touch the filesystem."""
+    """Malformed report_ids never touch the filesystem."""
     srv.REPORTS_DIR = tmp
     (tmp / "_quarantine").mkdir(exist_ok=True)
     # Plant a honey file *outside* the quarantine to prove path traversal
@@ -234,7 +222,7 @@ def case_retry_symlink_blocked(tmp: Path) -> list[str]:
 
 
 def case_retry_missing(tmp: Path) -> list[str]:
-    """Scenario 4: valid-shape id that doesn't exist in quarantine."""
+    """Valid-shape id that doesn't exist in quarantine: not-found, and no report file is created."""
     srv.REPORTS_DIR = tmp
     (tmp / "_quarantine").mkdir(exist_ok=True)
     orig_scan = _with_stub_scan(_fail_verdict)
@@ -280,9 +268,8 @@ if __name__ == "__main__":
 
 
 def test_script_cases(monkeypatch):
-    """Run the scenario cases under pytest too (they were script-only, so a
-    plain `pytest` collected nothing from this file). The scanner health gate
-    starts DEGRADED until the boot smoke passes; the cases stub the scan
-    itself, so they open the gate explicitly."""
+    """Run the scenario cases under pytest. The scanner health gate starts
+    DEGRADED until the boot smoke passes; the cases stub the scan itself, so they
+    open the gate explicitly."""
     monkeypatch.setattr(srv, "_scanner_health_gate", lambda: (True, "ok"))
     assert main() == 0

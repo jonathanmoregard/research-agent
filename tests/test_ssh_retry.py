@@ -39,7 +39,7 @@ def test_rc255_exhausts_retries(monkeypatch):
     monkeypatch.setattr(server, "_wait_for_sshd", lambda h, p, t: False)
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: _Result(255))
     rc, _out = server._run_agent(prompt="x", report_id="0" * 32, depth="normal")
-    assert rc == 255  # gave up after retries, surfaced the transport failure
+    assert rc == 255
 
 
 def test_non255_does_not_retry(monkeypatch):
@@ -54,7 +54,7 @@ def test_non255_does_not_retry(monkeypatch):
     monkeypatch.setattr(subprocess, "run", lambda *a, **k: (calls.append(1), _Result(1))[1])
     rc, _out = server._run_agent(prompt="x", report_id="0" * 32, depth="normal")
     assert rc == 1
-    assert len(calls) == 1  # single dial, no retry
+    assert len(calls) == 1
 
 
 def _mock_sock(monkeypatch, banner: bytes):
@@ -83,7 +83,6 @@ def test_wait_for_sshd_returns_true_on_ssh_banner(monkeypatch):
 
 def test_wait_for_sshd_false_on_bare_tcp_accept(monkeypatch):
     # qemu SLIRP hostfwd accepts the TCP connection even when guest sshd is
-    # down — a bare accept with no SSH banner must NOT count as ready
-    # (the 2026-07-30 false-positive that made the retry fire into a dead VM).
+    # down, so a bare accept with no SSH banner must not count as ready.
     _mock_sock(monkeypatch, b"")
     assert server._wait_for_sshd("127.0.0.1", 2223, 1) is False
