@@ -337,8 +337,7 @@ class Template:
 _PAGE = r"[0-9]{1,3}"
 
 # Mirrors the Shopping routing table in agent/CLAUDE.md. A row added there
-# that renders a search URL needs a row here, or the gate refuses it
-# (tests/test_prompt_url_drift.py fails on such a row).
+# that renders a search URL needs a row here, or the gate refuses it.
 SHOP_TEMPLATES: tuple[Template, ...] = (
     Template("www.tradera.com", "/search", "q"),
     Template("www.amazon.se", "/s", "k", (("page", _PAGE),)),

@@ -664,8 +664,8 @@ class Handler(BaseHTTPRequestHandler):
             if verr is not None:
                 self._json(400, {"status": "error", "error": verr})
                 return
-            # A goto gets the same host check as /session/open; navigations from clicks
-            # and submits meet the worker's nav_policy gate instead.
+            # A goto names its URL up front, so it gets the same host check as
+            # /session/open.
             for a in actions:
                 if a["type"] == "goto":
                     if len(a["url"]) > MAX_URL_LEN:
