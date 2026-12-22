@@ -1,28 +1,12 @@
 """Setup/infra failures are agent-readable; detections stay opaque.
 
-The scanner rejects for two very different kinds of reason and they must
-not share a disposition:
-
-  * CONTENT-DERIVED (a detection) — `secret_shape:*`, `encoded_secret:*`,
-    `unicode_anomaly:*`, `lakera:prompt_attack`, honeypot triggers. The
-    reason is derived from attacker-controlled report bytes, so it stays
-    opaque and quarantine-only. Unchanged by this module's feature.
-
-  * SETUP / INFRA (an outage) — `*_unavailable:*` (including behind the
-    `honeypot:` / `l2_arbitration:` wrapper prefixes) plus the bare
-    `no-key` / `key-config-error` / `bad-response` codes. "This report was
-    blocked" is not the secret; the report's CONTENT is. So an outage
-    stays an outage even in a layer that only runs on already-flagged
-    text, and it is surfaced to the caller and logged at ERROR.
-
-Nothing free-form crosses the boundary. The raw reason is cast into a
-closed vocabulary (`_infra_diagnosis`) and only enum member values and a
-range-checked int are emitted, so a future upstream change that starts
-putting data in `reason` has no field to ride out on. The raw reason
-still reaches the isolation-zone audit record for a human.
-
-Fail-closed is unchanged in BOTH cases: the report is never delivered and
-is always quarantined. Only the *diagnosis* becomes visible.
+A content-derived reject (`secret_shape:*`, `lakera:prompt_attack`, honeypot
+triggers, ...) comes from attacker-controlled bytes, so it stays opaque. An
+outage (`*_unavailable:*`, also behind the `honeypot:` / `l2_arbitration:`
+prefixes, and the bare `no-key` / `key-config-error` / `bad-response` codes)
+is surfaced, but only as a closed vocabulary (`_infra_diagnosis`): enum
+values and a range-checked int, nothing passed through. Either way the
+report is quarantined and never delivered.
 """
 from __future__ import annotations
 
@@ -51,8 +35,8 @@ ALL_CANARIES = (
     CANARY_STATS,
 )
 
-# The opaque reject payload as it exists today. A content-derived reject
-# must stay byte-identical to this (modulo report_id / timings values).
+# The opaque reject payload. A content-derived reject must keep exactly this
+# shape (report_id / timings values aside).
 OPAQUE_KEYS = {"status", "error", "report_id", "timings_ms"}
 OPAQUE_ERROR = "scanner rejected report (quarantined)"
 
@@ -70,11 +54,8 @@ EXC_VALUES = set(srv._INFRA_EXC_TYPES) | {"other"}
 
 
 def _verdict(reason: str) -> Verdict:
-    """A failing Verdict stuffed with every forbidden field we know of.
-
-    Anything the implementation copies wholesale (rather than naming an
-    explicit allowlist of safe fields) drags a canary into the response.
-    """
+    """A failing Verdict carrying every forbidden field, so anything copied
+    wholesale instead of by an allowlist drags a canary into the response."""
     return Verdict(
         ok=False,
         reason=reason,
@@ -105,11 +86,6 @@ def _reject(monkeypatch, reason: str) -> dict:
 
 
 def _assert_closed_vocabulary(diag: dict) -> None:
-    """The invariant this whole design exists to create.
-
-    Every field is present in the hardcoded schema and every value is a
-    hardcoded member — no value is ever passed through from the input.
-    """
     assert INFRA_REQUIRED_FIELDS <= set(diag), diag
     assert set(diag) <= INFRA_REQUIRED_FIELDS | INFRA_OPTIONAL_FIELDS, diag
     assert diag["layer"] in LAYER_VALUES, diag
@@ -120,10 +96,6 @@ def _assert_closed_vocabulary(diag: dict) -> None:
         assert type(diag["http_status"]) is int, diag
         assert 100 <= diag["http_status"] <= 599, diag
 
-
-# --------------------------------------------------------------------------
-# The predicate
-# --------------------------------------------------------------------------
 
 INFRA_REASONS = [
     "lakera_unavailable:no-key",
@@ -149,14 +121,14 @@ INFRA_REASONS = [
     # reaches the server double-prefixed.
     "honeypot:honeypot_unavailable:tool_bait:unavailable:no-openai-api-key+skipped=6/6",
     "judge_unavailable:unhandled:RuntimeError",
-    # Arbitration only runs on already-flagged text, but "was blocked" is
-    # not the secret — a judge outage is an outage the operator must see.
-    # The shapes injection_scanner's judge emits under intercept's wrapper.
+    # Arbitration runs only on flagged text, but a judge outage is still an
+    # outage the operator must see. The shapes injection_scanner's judge emits
+    # under intercept's wrapper.
     "l2_arbitration:judge_unavailable:anthropic_haiku45:unhandled:RuntimeError",
     "l2_arbitration:judge_unavailable:openai_4o_mini:key-config-error",
     "l2_arbitration:judge_unavailable:openai_41_mini:api-error:RateLimitError:429",
     "l2_arbitration:judge_unavailable:panel-incomplete",
-    # Bare setup codes, in case a future call site emits one on its own.
+    # Bare setup codes, in case a call site emits one on its own.
     "no-key",
     "key-config-error",
     "bad-response",
@@ -202,10 +174,6 @@ def test_predicate_rejects_non_strings():
         assert srv._is_infra_reason(bogus) is False
 
 
-# --------------------------------------------------------------------------
-# The enum cast
-# --------------------------------------------------------------------------
-
 @pytest.mark.parametrize(
     "reason,expected",
     [
@@ -214,7 +182,7 @@ def test_predicate_rejects_non_strings():
             {"layer": "lakera", "condition": "unavailable",
              "exc_type": "HTTPError", "http_status": 429},
         ),
-        # The pre-sibling shape, with no trailing status, must still work.
+        # Without a trailing status.
         (
             "lakera_unavailable:HTTPError",
             {"layer": "lakera", "condition": "unavailable", "exc_type": "HTTPError"},
@@ -261,8 +229,8 @@ def test_predicate_rejects_non_strings():
             "honeypot:honeypot_unavailable:tool_bait:unavailable:anthropic-lib-missing+skipped=1/6",
             {"layer": "honeypot", "condition": "lib_missing"},
         ),
-        # The sibling branch appends the status inside the honeypot signal
-        # too, behind the `+skipped=` suffix.
+        # The status also appears inside the honeypot signal, behind the
+        # `+skipped=` suffix.
         (
             "honeypot:honeypot_unavailable:tool_bait:unavailable:"
             "anthropic-api-error:APIStatusError:503+skipped=2/6",
@@ -377,7 +345,6 @@ def test_diagnosis_parses_known_shapes(reason, expected):
 def test_unknown_layer_maps_to_other():
     diag = srv._infra_diagnosis("quantum_flux_unavailable:HTTPError:429")
     assert diag["layer"] == "other"
-    # ...and the rest of the parse still works.
     assert diag["exc_type"] == "HTTPError"
     assert diag["http_status"] == 429
     _assert_closed_vocabulary(diag)
@@ -408,9 +375,9 @@ def test_exc_type_absent_when_there_was_no_exception():
 @pytest.mark.parametrize(
     "tail",
     [
-        "99",                    # below the range
-        "600",                   # above the range
-        "1000000",               # far above
+        "99",
+        "600",
+        "1000000",
         "-1",                    # negative (not isdigit, then out of range)
         "4_2_9",                 # int() would accept this; isdigit() must not
         "٤٢٩",                   # non-ASCII digits
@@ -435,7 +402,6 @@ def test_good_http_status_is_kept(status):
 
 
 def test_diagnosis_is_total_and_never_passes_input_through():
-    """Fuzz-ish: no reason, however malformed, yields a non-whitelisted value."""
     poison = "PAYLOAD_LEAK_CANARY_zzz999"
     reasons = [
         f"lakera_unavailable:{poison}",
@@ -454,10 +420,6 @@ def test_diagnosis_is_total_and_never_passes_input_through():
         assert poison not in json.dumps(diag), reason
 
 
-# --------------------------------------------------------------------------
-# End-to-end through research()
-# --------------------------------------------------------------------------
-
 def test_infra_diagnosis_is_surfaced_to_caller(reports_dir, monkeypatch):
     result = _reject(monkeypatch, "lakera_unavailable:HTTPError:429")
     assert result["status"] == "error"
@@ -470,7 +432,8 @@ def test_infra_diagnosis_is_surfaced_to_caller(reports_dir, monkeypatch):
 
 
 def test_arbitration_outage_is_now_visible(reports_dir, monkeypatch):
-    """"Was blocked" is not the secret — a judge outage must reach the caller."""
+    """A judge outage must reach the caller: that a report was blocked is
+    not the secret."""
     result = _reject(
         monkeypatch,
         "l2_arbitration:judge_unavailable:anthropic_haiku45:unhandled:RuntimeError",
@@ -544,20 +507,14 @@ def test_infra_response_carries_only_allowlisted_keys(reports_dir, monkeypatch):
 def test_every_infra_reason_emits_only_whitelisted_values(
     reports_dir, monkeypatch, reason
 ):
-    """The invariant this change exists to create, asserted end-to-end."""
     result = _reject(monkeypatch, reason)
     assert set(result) == OPAQUE_KEYS | {INFRA_KEY}
     _assert_closed_vocabulary(result[INFRA_KEY])
 
 
 def test_no_forbidden_field_reaches_the_caller(reports_dir, monkeypatch):
-    """Positive assertion: none of the audit-only fields ride the infra path.
-
-    `api_error_detail`, `honeypot_api_errors`, `raw_excerpt`,
-    `sanitized_text` and the report bytes carry provider error bodies that
-    can echo request fragments (injection-scanner 4cada8d added them as
-    audit-only for exactly that reason).
-    """
+    """None of the audit-only fields ride the infra path: they carry provider
+    error bodies that can echo request fragments."""
     result = _reject(monkeypatch, "lakera_unavailable:bad-response")
     blob = json.dumps(result)
     leaked = [c for c in ALL_CANARIES if c in blob]
@@ -601,7 +558,6 @@ def test_report_is_never_delivered_and_always_quarantined(
 
 
 def test_reject_response_default_is_unchanged():
-    """_reject_response with no infra reason must keep its old shape."""
     out = srv._reject_response("rid", 10, 0.0, 0.0)
     assert set(out) == OPAQUE_KEYS
     assert out["error"] == OPAQUE_ERROR
@@ -618,15 +574,10 @@ def test_scanner_transport_exception_types_are_named(exc):
         _assert_closed_vocabulary(diag)
 
 
-# --------------------------------------------------------------------------
-# Contract with the scanner: reasons produced by injection_scanner itself
-# --------------------------------------------------------------------------
-#
-# The literal strings above pin the parser; these pin the AGREEMENT. Each
-# reason is produced by the installed injection_scanner (real intercept +
-# judge aggregation, vendors and providers stubbed), so if the scanner's
-# judge-outage shape drifts the classification here fails instead of a
-# judge outage silently reading as a content-derived reject.
+# The literal strings above pin the parser; these pin the agreement with the
+# installed injection_scanner (real intercept and judge aggregation, vendors
+# stubbed), so a drift in its judge-outage shape fails here instead of
+# reading as a content-derived reject.
 
 
 def _scanner_arbitration_reason(monkeypatch, vote) -> str:

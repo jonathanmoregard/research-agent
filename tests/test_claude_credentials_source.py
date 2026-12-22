@@ -1,18 +1,5 @@
-"""Tests for sourcing claude-token from ~/.claude/.credentials.json.
-
-Behavior under test (mcp_server.server._secrets / _resolve_secret /
-_load_claude_credentials_token):
-
-- Reads `claudeAiOauth.accessToken` from the file when env is unset.
-- Re-resolves the token on every `_secrets()` call so a `claude /login`
-  refresh propagates without a server respawn.
-- Env (CLAUDE_CODE_OAUTH_TOKEN) takes precedence over the file.
-- Falls back to the keyring when both env and the file miss.
-- Symlinks at the credentials path are rejected (O_NOFOLLOW).
-- Missing file, oversized file, malformed JSON, or missing nested key
-  all fall through to the next source without raising.
-- The token value is never logged (sanity check: log file does not
-  contain the token bytes after a resolve).
+"""Tests for sourcing claude-token from ~/.claude/.credentials.json
+(mcp_server.server._secrets / _resolve_secret / _load_claude_credentials_token).
 """
 from __future__ import annotations
 
@@ -58,14 +45,11 @@ def test_credentials_file_provides_token_when_env_unset(fresh_server, tmp_path, 
 
 
 def test_credentials_file_beats_env_var_for_claude_token(fresh_server, tmp_path, monkeypatch):
-    """For claude-token *only*, the credentials file wins over the env var.
+    """For claude-token only, the credentials file wins over the env var.
 
-    The home-manager wrapper on dellan exports CLAUDE_CODE_OAUTH_TOKEN
-    from an agenix-decrypted file captured at activation time — that
-    value goes stale the moment Claude Code rotates the OAuth token.
-    Letting the file beat the env restores correctness without needing
-    the wrapper to drop its export. Other secrets (exa, tavily) don't
-    auto-refresh, so env-first remains correct there.
+    An exported CLAUDE_CODE_OAUTH_TOKEN goes stale when Claude Code rotates the
+    token; the file does not. Other secrets do not rotate, so env-first stays
+    right for them.
     """
     creds = tmp_path / ".credentials.json"
     _write_creds(creds, "from-creds-file")
@@ -77,9 +61,6 @@ def test_credentials_file_beats_env_var_for_claude_token(fresh_server, tmp_path,
 
 
 def test_env_var_used_when_credentials_file_missing(fresh_server, tmp_path, monkeypatch):
-    """When the credentials file is absent the env var still works —
-    keeps the legacy path operational (and useful for non-dellan
-    deployments that never run `claude /login`)."""
     missing = tmp_path / "does-not-exist.json"
     monkeypatch.setattr(fresh_server, "_CLAUDE_CREDENTIALS_PATH", missing)
     monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "from-env-fallback")
@@ -89,16 +70,12 @@ def test_env_var_used_when_credentials_file_missing(fresh_server, tmp_path, monk
 
 
 def test_null_claudeai_oauth_does_not_raise(fresh_server, tmp_path, monkeypatch):
-    """Regression: `claudeAiOauth: null` (or any non-dict shape) used to
-    raise AttributeError out of _load_claude_credentials_token because
-    `.get("claudeAiOauth", {}).get("accessToken")` chains a .get() on
-    None. The fix walks each level with `isinstance` before .get().
-    """
+    """`claudeAiOauth: null` (or any non-dict) must fall through, not raise
+    AttributeError from a chained .get()."""
     creds = tmp_path / ".credentials.json"
     creds.write_text(json.dumps({"claudeAiOauth": None}), encoding="utf-8")
     creds.chmod(0o600)
     monkeypatch.setattr(fresh_server, "_CLAUDE_CREDENTIALS_PATH", creds)
-    # Must not raise — must return None and fall through.
     assert fresh_server._load_claude_credentials_token() is None
 
 
@@ -150,7 +127,6 @@ def test_missing_credentials_file_falls_through_to_keyring(fresh_server, tmp_pat
 
 def test_credentials_file_with_missing_access_token_falls_through(fresh_server, tmp_path, monkeypatch):
     creds = tmp_path / ".credentials.json"
-    # Schema present but accessToken missing.
     creds.write_text(json.dumps({"claudeAiOauth": {"refreshToken": "rt"}}), encoding="utf-8")
     creds.chmod(0o600)
     monkeypatch.setattr(fresh_server, "_CLAUDE_CREDENTIALS_PATH", creds)
@@ -199,19 +175,12 @@ def test_credentials_file_symlink_is_rejected(fresh_server, tmp_path, monkeypatc
 
 
 def test_token_value_never_appears_in_log_file(fresh_server, tmp_path, monkeypatch):
-    """A successful resolve must not write the token bytes to server.log.
-
-    Doesn't verify every log handler — just that the file logger
-    installed at module import time doesn't carry the secret. Smoke
-    check; defense in depth against accidental %s formatting of the
-    secret value into a log message.
-    """
+    """A successful resolve must not write the token bytes to server.log; only
+    the module's file handler is checked."""
     log_path = tmp_path / "server.log"
     monkeypatch.setenv("RESEARCH_AGENT_LOG", str(log_path))
 
-    # Re-install the file handler against the test path. The module's
-    # global handler points at the old path; install a fresh handler
-    # rooted at our temp file.
+    # Point the module's file handler at the test path.
     fresh_server._LOG.handlers.clear()
     setattr(fresh_server._LOG, "_ra_handler_installed", False)
     fresh_server._LOG_PATH = log_path

@@ -1,11 +1,9 @@
 """The suite-wide network guard fires.
 
-Standing directive: no test, locally or in CI, opens a real network
-connection. tests/conftest.py enforces it for Python sockets and for
-curl_cffi, whose libcurl opens sockets in C where a `socket` patch never
-looks. Every target here is refused before any packet: the guard checks the
-address, not the outcome. 192.0.2.0/24 is TEST-NET-1 (RFC 5737); the named
-target is the real one T-1 reached.
+tests/conftest.py refuses real network connections for Python sockets and
+for curl_cffi, whose libcurl opens sockets in C where a `socket` patch never
+looks. Every target is refused before any packet: the guard checks the
+address, not the outcome. 192.0.2.0/24 is TEST-NET-1 (RFC 5737).
 """
 from __future__ import annotations
 

@@ -1,13 +1,7 @@
 #!/usr/bin/env bash
-# Classifies the most-recent research-agent agent failure into a fixed,
-# safe-to-read category.
-#
-# Reads from the deny-listed audit log; writes ONLY the category enum +
-# counters (no raw bytes, no captures from agent output) to a path Claude
-# CAN read. Lets Claude triage a normal-call failure without ever loading
-# attacker-shaped agent stderr into its context.
-#
-# Output: ~/.cache/research-agent/last-failure-class.txt
+# Classifies the latest research-agent failure into a fixed category, so
+# Claude can triage it without reading attacker-shaped agent output: only the
+# label and counters reach ~/.cache/research-agent/last-failure-class.txt.
 set -euo pipefail
 
 DENY_DIR="/home/jonathan/Repos/research-agent/reports/_quarantine"
@@ -29,7 +23,7 @@ OUTPUT=$(jq -r '.output // ""' <<<"$LAST")
 HINT=$(jq -r '.hint // ""' <<<"$LAST")
 NBYTES=${#OUTPUT}
 
-# Closed-set classifier — fixed labels, no captures from $OUTPUT.
+# Fixed labels only; nothing from $OUTPUT is captured.
 classify() {
   local t="$1"
   if grep -qE 'REMOTE HOST IDENTIFICATION HAS CHANGED' <<<"$t"; then echo "ssh:host-key-changed"; return; fi
@@ -64,10 +58,9 @@ fingerprint() {
   local first_prefix=""
   if [[ -n "$t" ]]; then
     local first
-    # `|| true` survives a future `set -o pipefail`: head -n1 closes
-    # stdin early and the upstream printf gets SIGPIPE 141.
     first=$(printf '%s\n' "$t" | { head -n1 || true; })
-    # Only ASCII chars + ":" up to first ":" — captures shape like "claude" or "bwrap" or "Error".
+    # Leading letters and colons, at most 32: the shape ("claude",
+    # "bwrap:"), not content.
     first_prefix=$(printf '%s' "$first" | { sed -E 's/[^a-zA-Z:].*//' | head -c 32 || true; })
   fi
   printf 'lines=%s first_word=%s\n' "$lines" "${first_prefix:-none}"

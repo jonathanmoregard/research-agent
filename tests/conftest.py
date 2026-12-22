@@ -1,13 +1,10 @@
 """Suite-wide test isolation.
 
-`mcp_server.server` reads `RESEARCH_AGENT_LOG` at import and installs its
-file handler then, so the redirect has to happen here: pytest loads this
-file before any test module imports the server. Without it every test run
-appended boot and stage lines (fake `id=dddd…` reports included) to the real
-`~/.cache/research-agent/server.log`, the log operators triage production
-failures from. Set unconditionally, not `setdefault`, so an exported value
-pointing at the real log cannot leak through; subprocesses the tests spawn
-inherit it.
+`mcp_server.server` installs its log handler from `RESEARCH_AGENT_LOG` at
+import, and pytest loads this file before any test module imports it, so the
+redirect away from the real ~/.cache/research-agent/server.log happens here.
+Set unconditionally, not `setdefault`, so an exported value cannot leak
+through; spawned subprocesses inherit it.
 """
 from __future__ import annotations
 
@@ -95,15 +92,11 @@ def _broker_admin_server():
 
 @pytest.fixture(autouse=True)
 def broker_admin(_broker_admin_server, monkeypatch):
-    """Every test dials a fake broker admin socket, never this host's.
-
-    `_dial_agent` registers each ssh attempt at RESEARCH_BROKER_ADMIN; an
-    unpatched dial test on a host running the broker would register a run
-    with the REAL one. Point it at the fake, cleared per test; a test that
-    wants a missing broker points RESEARCH_BROKER_ADMIN elsewhere.
-    Nor this host's scraper: research() pulls and discards its artifacts at
-    127.0.0.1:8123 with the host bearer. No bearer file -> the pull fails
-    before it connects.
+    """Every test dials a fake broker admin socket, cleared per test, never
+    this host's: `_dial_agent` registers each ssh attempt at
+    RESEARCH_BROKER_ADMIN. A test that wants a missing broker points it
+    elsewhere. The scraper artifact pull fails before it connects, for lack of
+    a host bearer file.
     """
     _broker_admin_server.reset()
     monkeypatch.setenv("RESEARCH_BROKER_ADMIN", _broker_admin_server.server_address)

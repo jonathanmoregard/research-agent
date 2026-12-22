@@ -34,9 +34,7 @@ def resolve_path(ref: str) -> Path:
     if p.exists():
         return p
     quarantine = REPO_ROOT / "reports" / "_quarantine"
-    # Bare uuid or uuid.md. removesuffix, not rstrip: rstrip strips a CHARACTER
-    # SET, so an id ending in 'd', 'm' or '.' would be silently mangled
-    # (e.g. "…3ddd".rstrip(".md") -> "…3").
+    # Bare uuid or uuid.md. removesuffix, not rstrip, which strips a character set.
     stem = ref.removesuffix(".md")
     for candidate in (quarantine / f"{stem}.md", quarantine / ref):
         if candidate.exists():
@@ -54,16 +52,12 @@ def main() -> int:
     path = resolve_path(args.report)
     verdict = intercept_scan(path, use_honeypot=not args.no_honeypot)
 
-    # Never dump sanitized text — sanitize_stats contains the full cleaned
-    # text under `text` (a dataclass field), which defeats the quarantine if
-    # it reaches an interactive CC session. Strip it.
+    # sanitize_stats holds the full cleaned text under `text`, which must not
+    # reach an interactive session.
     stats = {k: v for k, v in verdict.sanitize_stats.items() if k != "text"}
 
-    # `verdict.reason` and `verdict.layers` entries embed up to 80 chars of
-    # matched rejected text (regex.py snippet + secret_shapes snippet). If
-    # rescan is ever invoked from inside a Claude Code session, stdout flows
-    # into that session's context and defeats the quarantine. Redact to the
-    # rule-name prefix only before printing.
+    # Reasons and layers embed snippets of the matched text, and stdout may land
+    # in a Claude Code session, so only rule names are printed.
     audit = {
         "path": str(path),
         "ok": verdict.ok,

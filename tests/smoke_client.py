@@ -1,12 +1,6 @@
-"""Smoke test: connect to the research-agent MCP server over stdio and
-exercise its tool surface.
-
-Verifies:
-  1. Server starts and speaks MCP.
-  2. `research` tool is advertised with the expected schema.
-  3. Calling `research(...)` returns a structured result (either success or
-     a clean error — the error path is expected when the container isn't
-     built yet).
+"""Smoke test: start the research-agent MCP server over stdio, check that
+`research` is advertised with the expected schema, and call it; a clean
+error counts as a structured result too.
 
 Run:
     uv run python3 tests/smoke_client.py

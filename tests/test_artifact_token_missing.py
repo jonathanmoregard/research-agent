@@ -1,13 +1,6 @@
-"""The artifact pull/clear calls are best-effort; a missing scraper bearer
-token must not turn a scanner reject (or a delivery) into an exception.
-
-fetch_artifacts / discard_artifacts built their request — and so read
-/var/lib/scraper-bearer/token — OUTSIDE their try blocks. On any host where
-that file is absent (scraper not deployed, token mid-rotation, CI) the
-reject path of `_scan_and_deliver` raised FileNotFoundError after
-quarantining instead of returning the generic reject. Found when the new CI
-ran the suite on a runner without the token (2026-10-04).
-"""
+"""The artifact pull/clear calls are best-effort: a missing scraper bearer
+token (scraper not deployed, token mid-rotation, CI) must not turn a scanner
+reject or a delivery into an exception."""
 from __future__ import annotations
 
 import sys
