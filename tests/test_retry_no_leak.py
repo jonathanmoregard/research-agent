@@ -1,6 +1,6 @@
 """Regression tests for `retry_research()`: no leak on a repeated reject,
-delivery on a pass, and refusal of malformed or unknown report_ids before any
-filesystem access.
+delivery on a pass, refusal of malformed report_ids before any filesystem
+access, and not-found for unknown ones without creating a report file.
 
 Run:
     uv run python3 tests/test_retry_no_leak.py

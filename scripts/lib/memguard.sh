@@ -21,8 +21,8 @@
 # K/M/G/T); "off", "none" or "0" disables the cap.
 MEMGUARD_DEFAULT_CAP="1536M"
 
-# 75 = EX_TEMPFAIL: retryable. 137/143 would look like an operator kill, and
-# 2-6 are run-agent.sh's argument errors.
+# 75 = EX_TEMPFAIL: retryable. 137/143 would look like an operator kill, and it
+# must stay clear of run-agent.sh's own exit codes.
 MEMGUARD_EXIT_MEMCAP=75
 
 # Must not contain "usage limit": mcp_server/server.py's `_hit_usage_limit`

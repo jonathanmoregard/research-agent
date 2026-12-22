@@ -27,9 +27,7 @@ _pw_sync.sync_playwright = _stub_sync_playwright
 sys.modules.setdefault("playwright", types.ModuleType("playwright"))
 sys.modules["playwright.sync_api"] = _pw_sync
 
-# Stub the token file before _load_token() runs at import. Assigned, not
-# setdefault: in a full-suite run the render-shim tests import first and point
-# this variable at a stub holding a different token.
+# Stub the token file before _load_token() runs at import.
 _TOKEN_FILE = REPO_ROOT / "tests" / "_scraper_token_stub"
 _TOKEN_FILE.write_text("stub-token-for-tests\n")
 import os

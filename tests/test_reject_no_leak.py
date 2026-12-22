@@ -1,6 +1,5 @@
-"""Every known leak surface on the reject path of `research()`: each case
-plants a canary the caller must never see and asserts the MCP return payload
-lacks it.
+"""Leak surfaces on the reject path of `research()`. Most cases plant a canary
+the caller must never see and assert the MCP return payload lacks it.
 
 Run:
     uv run python3 tests/test_reject_no_leak.py
@@ -453,9 +452,9 @@ def case_wrap_escape_rejected(tmp: Path) -> list[str]:
 
 
 def case_oversized_content_rejected(tmp: Path) -> list[str]:
-    """Reports larger than _MAX_CONTENT_BYTES quarantine without scanning: caps
-    memory and caller context, and defuses MCP-transport truncation that could
-    strip the closing wrap tag."""
+    """Reports over _MAX_CONTENT_BYTES are rejected unscanned and leave no
+    quarantine file, only a capped audit row: caps memory, caller context and disk,
+    and defuses MCP-transport truncation that could strip the closing wrap tag."""
     srv.REPORTS_DIR = tmp
     huge_body = "A" * (srv._MAX_CONTENT_BYTES + 1024)
     o1 = _with(srv, "_direct_exa", lambda p: (True, huge_body))
@@ -499,9 +498,9 @@ def case_oversized_content_rejected(tmp: Path) -> list[str]:
 
 
 def case_parent_symlink_write_refused(tmp: Path) -> list[str]:
-    """Quarantine writes refuse a symlinked parent: a same-user attacker swaps
-    `reports/_quarantine/` for a symlink before the call, and the dir-fd write
-    must fail with ELOOP."""
+    """A dangling symlink swapped in for `reports/_quarantine/` by a same-user
+    attacker makes the mkdir fail, so nothing is written and the caller still gets
+    the generic reject. The dir-fd writes are not reached."""
     srv.REPORTS_DIR = tmp
     (tmp / "_quarantine").symlink_to(tmp.parent / f"nonexistent-{tmp.name}-elsewhere")
     o1 = _with(srv, "_direct_exa", lambda p: (True, CANARY_BODY))
@@ -513,8 +512,6 @@ def case_parent_symlink_write_refused(tmp: Path) -> list[str]:
         srv._scan_text = o2
 
     failures: list[str] = []
-    # The dir-fd open refuses the symlink and the writes fail through the OSError
-    # branch; the caller still gets the generic reject.
     if result.get("status") != "error":
         failures.append(f"expected error, got {result}")
     if result.get("error") != "scanner rejected report (quarantined)":

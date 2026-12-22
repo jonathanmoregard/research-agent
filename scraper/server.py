@@ -21,8 +21,9 @@ POST /session/<sid>/screenshot, /session/<sid>/save_artifact,
 
 GET /health → {"status": "ok"}
 
-Every call launches a fresh chromium and tears it down, so a JS exploit in
-one render cannot reach the next. The VM is the hard boundary, chromium's
+Each /render and /gated/intercept call launches its own chromium and tears it
+down, and each session keeps its own until close or the idle TTL, so a JS
+exploit in one cannot reach another. The VM is the hard boundary, chromium's
 sandbox the second layer.
 """
 from __future__ import annotations
@@ -663,8 +664,8 @@ class Handler(BaseHTTPRequestHandler):
             if verr is not None:
                 self._json(400, {"status": "error", "error": verr})
                 return
-            # Sessions navigate only through open and goto actions, both
-            # URL-gated here.
+            # A goto gets the same host check as /session/open; navigations from clicks
+            # and submits meet the worker's nav_policy gate instead.
             for a in actions:
                 if a["type"] == "goto":
                     if len(a["url"]) > MAX_URL_LEN:

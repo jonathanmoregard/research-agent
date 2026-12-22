@@ -53,8 +53,8 @@ def _cgroup_fixture(tmp_path: Path, oom_kill: int) -> Path:
 
 def test_default_cap_matches_sizing_invariant():
     """The shipped default fits memguard.sh's sizing invariant
-    `slots * cap + guest_base <= guest_mem`; retuning one knob without the other
-    fails here.
+    `slots * cap + guest_base <= guest_mem` for guest_mem below, a hand copy of
+    nixos-config's microvm.mem; retuning slots or cap alone fails here.
     """
     r = _sh("memguard_cap")
     assert r.returncode == 0, r.stderr

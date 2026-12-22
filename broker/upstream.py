@@ -187,8 +187,8 @@ def call(ctx: Ctx, api: str, method: str, url: str, headers: dict,
 
 # Deepest JSON the broker takes in (an upstream API, the scraper, the VM).
 # Walks over a parsed value (the reply scrub, the decisions URL check)
-# recurse, so deeper nesting would raise RecursionError and leave the call
-# without a reply.
+# recurse, so a value nested past Python's recursion limit would raise
+# RecursionError and leave the call without a reply.
 MAX_JSON_DEPTH = 64
 
 

@@ -27,9 +27,9 @@ MAX_SESSIONS_PER_RUN = 2
 MAX_SESSIONS = 4
 SESSION_IDLE_TTL_S = 300.0
 MAX_ACTIONS_PER_CALL = 20
-# Worker-side ceiling for one act call. Each timeout must outlast the one
-# below it (render_shim.py read timeout > server.py act wait > this budget),
-# or an orphaned command blocks every later one behind this single thread.
+# Worker-side ceiling for one act call. Each wait above it must be longer (the
+# shim's > the broker's > server.py's act wait > this budget), or an orphaned
+# command blocks every later one behind this single thread.
 ACT_BUDGET_MS = 120_000
 MAX_SNAPSHOT_BYTES = 64 * 1024
 MAX_SCREENSHOT_BYTES = 1 * 1024 * 1024

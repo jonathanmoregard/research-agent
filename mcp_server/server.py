@@ -1,11 +1,11 @@
 """research-agent MCP server (host side).
 
-Each research call ssh-es into the long-running research-agent microvm, where
-scripts/run-agent.sh runs the agent in a fresh bubblewrap jail (tmpfs $HOME
-and /tmp, read-only system, one writable report file on the virtiofs share of
-the host's reports/ dir). The host then scans the report and either delivers
-it or quarantines it. The VM stays hot; per-call isolation comes from the
-jail, not a VM restart.
+Normal and deep calls ssh into the long-running research-agent microvm, where
+scripts/run-agent.sh runs the agent in a fresh bubblewrap jail and copies its
+report from a guest-local /scratch to the host's reports/ share afterwards.
+Fast calls query Exa from the host. The host scans each report and either
+delivers it or quarantines it. The VM stays hot; per-call isolation comes from
+the jail, not a VM restart.
 """
 from __future__ import annotations
 
@@ -225,8 +225,9 @@ _CODEX_AUTH_PATH = Path(
 
 def _load_claude_credentials_token() -> str | None:
     """The OAuth access token from Claude Code's credentials file
-    (`$CLAUDE_CREDENTIALS_FILE` or `~/.claude/.credentials.json`), or None on any
-    error. Opened O_NOFOLLOW and capped at 16 KiB. Never logs the contents, the
+    (`$CLAUDE_CREDENTIALS_FILE` or `~/.claude/.credentials.json`), or None if it
+    cannot be opened, is not a regular file of at most 16 KiB, or holds no token in
+    JSON; a non-UTF-8 file raises. Opened O_NOFOLLOW. Never logs the contents, the
     token, or os errors carrying the path."""
     try:
         fd = os.open(
@@ -252,7 +253,7 @@ def _load_claude_credentials_token() -> str | None:
     except json.JSONDecodeError:
         return None
     # Each level must be a dict before .get(): `claudeAiOauth: null` would raise
-    # AttributeError, which the outer try does not catch.
+    # AttributeError, which nothing here catches.
     if not isinstance(creds, dict):
         return None
     oauth = creds.get("claudeAiOauth")

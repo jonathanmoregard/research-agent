@@ -54,8 +54,8 @@ MAX_BROWSE_BODY_BYTES = 4 * 1024 * 1024
 _SID_RE = re.compile(r"^[a-f0-9]{16}$")
 
 # The `<` of any opening or closing untrusted_external_content tag, with
-# optional whitespace around the `/`. Mirrors mcp_server/server.py's
-# _DANGEROUS_WRAP_RX.
+# optional whitespace around the `/`. mcp_server/server.py's _DANGEROUS_WRAP_RX
+# is the broader pass (all harness tags, invisible characters).
 _WRAP_TAG_RX = re.compile(
     r"<(?=\s*/?\s*untrusted_external_content\b)",
     re.IGNORECASE,
@@ -313,7 +313,7 @@ TOOLS = [
 def _post(route: str, broker_path: str, payload: dict,
           max_bytes: int = MAX_BODY_BYTES) -> dict:
     """POST one broker scraper route. The broker answers each route within
-    its own wait (broker_client.SCRAPER_TIMEOUT_S mirrors those) and raises
+    its own wait, shorter than broker_client.SCRAPER_TIMEOUT_S, and raises
     BrokerError with its own wording on any refusal or failure."""
     return broker_client.post(broker_path, payload, broker_client.SCRAPER_TIMEOUT_S[route],
                               max_bytes=max_bytes)

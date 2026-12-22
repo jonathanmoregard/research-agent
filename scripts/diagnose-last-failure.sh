@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Classifies the latest research-agent failure into a fixed category, so
-# Claude can triage it without reading attacker-shaped agent output: only the
-# label and counters reach ~/.cache/research-agent/last-failure-class.txt.
+# Classifies the latest research-agent failure into a fixed category, so Claude
+# can triage it without reading attacker-shaped agent output. Of the output,
+# only counts and a letters-and-colons prefix of its first line (at most 32)
+# reach ~/.cache/research-agent/last-failure-class.txt.
 set -euo pipefail
 
 DENY_DIR="/home/jonathan/Repos/research-agent/reports/_quarantine"

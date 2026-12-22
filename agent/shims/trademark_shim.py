@@ -8,8 +8,7 @@ and wraps them as untrusted.
 
 Only EUIPO: USPTO TSDR is lookup-by-serial only and its search site has no
 official API, WIPO's terms forbid automated queries, and PRV publishes only a
-bulk export (prv_shim). The others go through the browser path; see
-agent/CLAUDE.md.
+bulk export (prv_shim). agent/CLAUDE.md routes the others.
 
 Protocol: MCP 2024-11-05 over stdio, JSON-RPC 2.0 line-delimited.
 """

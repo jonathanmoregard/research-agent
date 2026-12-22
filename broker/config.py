@@ -41,7 +41,7 @@ DEPTHS = ("normal", "deep")
 ROUTE_BUDGETS: dict[str, dict[str, int]] = {
     "exa": {"normal": 40, "deep": 120},
     "tavily": {"normal": 20, "deep": 60},
-    # Stated in agent/CLAUDE.md; a drift test keeps the two equal.
+    # Also stated in agent/CLAUDE.md and shopping_shim.py's tool descriptions.
     "ebay": {"normal": 25, "deep": 25},
     "tradera": {"normal": 25, "deep": 25},
     "euipo": {"normal": 20, "deep": 40},
