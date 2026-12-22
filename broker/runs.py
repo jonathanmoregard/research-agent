@@ -1,8 +1,7 @@
 """Per-run state: token, URL ledger, budgets, browser sessions.
 
 In memory only. A broker restart forgets every run; the shims then answer
-"run not registered (broker restarted)" and the agent finishes with what it
-has (docs/egress-broker.md §2.5).
+RUN_GONE and the agent finishes with what it has.
 """
 from __future__ import annotations
 
@@ -30,7 +29,6 @@ def finite(v) -> bool:
         return False
 
 
-# The reply to a token whose run is not (or no longer) registered.
 RUN_GONE = ("run not registered (broker restarted or the run ended) — finish "
             "with what you have")
 
@@ -78,7 +76,6 @@ class Run:
     retired: bool = False
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
 
-    # --- budgets ---------------------------------------------------------
     def spend(self, route: str) -> None:
         self.charge(route)
 
@@ -121,7 +118,6 @@ class Run:
             self.drags += drags
             self.xy_targets += xy
 
-    # --- ledger -----------------------------------------------------------
     def harvest(self, urls) -> int:
         with self.lock:
             before = self.ledger.full

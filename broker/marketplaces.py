@@ -1,11 +1,9 @@
-"""eBay Browse API and Tradera REST v4 search routes (moved from the
-shopping shim). Search only: application credentials cannot bid, buy or
-message, and no route here tries to.
+"""eBay Browse API and Tradera REST v4 search routes. Search only: application
+credentials cannot bid, buy or message, and no route here tries to.
 
-Etiquette (per run, per marketplace): at least MARKETPLACE_MIN_INTERVAL_S
-between calls, the call budget in config, and a 403/429 closes that
-marketplace for the rest of the run — the remedy for a quota or policy
-refusal is to stop, not to try again.
+Per run and marketplace: at least MARKETPLACE_MIN_INTERVAL_S between calls,
+the call budget in config, and a 403/429 closes that marketplace for the rest
+of the run, since the remedy for a quota or policy refusal is to stop.
 """
 from __future__ import annotations
 
@@ -93,8 +91,6 @@ def close_on_refusal(ctx: upstream.Ctx, market: str, status: int) -> None:
         with ctx.run.lock:
             ctx.run.market_closed[market] = f"API answered HTTP {status}"
 
-
-# --- eBay ----------------------------------------------------------------------
 
 EBAY_TOKEN_URL = "https://api.ebay.com/identity/v1/oauth2/token"
 EBAY_SEARCH_URL = "https://api.ebay.com/buy/browse/v1/item_summary/search"
@@ -300,9 +296,8 @@ def _ebay_mint(ctx: upstream.Ctx) -> tuple[str, float]:
                                 "scope": EBAY_SCOPE}).encode("ascii"),
         cap_s=config.OAUTH_MINT_TIMEOUT_S)
     if status >= 400:
-        # A quota or policy refusal of the mint closes eBay for the run like
-        # one of the search (the pre-broker shim did the same): otherwise every
-        # later search mints again into the same refusal.
+        # A quota or policy refusal of the mint closes eBay for the run like one of
+        # the search; otherwise every later search mints again into the same refusal.
         close_on_refusal(ctx, "ebay", status)
         raise RouteError(502, f"eBay auth HTTP {status}", "upstream", upstream_status=status)
     tok = upstream.parse_json("eBay auth", data)
@@ -346,8 +341,6 @@ def ebay_search(ctx: upstream.Ctx, args: dict) -> dict:
             "total": total if isinstance(total, (int, float, str)) else None,
             "itemSummaries": out_items}
 
-
-# --- Tradera -------------------------------------------------------------------
 
 TRADERA_SEARCH_URL = "https://api.tradera.com/v4/search"
 TRADERA_WEB_ORIGIN = "https://www.tradera.com"
@@ -406,8 +399,7 @@ def filter_tradera_item(rec) -> dict:
     if link:
         out["itemUrl"] = link
     if not out and rec:
-        # No named field at all (Tradera renamed them?): shown raw (capped),
-        # like an unrecognised response shape, so it is seen, not hidden.
+        # No named field at all: shown raw (capped) so it is seen, not hidden.
         # Nothing in it is harvested: only "itemUrl" feeds the ledger.
         return {"raw": json.dumps(rec, ensure_ascii=False)[:TRADERA_RAW_RECORD_CAP]}
     return out
@@ -433,8 +425,8 @@ def tradera_search(ctx: upstream.Ctx, args: dict) -> dict:
     body = upstream.parse_json("Tradera", data)
     records = body.get(_TRADERA_LIST_KEY) if isinstance(body, dict) else None
     if not isinstance(records, list):
-        # Unrecognised shape: shown raw (capped) so the first live call
-        # reveals it, rather than hidden. Nothing in it is harvested.
+        # Unrecognised shape: shown raw (capped) rather than hidden. Nothing in it
+        # is harvested.
         return {"raw": json.dumps(body, ensure_ascii=False)[:4000]}
     items = [filter_tradera_item(r) for r in records[:MAX_ITEMS]]
     ctx.run.harvest([it["itemUrl"] for it in items if it.get("itemUrl")])

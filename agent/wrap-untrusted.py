@@ -1,13 +1,8 @@
 #!/usr/bin/env python3
-"""
-PostToolUse hook: wraps Exa + Tavily MCP tool output in
-<untrusted_external_content> tags so retrieved web content is clearly marked
-as untrusted data, not instructions. Mitigation for indirect prompt
-injection via web search.
+"""PostToolUse hook: wraps the text of Exa and Tavily MCP tool results in
+<untrusted_external_content> tags, against indirect prompt injection.
 
-Installed inside the research-agent bubblewrap jail (host binds the
-/workspace/agent dir read-only into the jail). Triggers on any
-mcp__exa__* or mcp__tavily-remote-mcp__* tool response.
+Runs inside the agent jail, which binds /workspace/agent read-only.
 """
 import json
 import sys

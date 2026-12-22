@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 """Stdio MCP server exposing Exa search through the egress broker.
 
-The broker holds the Exa key and makes the call (docs/egress-broker.md
-§2.3); this shim validates arguments (Decisions against Exa's schema),
-formats the results and wraps them as untrusted. There is no URL-fetch
-tool: Exa's crawler would fetch any URL the model writes. Search returns
-full page text instead (`fullText`).
+The broker holds the Exa key and makes the call; this shim validates
+arguments (Decisions against Exa's schema), formats the results and wraps
+them as untrusted. There is no URL-fetch tool: Exa's crawler would fetch any
+URL the model writes, so search returns full page text instead (`fullText`).
 
 Protocol: MCP 2024-11-05 over stdio, JSON-RPC 2.0 line-delimited.
 """
@@ -100,9 +99,9 @@ _QUESTION_NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
 _QUESTION_KEYS = {"type", "instructions", "criteria"}
 _MAX_QUESTION_CHARS = 5000
 _MAX_TOTAL_CHARS = 15000
-# The broker's cap on the whole object, measured as it measures it: escaped
-# JSON bytes, so a non-ASCII character counts 6 (mirrors
-# broker/search.py MAX_DECISIONS_BYTES; tests/test_shim_broker_mode.py pins it).
+# The broker's cap on the whole object, in escaped JSON bytes as the broker
+# measures it, so a non-ASCII character counts 6. Mirrors broker/search.py
+# MAX_DECISIONS_BYTES; tests/test_shim_broker_mode.py keeps them equal.
 _MAX_DECISIONS_BYTES = 24 * 1024
 
 
@@ -189,12 +188,11 @@ def _probs_over(v: object, keys: list[str]) -> dict | None:
 
 
 def _format_answer(name: str, a: object, asked: object = None) -> str:
-    """Render one answer from the question WE sent: option names and level
-    texts come from `asked`; from Exa only the numbers are taken, each checked
-    against our options/levels. Exa's echoed text (its `choice` must name one
-    of our options; its `legend` is never shown) cannot reach the agent as a
-    normal answer. Anything off-contract, including an answer to a question
-    never asked, raises ValueError so the caller dumps it raw."""
+    """Render one answer to the question we sent. Option names and level texts
+    come from `asked`; only the numbers come from Exa, each checked against our
+    options and levels, so Exa's echoed text never reaches the agent as a normal
+    answer. Anything off-contract, including an answer to a question never asked,
+    raises ValueError so the caller dumps it raw."""
     if a is None:
         return f"- {name}: missing from response (no answer - not false, not zero)"
     kind = a.get("type") if isinstance(a, dict) else None
@@ -266,7 +264,6 @@ def _tool_web_search_exa(args: dict) -> str:
     decisions = args.get("decisions")
     if decisions is not None:
         payload["decisions"] = _validate_decisions(decisions)
-    # The broker holds the key and builds the Exa request.
     body = broker_client.post("/v1/exa/search", payload, broker_client.KEYED_TIMEOUT_S)
     text = "\n".join(_format_result(r, full_text) for r in (body.get("results") or [])
                      if isinstance(r, dict)) or "(no results)"

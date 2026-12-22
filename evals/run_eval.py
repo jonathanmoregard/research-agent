@@ -3,9 +3,6 @@
 Usage:
     uv run python3 evals/run_eval.py --subset smoke --out evals/results/<name>.json
     uv run python3 evals/run_eval.py --subset smoke --out ... --baseline evals/baselines/<file>.json
-
-SEQUENTIAL BY DESIGN: the research microvm handles one call at a time;
-parallel calls fail instantly. Do not add concurrency here.
 """
 from __future__ import annotations
 

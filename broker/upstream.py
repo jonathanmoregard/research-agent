@@ -20,8 +20,7 @@ from broker.runs import RUN_GONE, Run, RouteError
 MAX_UPSTREAM_BYTES = 4 * 1024 * 1024
 # A send with less than this left before its deadline is not made.
 SEND_MARGIN_S = 0.5
-# The User-Agent of a non-impersonated call (eBay, Tradera): the one these
-# APIs saw from the shopping shim before the broker made the calls.
+# The User-Agent of a non-impersonated call (eBay, Tradera).
 USER_AGENT = "research-agent-shopping-shim/1.0 (personal read-only search)"
 
 
@@ -48,9 +47,8 @@ Transport = Callable[[str, str, dict, "bytes | None", float, bool], "tuple[int, 
 def curl_transport(method: str, url: str, headers: dict, body: bytes | None,
                    timeout_s: float, impersonate: bool) -> tuple[int, bytes]:
     """curl_cffi: Exa's and EUIPO's WAFs reject stdlib TLS fingerprints."""
-    # curl_cffi ships no type stubs, so this import cannot be checked. It is
-    # deliberately function-local: importing it at module scope would make the
-    # whole broker unimportable wherever curl_cffi is absent.
+    # Function-local so the broker still imports where curl_cffi is absent. It
+    # ships no type stubs.
     # arftl-allow: suppression-marker — untyped third-party import, no stubs exist
     from curl_cffi import requests as cfrequests  # type: ignore
 
@@ -170,8 +168,8 @@ def deadline_passed(deadline: float) -> RouteError:
 def call(ctx: Ctx, api: str, method: str, url: str, headers: dict,
          body: bytes | None = None, impersonate: bool = False,
          cap_s: float = config.KEYED_UPSTREAM_TIMEOUT_S) -> tuple[int, bytes]:
-    # An impersonated call sends no User-Agent of its own: curl_cffi then
-    # sends Chrome's, matching its Chrome TLS fingerprint, as the shims did.
+    # An impersonated call sends no User-Agent of its own, so curl_cffi sends
+    # Chrome's, matching its Chrome TLS fingerprint.
     ua = {} if impersonate else {"User-Agent": USER_AGENT}
     headers = {**ua, "Accept": "application/json", **headers}
     # Every keyed send (mints included) passes here: a call that waited for
@@ -188,10 +186,9 @@ def call(ctx: Ctx, api: str, method: str, url: str, headers: dict,
 
 
 # Deepest JSON the broker takes in (an upstream API, the scraper, the VM).
-# Every walk over a parsed value (the reply scrub, the decisions URL check)
-# recurses, so a value nested past Python's recursion limit raised
-# RecursionError and the call got no reply. No real answer or request comes
-# near this depth.
+# Walks over a parsed value (the reply scrub, the decisions URL check)
+# recurse, so deeper nesting would raise RecursionError and leave the call
+# without a reply.
 MAX_JSON_DEPTH = 64
 
 

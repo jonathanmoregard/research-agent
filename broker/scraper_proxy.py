@@ -1,14 +1,9 @@
-"""Scraper routes: the provenance gate, typed-text and browser-action
-budgets, number snapping, session ownership and the run's nav snapshot.
+"""Scraper routes: the provenance gate, typed-text and browser-action budgets,
+number snapping, session ownership and the run's nav snapshot.
 
-The broker is the only holder of the scraper bearer and the only path from
-the research VM to the scraper. Everything a model can push into a browser
-passes here first (docs/egress-broker.md §0.1, §3):
-  * every model-authored URL (render/intercept/open entry, act goto) is
-    checked against the run's ledger, the shop templates and fixed URLs;
-  * typed text (fill text, one per press) is bounded per call and per run;
-  * model-chosen numbers are snapped and browser actions are budgeted;
-  * outlinks, final URLs and URLs in returned text feed the ledger.
+The broker is the only holder of the scraper bearer and the only path from the
+research VM to the scraper, so everything a model can push into a browser
+passes here first.
 """
 from __future__ import annotations
 
@@ -24,8 +19,8 @@ from broker import config, upstream
 from broker.runs import RUN_GONE, RouteError, Run, log
 from scraper import urlpolicy
 
-# Reads the scraper's reply; render carries up to 512 KiB HTML + 256 KiB
-# text, JSON-escaped, plus links[] (up to 2000 URLs).
+# Read cap for the scraper's reply: render carries its HTML and text caps,
+# JSON-escaped, plus up to 2000 links.
 MAX_SCRAPER_REPLY_BYTES = 16 * 1024 * 1024
 MAX_INTERCEPT_ACTIONS = 32
 MAX_ACT_ACTIONS = 20
@@ -50,11 +45,10 @@ class Cost:
 
 
 class _DeadlineSocket(socket.socket):
-    """A TCP socket whose every connect, send and receive ends by ONE
-    wall-clock deadline: each operation gets what is left of it as its
-    timeout. urllib's `timeout` bounds each socket operation on its own, so
-    a peer trickling its reply held a call far past it (review round 4: a
-    /health sending its 16 bytes 0.15 s apart held a 0.3 s read for 2.4 s)."""
+    """A TCP socket whose connect, send and receive all end by one wall-clock
+    deadline: each operation gets what is left of it as its timeout. urllib's
+    `timeout` bounds each socket operation on its own, so a peer trickling its
+    reply could hold a call far past it."""
 
     deadline = math.inf
 
@@ -207,15 +201,10 @@ def _gate(run: Run, url, tool: str) -> str:
         raise RouteError(403, f"{tool} refused by the provenance gate: {verdict.reason}\n"
                               f"URL: {shown}", verdict.code or "refused")
     # Forward exactly what was checked, never the caller's raw string. check()
-    # decides on normalize(url), which drops the fragment (§3.1) — so returning the
-    # raw URL would let `https://<ledgered>/#<data>` ride a ledgered entry into
-    # chromium with arbitrary model-written bytes attached. Browsers never send a
-    # fragment to the server, but the page's own JS reads location.hash and a
-    # subresource beacon carries it out, and subresources are ungated by design
-    # (scraper/netguard.py). The typed-text rule bounds fill text, not URLs, so
-    # those bytes would also be unbudgeted. Every allowed branch of check() sets
-    # verdict.url to the normalized form; if one ever does not, fail closed rather
-    # than fall back to the attacker-influenceable input.
+    # decides on normalize(url), which drops the fragment, so the raw URL would let
+    # `https://<ledgered>/#<data>` carry unbudgeted model-written bytes into
+    # chromium, where page JS reads location.hash and an ungated subresource sends
+    # it out. An allowed URL without a canonical form fails closed.
     if not verdict.url:
         raise RouteError(500, f"{tool}: the gate allowed a URL with no canonical form",
                          "gate_error")
@@ -251,10 +240,9 @@ def _typed(run: Run, fills: list[str], keys: list[str]) -> int:
     err = urlpolicy.typed_text_error(fills)
     if err:
         raise RouteError(400, err, "typed_text")
-    # Every press costs 1, named keys and chords included: a keydown listener
-    # on the page reads which key it was, so `Space` or `Control+Shift+F12`
-    # carries as much as a letter. Enter too: the rule stays one line, and a
-    # search submit costs 1 of a 300-char budget.
+    # Every press costs 1, named keys and chords included: a keydown listener on
+    # the page reads which key it was, so `Space` or `Control+Shift+F12` carries as
+    # much as a letter. Enter too, so a search submit costs 1.
     return sum(len(t) for t in fills) + len(keys)
 
 
@@ -336,9 +324,9 @@ def intercept(scraper: Scraper, run: Run, req: dict) -> dict:
     out = _ok_or_raise(status, out)
     texts: list[str] = []
     urls: list[str] = []
-    # The response side only: a captured request's URL and POST data are
-    # what the page built from this call's actions (fill text included),
-    # model-authored input that never feeds the ledger (§2.5).
+    # The response side only: a captured request's URL and POST data are what the
+    # page built from this call's actions (fill text included), model-authored
+    # input that never feeds the ledger.
     for cap in out.get("captured") or []:
         part = cap.get("response") if isinstance(cap, dict) else None
         if not isinstance(part, dict):
@@ -406,9 +394,7 @@ def session_act(scraper: Scraper, run: Run, sid: str, req: dict, owner_of) -> di
             or not all(isinstance(a, dict) for a in actions):
         raise RouteError(400, f"actions must be a non-empty list of at most "
                               f"{MAX_ACT_ACTIONS} objects", "bad_request")
-    # Each goto travels as the URL _gate checked (normalized, fragment
-    # dropped), never the caller's string: the same rule as render/open/
-    # intercept, applied per action.
+    # Each goto travels as the URL _gate checked, never the caller's string.
     actions = [dict(a, url=_gate(run, a.get("url"), "browse_act goto"))
                if a.get("type") == "goto" else a for a in actions]
     gotos = [a["url"] for a in actions if a.get("type") == "goto"]
@@ -463,14 +449,13 @@ def session_op(scraper: Scraper, run: Run, sid: str, op: str, req: dict, owner_o
 def close_all(scraper: Scraper, run: Run, deadline: float | None = None) -> None:
     """Run end: close the run's sessions (the scraper's idle TTL is the backstop).
 
-    All of them share ONE close deadline (time.monotonic), by default
-    `SCRAPER_TIMEOUT_S["close"]` from now: closing N sessions at a full
-    timeout apiece made a retirement N closes long. A DELETE that retires
-    several registrations of one run id passes one deadline to all of them
-    (`Broker.deregister`).
+    All of them share one close deadline (time.monotonic), by default
+    `SCRAPER_TIMEOUT_S["close"]` from now, so a retirement is not N full timeouts
+    long. A DELETE that retires several registrations of one run id passes one
+    deadline to all of them (`Broker.deregister`).
 
-    Marks the run retired under the same lock it takes the sids under, so
-    an open still at the scraper closes its own sid (session_open)."""
+    Marks the run retired under the same lock it takes the sids under, so an open
+    still at the scraper closes its own sid (session_open)."""
     with run.lock:
         run.retired = True
         sids = list(run.sessions)
@@ -484,10 +469,8 @@ def close_all(scraper: Scraper, run: Run, deadline: float | None = None) -> None
 def _close(scraper: Scraper, run: Run, sid: str, deadline: float) -> None:
     """Close one session of an ended run by `deadline` (time.monotonic).
 
-    Best-effort by design (the scraper's idle TTL is the backstop), but not
-    silent: a scraper that is refusing closes is worth seeing in the
-    journal, and a silent pass here would hide it for a whole TTL. A refusal
-    arrives either way: no answer (RouteError) or an error reply."""
+    Best effort (the idle TTL is the backstop), but a failure is logged: a scraper
+    refusing closes would otherwise go unseen for a whole TTL."""
     left = deadline - time.monotonic()
     if left <= 0:
         log(f"close_all: sid={sid} close skipped: close timeout spent")

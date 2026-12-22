@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Stdio MCP server exposing the headless-browser tools to the research-agent.
 
-render_page, intercept_page and the browse_* session tools all go through
-the egress broker's scraper routes (docs/egress-broker.md §2.4). The broker
-holds the scraper bearer, checks every URL against this run's provenance
-ledger, derives the run from the token (so no run id is ever sent from
-here) and forwards to the scraper VM's navigation-gated routes. This shim
-shapes arguments, slices and formats replies and wraps them as untrusted.
+render_page, intercept_page and the browse_* session tools all go through the
+egress broker's scraper routes. The broker holds the scraper bearer, checks
+every URL against this run's provenance ledger, derives the run from the token
+(so no run id is sent from here) and forwards to the scraper VM's
+navigation-gated routes. This shim shapes arguments, slices and formats replies
+and wraps them as untrusted.
 
 Protocol: MCP 2024-11-05 over stdio, JSON-RPC 2.0 line-delimited.
 """
@@ -21,28 +21,22 @@ try:  # imported as agent.shims.* (tests)
 except ImportError:  # run as a script in the jail: the sibling file
     import broker_client  # type: ignore[no-redef]  # arftl-allow: suppression-marker — both import forms are required (see comments above); mypy necessarily sees two bindings
 
-# Cap on the body we'll forward back to the agent. Mirrors the scraper's
-# own ceiling so we never balloon the agent's context with a megabyte of
-# HTML from a malicious target.
+# Mirrors the scraper's HTML ceiling, so a hostile page cannot balloon the
+# agent's context.
 MAX_BODY_BYTES = 512 * 1024
 
-# Read cap for the /render reply. That reply is a JSON envelope around the
-# HTML, and JSON escaping expands it (a quote doubles; a control or
-# non-ASCII character becomes a 6-byte \uXXXX), so the envelope for a page
-# at the scraper's HTML ceiling is always bigger than the ceiling itself.
-# Reading with MAX_BODY_BYTES rejected every such page as "too large"
-# before the truncation below could run. 6x is the worst-case expansion;
-# the extra 64 KiB covers the other envelope fields.
-# The envelope also carries the page's visible text (scraper MAX_TEXT_BYTES,
-# 256 KiB), which expands the same way.
+# Read cap for the /render reply, a JSON envelope around the HTML and the
+# visible text (scraper MAX_TEXT_BYTES). JSON escaping grows each up to 6x (a
+# control or non-ASCII character becomes \uXXXX), so a cap of MAX_BODY_BYTES
+# would reject a page at the ceiling before the truncation below runs. The
+# extra 64 KiB covers the other envelope fields.
 MAX_SCRAPER_TEXT_BYTES = 256 * 1024
 MAX_RENDER_TRANSPORT_BYTES = 6 * (MAX_BODY_BYTES + MAX_SCRAPER_TEXT_BYTES) + 64 * 1024
 
-# Ceiling on what one render_page / intercept_page answer hands the agent.
-# A larger tool result is spooled to a file, and a page's HTML or a JSON
-# body sits on one line the agent cannot slice, so it read nothing at all.
-# 40 KiB stays well inside the clients' ~25k-token tool-result limit.
-# Longer pages are read in slices via render_page's `offset`.
+# Ceiling on one render_page / intercept_page answer. A larger tool result is
+# spooled to a file, where HTML or a JSON body on one line cannot be sliced, so
+# the agent would read nothing. 40 KiB stays inside the clients' ~25k-token
+# tool-result limit; longer pages are read in slices via render_page's `offset`.
 AGENT_OUTPUT_BYTES = 40 * 1024
 # intercept_page lists each capture's URLs and request body; clip them so
 # a capture's metadata cannot eat the answer budget.
@@ -54,17 +48,14 @@ def _clip(s: str, n: int) -> str:
     return s if len(s) <= n else s[:n] + "…"
 
 
-# Screenshot responses carry ~1 MiB of b64 — needs a bigger read cap than
-# the 512 KiB HTML ceiling.
+# Screenshot replies carry about 1 MiB of base64.
 MAX_BROWSE_BODY_BYTES = 4 * 1024 * 1024
 
 _SID_RE = re.compile(r"^[a-f0-9]{16}$")
 
-# Matches the `<` immediately before any opening or closing variant of the
-# untrusted_external_content tag — case-insensitive, optional whitespace
-# before the optional `/`, optional whitespace before the tag name. Mirrors
-# mcp_server/server.py's _DANGEROUS_WRAP_RX so both layers defang the same
-# set of escape attempts.
+# The `<` of any opening or closing untrusted_external_content tag, with
+# optional whitespace around the `/`. Mirrors mcp_server/server.py's
+# _DANGEROUS_WRAP_RX.
 _WRAP_TAG_RX = re.compile(
     r"<(?=\s*/?\s*untrusted_external_content\b)",
     re.IGNORECASE,
@@ -81,11 +72,8 @@ _UNTRUSTED_CLOSE = (
 
 
 def _wrap_untrusted(text: str) -> str:
-    # Neutralize any opening or closing untrusted_external_content tag variant
-    # (case-insensitive, optional whitespace before/after the slash) so page
-    # content can't escape the wrap. Replace only the `<` so the rest of the
-    # tag text is preserved for readability and the replacement is idempotent
-    # (&lt; no longer matches the regex).
+    # Only the `<` is replaced: the tag text stays readable and the substitution is
+    # idempotent.
     text = _WRAP_TAG_RX.sub("&lt;", text)
     return _UNTRUSTED_OPEN + text + _UNTRUSTED_CLOSE
 

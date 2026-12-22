@@ -1,7 +1,6 @@
-# Tests + quick security gates on every PR and push to main; slower or
-# drifting scans (new CVEs appear without code changes) weekly.
-# Tools come from one pinned nixpkgs revision so CI runs the same binaries as
-# the local review (security review 2026-10-03).
+# Tests and quick security gates on every PR and push to main; scans that drift
+# without code changes (new CVEs) run weekly. Tools come from one pinned nixpkgs
+# revision so CI runs the same binaries as the local review.
 name: ci
 
 on:

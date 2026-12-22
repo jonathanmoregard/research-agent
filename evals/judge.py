@@ -32,14 +32,12 @@ def parse_judge_output(raw: str) -> dict:
     missing = _REQUIRED_KEYS - scores.keys()
     if missing:
         raise JudgeError(f"judge output missing keys: {sorted(missing)}")
-    # Validate score ranges: must be numeric (but NOT bool) in [0.0, 1.0]
     for key in _SCORE_KEYS:
         val = scores[key]
         if isinstance(val, bool) or not isinstance(val, (int, float)):
             raise JudgeError(f"{key} must be a number, got {type(val).__name__}: {val!r}")
         if not (0.0 <= val <= 1.0):
             raise JudgeError(f"{key} out of range [0, 1]: {val}")
-    # Validate expectation_met: must be a real bool (not int/str)
     em = scores["expectation_met"]
     if not isinstance(em, bool):
         raise JudgeError(f"expectation_met must be bool, got {type(em).__name__}: {em!r}")
@@ -48,12 +46,10 @@ def parse_judge_output(raw: str) -> dict:
 
 def judge_report(question: str, expectation: str, report: str, timeout: int = 300) -> dict:
     prompt = build_judge_prompt(question, expectation, report)
-    # The report is untrusted web-derived text. The judge only has to emit
-    # JSON, so it runs with no tools, no MCP servers and none of the
-    # operator's settings: a plain `claude -p` inherits ~200 tools here
-    # (Bash, Edit, every user MCP incl. research-agent). `--tools ""` alone
-    # still leaves the MCP servers; all three flags are needed (measured
-    # from the stream-json init event, security review 2026-10-03).
+    # The report is untrusted web-derived text and the judge only has to emit
+    # JSON, so it runs with no tools, no MCP servers and none of the operator's
+    # settings. `--tools ""` alone still leaves the MCP servers; all three flags
+    # are needed.
     result = subprocess.run(
         [
             "claude", "-p", "--model", JUDGE_MODEL,

@@ -1,26 +1,22 @@
 #!/usr/bin/env python3
-"""Stdio MCP server exposing `prv_search` — Swedish national trademark
-register (PRV) via the official open-data FTP export.
+"""Stdio MCP server exposing `prv_search` over the Swedish trademark register
+(PRV), from its official open-data FTP export.
 
-Channel: ftp://opendata.prv.se (user OpenDataSource / opendata), path
-TrademarkExport/NewExport/trademark/data/ — full/ (601 zips, ~888 MiB,
-one ST.66 XML per mark) + diff/ (daily). Explicitly published for
-download; docs live on the FTP under NewExport/Documentation. This is
-the sanctioned bulk channel — no UI scraping.
+ftp://opendata.prv.se (user OpenDataSource) publishes
+TrademarkExport/NewExport/trademark/data/full/ (about 600 zips, one ST.66 XML
+per mark) and diff/ (daily); documentation is under NewExport/Documentation.
+Only the full extract is indexed.
 
-Schema observed 2026-07-06 (namespace http://www.oami.europa.eu/TM-Search):
+Fields read (namespace http://www.oami.europa.eu/TM-Search):
   TradeMark/ApplicationNumber, RegistrationNumber, ApplicationDate,
   RegistrationDate, ExpiryDate, MarkCurrentStatusCode, MarkFeature,
   WordMarkSpecification/MarkVerbalElementText, ApplicantDetails/...,
   Class numbers under GoodsServicesDetails (parsed permissively).
 
-Caching mirrors bolagsverket_shim: SQLite+FTS5 under $PRV_CACHE_DIR
-(default /tmp/prv-cache), rebuilt when older than 7 days. Full build
-downloads ~888 MiB — do it host-side or in a persistent cache dir;
-inside the ephemeral jail it would repeat per call (same v1 caveat as
-bolagsverket; persistent-bind follow-up covers both). PRV_MAX_FILES
-limits ingestion for smoke tests. v1 indexes the FULL extract only;
-daily diffs shrink staleness later.
+Cached as in bolagsverket_shim: SQLite+FTS5 under $PRV_CACHE_DIR, rebuilt when
+older than STALE_AFTER_DAYS. A full build downloads about 900 MiB, so the
+cache must persist across calls (run-agent.sh binds /tool-cache).
+PRV_MAX_FILES limits ingestion for smoke tests.
 
 Protocol: MCP 2024-11-05 over stdio, JSON-RPC 2.0 line-delimited.
 """
@@ -36,7 +32,7 @@ import time
 import zipfile
 import xml.etree.ElementTree as ET
 # PRV publishes this open data only over plain FTP. Rows are wrapped as
-# untrusted on output (security review 2026-10-03), so bandit B402/B321 are
+# untrusted on output, so bandit B402/B321 are
 # accepted here.
 from ftplib import FTP  # nosec B402
 from pathlib import Path
@@ -52,8 +48,6 @@ MAX_FILES = int(os.environ.get("PRV_MAX_FILES", "0")) or None  # None = all
 MAX_HITS = 50
 MAX_OUTPUT_CHARS = 12000
 
-
-# --- pure helpers -----------------------------------------------------------
 
 def _local(tag: str) -> str:
     """Strip XML namespace: '{ns}Name' -> 'Name'."""
@@ -149,8 +143,6 @@ def format_results(term: str, rows: list[tuple]) -> str:
     return out
 
 
-# --- index build ------------------------------------------------------------
-
 def _db_age_days() -> float:
     if not DB_PATH.exists():
         return float("inf")
@@ -219,8 +211,6 @@ def _ensure_db() -> None:
     build_index()
 
 
-# --- search -----------------------------------------------------------------
-
 def _search(term: str, max_hits: int) -> list[tuple]:
     _ensure_db()
     conn = sqlite3.connect(str(DB_PATH))
@@ -282,12 +272,9 @@ def _tool_prv_search(args: dict) -> str:
     return format_results(name.strip(), _search(name.strip(), max_hits))
 
 
-# --- untrusted wrapping -----------------------------------------------------
-# Register entries are free text anyone can file, and cached rows live on the
-# shared RW /tool-cache. The PostToolUse hook only wraps exa/tavily and Codex
-# runs without hooks, so this shim marks its own output. Same rule as
-# shopping_shim / render_shim: neutralise any wrap tag inside the text so it
-# cannot close the untrusted region early.
+# Register entries are free text anyone can file, and no hook wraps this
+# shim's output (Codex runs without hooks), so it wraps its own. A wrap tag
+# inside the text is neutralised so it cannot close the untrusted region early.
 _WRAP_TAG_RX = re.compile(
     r"<(?=\s*/?\s*untrusted_external_content\b)", re.IGNORECASE
 )

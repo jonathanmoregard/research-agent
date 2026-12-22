@@ -1,25 +1,19 @@
 #!/usr/bin/env python3
-"""Stdio MCP server exposing read-only marketplace search.
+"""Stdio MCP server exposing read-only marketplace search: `ebay_search` (eBay
+Buy Browse API, item_summary/search) and `tradera_search` (Tradera REST API v4).
 
-Tools:
-  - `ebay_search`     eBay Buy Browse API (item_summary/search)
-  - `tradera_search`  Tradera REST API v4 (search)
+Official APIs rather than the render path: eBay answers scraped search pages
+with HTTP 403 on every channel the agent has, and the APIs' JSON costs a
+fraction of the tokens of a rendered results page.
 
-Why official APIs rather than the render path: eBay answers scraped search
-pages with HTTP 403 on every channel the agent has, and both marketplaces
-publish a free, sanctioned search API whose JSON is a fraction of the
-tokens of a rendered results page.
+Search only, with application credentials, which cannot act for a user. Keep
+it that way: eBay's user agreement bars agent-placed orders, and a purchase
+must stay a human act.
 
-Search only. There is no tool here that bids, buys, makes offers, messages
-a seller, or touches an account — both APIs are called with application
-credentials, which cannot act for a user. Keep it that way: eBay's user
-agreement bars agent-placed orders, and a purchase must stay a human act.
-
-The egress broker holds both keysets and makes the calls
-(broker/marketplaces.py): it validates the arguments, keeps the per-run
-budget and pacing, closes a marketplace on a quota or policy refusal, and
-returns the listings trimmed to the fields shown here. This shim formats
-them and wraps them as untrusted.
+The egress broker (broker/marketplaces.py) holds both keysets and makes the
+calls: it validates the arguments, keeps the per-run budget and pacing, closes
+a marketplace on a quota or policy refusal, and trims listings to the fields
+shown here. This shim formats them and wraps them as untrusted.
 
 Protocol: MCP 2024-11-05 over stdio, JSON-RPC 2.0 line-delimited.
 """
@@ -45,8 +39,6 @@ EBAY_SORTS = ("best_match", "price_asc", "price_desc", "newest", "ending_soonest
 EBAY_CONDITIONS = ("NEW", "USED")
 EBAY_BUYING_OPTIONS = ("FIXED_PRICE", "AUCTION", "BEST_OFFER")
 
-
-# --- untrusted wrapping -----------------------------------------------------
 
 _WRAP_TAG_RX = re.compile(
     r"<(?=\s*/?\s*untrusted_external_content\b)",
@@ -94,8 +86,6 @@ def _money(obj) -> str:
         return ""
     return f"{obj.get('value')} {obj.get('currency') or ''}".strip()
 
-
-# --- eBay -------------------------------------------------------------------
 
 def format_ebay_items(body) -> str:
     """The broker strips eBay's raw id fields and returns the canonical
@@ -211,24 +201,12 @@ EBAY_TOOL = {
 }
 
 
-# --- Tradera ----------------------------------------------------------------
-
-# Response shape. The OpenAPI spec declares `SearchResult` as an empty object
-# and publishes no example, so the field names come from Tradera's class
-# documentation for the same contract (Tradera.Api.Library.ContractData.
-# Version4.Search), mapped to camelCase per the REST docs ("JSON with
-# camelCase property names", https://api.tradera.com/llms-full.txt):
-#   SearchResult: items, totalNumberOfItems, totalNumberOfPages, errors
-#   SearchItem:   id, shortDescription, itemUrl ("The url to this item on
-#                 www.tradera.com"), buyItNowPrice, maxBid, nextBid, hasBids,
-#                 bidCount, endDate, isEnded, sellerAlias, itemType, ...
-# https://api.tradera.com/v3/documentation/classdocumentation.aspx?name=T%3ATradera.Api.Library.ContractData.Version4.Search.SearchItem
-# A few fallbacks read the sibling `Item` schema (GET /v4/items/{id}:
-# itemLink, totalBids, seller.alias), which names the same facts differently.
-# Tradera documents no way to build a listing URL from an item id, so none is
-# built: the URL is whatever `itemUrl` says (the broker keeps it only when it
-# is on tradera.com), or nothing. Unrecognised shapes
-# are dumped raw (capped) rather than hidden.
+# Field names come from Tradera's class documentation for the same contract
+# (Tradera.Api.Library.ContractData.Version4.Search), in camelCase, because the
+# OpenAPI spec declares SearchResult as an empty object. A few fallbacks read
+# the sibling `Item` schema (itemLink, totalBids, seller.alias). Tradera
+# documents no way to build a listing URL from an item id, so the URL is
+# `itemUrl` or nothing.
 _TRADERA_LIST_KEY = "items"
 _TRADERA_TOTAL_KEY = "totalNumberOfItems"
 
@@ -313,9 +291,8 @@ def format_tradera_items(body) -> str:
                      + (f"\n    {h['url']}" if h["url"] else ""))
         any_url = any_url or bool(h["url"])
     if not any_url:
-        # The documented itemUrl was missing or unusable on every record:
-        # show what the first record did carry, instead of silently listing
-        # items nobody can open.
+        # itemUrl was unusable on every record: show what the first one carried
+        # instead of listing items nobody can open.
         lines.append(
             "(no usable listing URL in this response; first record's fields: "
             + json.dumps(records[0], ensure_ascii=False)[:1500] + ")")
@@ -360,8 +337,6 @@ TRADERA_TOOL = {
     },
 }
 
-
-# --- MCP plumbing -----------------------------------------------------------
 
 TOOLS = [EBAY_TOOL, TRADERA_TOOL]
 TOOL_IMPL = {
