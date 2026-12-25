@@ -138,3 +138,56 @@ def test_concurrent_retries_get_one_draw(env, monkeypatch):
     for t in ts:
         t.join()
     assert len(scans) == 1, f"{len(scans)} concurrent draws"
+
+
+# The retry-state file is the reject's commit record. A held report without
+# one (a reject still being written, or one whose state write failed) must not
+# read as a fresh budget: that gap gave a concurrent retry a second draw.
+def _held_without_state(env) -> Path:
+    held = env / "_quarantine"
+    held.mkdir()
+    (held / f"{RID}.md").write_text(BODY)
+    return held
+
+
+def _assert_not_scanned(env, monkeypatch, held: Path) -> None:
+    scans = []
+    monkeypatch.setattr(
+        srv, "_scan_text", lambda t: (scans.append(1), _verdict(True, "pass"))[1]
+    )
+    out = srv.retry_research(RID)
+    assert out["status"] == "error"
+    assert scans == [], "an uncommitted reject got a scanner draw"
+    assert (held / f"{RID}.md").exists()
+    assert not (env / f"{RID}.md").exists()
+
+
+def test_held_report_without_budget_record_is_not_retryable(env, monkeypatch):
+    _assert_not_scanned(env, monkeypatch, _held_without_state(env))
+
+
+@pytest.mark.parametrize("state", [
+    "",
+    "{",
+    "[]",
+    '{"infra": "yes", "content_retries": 0}',
+    '{"infra": false, "content_retries": -1}',
+    '{"infra": false, "content_retries": true}',
+])
+def test_unreadable_budget_record_fails_closed(env, monkeypatch, state):
+    held = _held_without_state(env)
+    (held / f"{RID}{srv._RETRY_STATE_SUFFIX}").write_text(state)
+    _assert_not_scanned(env, monkeypatch, held)
+
+
+def test_budget_record_is_committed_after_content(env, monkeypatch):
+    written = []
+    orig = srv._atomic_write_excl
+
+    def record(path, content):
+        orig(path, content)
+        written.append(path.name)
+
+    monkeypatch.setattr(srv, "_atomic_write_excl", record)
+    _first_reject(monkeypatch, DETECTION)
+    assert written == [f"{RID}.md", f"{RID}{srv._RETRY_STATE_SUFFIX}"]

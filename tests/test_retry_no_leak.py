@@ -50,6 +50,7 @@ def _seed_quarantine(tmp: Path, report_id: str, body: str) -> Path:
     q.mkdir(parents=True, exist_ok=True)
     p = q / f"{report_id}.md"
     p.write_text(body, encoding="utf-8")
+    srv._write_retry_state(q, report_id, False, 0)  # the reject's commit record
     return p
 
 
